@@ -192,8 +192,26 @@
  * The second fix is in bmp.c: mp_save() used to refuse to open the menu when
  * the 844 KB backup allocation failed, which is what "P7 no backup - not
  * opening" had been saying since step 55.  It now draws anyway; with MENU taken
- * from Canon there is no Canon menu underneath worth preserving. */
-#define CONFIG_BRINGUP_GUI_HOOK_TABLE
+ * from Canon there is no Canon menu underneath worth preserving.
+ *
+ * Step 61 (2026-12-06, 20:55) - and the table hook was dropped again.
+ *
+ * It reported exactly what a read-only write looks like: Canon's menu still
+ * opened, ML still absent.  patch_d6.c is explicit that a DIGIC 6 body can only
+ * patch RAM, so 0xFE743808 never changed; and the disassembly of gui_main_task
+ * shows why that address could not have helped anyway - its second instruction
+ * is memcpy(sp+4, 0xFE743808, 28), i.e. Canon copies the seven pointers onto
+ * its own stack before the first event arrives.  The task is the only seam.
+ *
+ * So the task override comes back, and the real fix is one line in init.c:
+ * the `if (ml_started) return;` guard used to block every task created after
+ * ML's init finished, which is precisely when Canon creates the GUI task.  That
+ * guard now lets 0xFE12B1F0 through and nothing else.
+ *
+ * The disassembly also confirms the loop ML was already running: msg_queue at
+ * gui_main_struct+0x30, counter at +0x0C, event->type at +0, dispatch through
+ * [sp+4+type*4].  The 5D4 struct layout turned out to be correct on this body. */
+#define CONFIG_BRINGUP_GUI_TASK_TAKEOVER
 
 /* Step 59 (2026-12-06, 20:05) - taking MENU away from Canon, for real.
  *

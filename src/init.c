@@ -129,8 +129,25 @@ my_task_dispatch_hook(
     
     if (ml_started)
     {
-        /* all task overrides should be done by now */
-        return;
+        /* Step 61: one override has to survive this flag.
+         *
+         * my_big_init_task() finishes and sets ml_started before Canon creates
+         * its GUI task, so the GUI takeover - the only one ML actually needs -
+         * was being blocked by this guard: registered, matched nothing, and the
+         * body went on using Canon's own menu, with no log line to say why.
+         *
+         * Patching the dispatch table instead does not work here.  This is a
+         * DIGIC 6 body, where only RAM can be patched (patch_d6.c), so writing
+         * 0xFE743808 is silently dropped; and in any case gui_main_task copies
+         * that table onto its own stack in its first two instructions, so there
+         * is nothing outside the task left to intercept.
+         *
+         * Letting this one address through is therefore the whole fix.  It
+         * cannot match anything but the GUI task: the address is a single known
+         * handler, compared with the Thumb bit masked off. */
+        thunk late_entry = (thunk) next_task->entry;
+        if (((uintptr_t) late_entry & ~(uintptr_t)1) != 0xFE12B1F0u)
+            return;
     }
 
     // Do nothing unless a new task is starting via the trampoile
@@ -894,18 +911,6 @@ static void my_big_init_task()
     boot_log("05a DisablePowerSave skipped");
     _ml_cbr_init();
     boot_log("05c _ml_cbr_init ok");
-
-#ifdef CONFIG_BRINGUP_GUI_HOOK_TABLE
-    /* Step 60: entry 0 of Canon's seven-pointer GUI dispatch table replaced
-     * with a wrapper that asks ML first.  Done here rather than from a task
-     * override because the GUI task is created after ml_started is set, which
-     * is exactly why the override never matched.  The table lives in ROM and
-     * gui_main_task reloads it every event, so one word is enough. */
-    {
-        extern void gmt_install(void);
-        gmt_install();
-    }
-#endif
     menu_init();
     boot_log("05d menu_init ok");
     debug_init();
