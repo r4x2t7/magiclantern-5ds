@@ -72,6 +72,38 @@ struct task *first_task = 0; // first item in the array of task structs
  * Called by DryOS when it is dispatching (or creating?)
  * a new task.
  */
+/* Step 62: "is this task being dispatched for the first time" used to be
+ * answered by comparing context->pc with task_trampoline.  That symbol is
+ * declared in stubs.S as 0x80001724 with the comment "5D4.133, placeholder",
+ * so on this body the comparison never held and the function returned on every
+ * task switch.  A one-slot cache answers the same question without that
+ * address. */
+static struct task *tdh_last_task;
+
+/* Step 62: what the hook saw, kept in plain memory only.
+ *
+ * boot_log() rewrites B2.TXT every 250 ms once its gate opens, and this hook
+ * runs inside the scheduler.  A blocking card transaction from there is one of
+ * the two plausible causes of the hang that got the hook switched off in the
+ * first place, so the hook records into these arrays and nothing else, and
+ * tdh_dump() writes them out later from ML's own task. */
+#define TDH_MAX 32
+void boot_log_hex(const char *label, unsigned int v);
+static volatile uint32_t tdh_entries[TDH_MAX];
+static volatile int tdh_n;
+static volatile int tdh_matches;
+static volatile int tdh_replaced;
+
+static void tdh_dump(void)
+{
+    boot_log_hex("K seen  ", (unsigned int) tdh_n);
+    boot_log_hex("K match ", (unsigned int) tdh_matches);
+    boot_log_hex("K repl  ", (unsigned int) tdh_replaced);
+    for (int i = 0; i < tdh_n && i < TDH_MAX; i++)
+        boot_log_hex("K entry", (unsigned int) tdh_entries[i]);
+}
+
+
 static void
 my_task_dispatch_hook(
         struct context **p_context_old,    /* on new DryOS (6D+), this argument is different (small number, unknown meaning) */
@@ -110,23 +142,18 @@ my_task_dispatch_hook(
     if (!next_task)
         return;
 
-#ifdef CONFIG_NEW_DRYOS_TASK_HOOKS
-    /* on new DryOS, first argument is not context; get it from the task structure */
-    /* this also works for some models with old-style DryOS, but not all */
-    struct context *context = next_task->context;
-#else
-    /* on old DryOS, context is passed as argument
-     * on some models (not all!), it can be found in the task structure as well */
-    struct context *context = p_context_old ? (*p_context_old) : 0;
-#endif
-    
-    if (!context)
-        return;
-    
 #ifdef CONFIG_TSKMON
     tskmon_task_dispatch(next_task);
 #endif
-    
+
+    /* Step 62: no context is read here any more.
+     *
+     * The only thing context was needed for was context->pc, and that gate is
+     * gone.  Keeping "if (!context) return" would leave a second, equally
+     * invisible way for this function to do nothing - and on a body where the
+     * context layout is inherited from the 5D4, that is not a risk worth
+     * carrying. */
+
     if (ml_started)
     {
         /* Step 61: one override has to survive this flag.
@@ -150,13 +177,33 @@ my_task_dispatch_hook(
             return;
     }
 
-    // Do nothing unless a new task is starting via the trampoile
-    if(context->pc != (uint32_t)task_trampoline)
+    /* Step 62: the trampoline gate, and why it is gone.
+     *
+     * task_trampoline is declared in stubs.S as 0x80001724, commented
+     * "5D4.133, placeholder".  On this body context->pc is never that value,
+     * so every call returned right here: the override table below was never
+     * searched, the card log never carried a single "T saw" line, and both
+     * attempts at taking the GUI task over were dead before they started.
+     *
+     * The gate is not needed for correctness.  A task's entry point is only
+     * read when the task begins, so replacing it while the task is already
+     * running is harmless and idempotent - it takes effect on a restart, which
+     * is exactly when it should.  Comparing against the previous task answers
+     * "a different task is being dispatched" without an address we do not have,
+     * and keeps the cost to one pointer compare per switch. */
+    if (next_task == tdh_last_task)
         return;
+    tdh_last_task = next_task;
 
     thunk entry = (thunk) next_task->entry;
 
-    qprintf("[****] Starting task %x(%x) %s\n", next_task->entry, next_task->arg, next_task->name);
+    /* Memory only - see tdh_dump().  The GUI task's own entry shows up here if
+     * it is ever dispatched, which is the single fact this trace exists for. */
+    if (tdh_n < TDH_MAX)
+        tdh_entries[tdh_n++] = (uint32_t) entry;
+
+    /* Step 62: no qprintf either.  This runs on every context switch and the
+     * old version printed a line per switch on the UART. */
 
     // Search the task_mappings array for a matching entry point
     extern struct task_mapping _task_overrides_start[];
@@ -170,36 +217,20 @@ my_task_dispatch_hook(
 #endif
         uintptr_t orig_code = (uintptr_t) mapping->orig;
         uintptr_t new_code  = (uintptr_t) entry;
-        thunk original_entry = mapping->orig;
-        extern void boot_log_hex(const char *label, unsigned int v);
 
         /* Step 59: a Thumb function has two representations, with and without
          * the low bit, and the two sides here do not agree on which one to
          * store: THUMB_FN() defines gui_main_task as 0xFE12B1F1, while the
          * entry Canon writes into its task creator may be 0xFE12B1F0.  A
-         * strict comparison therefore never matches, which is why the GUI
-         * task has never actually been overridden on this body - every press
-         * went to Canon, and MENU opened Canon's menu underneath ours.
-         * Comparing the code addresses rather than the pointers matches
-         * either spelling and cannot match the wrong task, because the
-         * address is the identity. */
+         * strict comparison therefore never matches.  Comparing the code
+         * addresses matches either spelling and cannot match the wrong task,
+         * because the address is the identity. */
         if( (orig_code & ~(uintptr_t)1) != (new_code & ~(uintptr_t)1) )
             continue;
 
-        if( (new_code & 0xFFFFF000u) == 0xFE12B000u )
-        {
-            boot_log_hex("T saw    ", (unsigned int) new_code);
-            boot_log_hex("T want   ", (unsigned int) orig_code);
-        }
-
-/* -- can't call debugmsg from this context */
-        qprintf("[****] Replacing task %x with %x\n",
-            original_entry,
-            mapping->replacement
-        );
-        boot_log_hex("T replace", (unsigned int) orig_code);
-
+        tdh_matches++;
         next_task->entry = mapping->replacement;
+        tdh_replaced++;
         break;
     }
 }
@@ -1044,6 +1075,21 @@ static void my_big_init_task()
          * body has settled, so boot-time GUI traffic does not use up its
          * budget before anyone has pressed a key. */
         ml_alive_ticks = tick;
+
+        /* Step 62: write out what the dispatch hook collected, from this task
+         * rather than from the scheduler.  Only when it changed, so a quiet
+         * body does not spend the log on repeats. */
+        if (tick >= 2 && (tick & 1) == 0)
+        {
+            static int last_n = -1, last_m = -1, last_r = -1;
+            if (tdh_n != last_n || tdh_matches != last_m || tdh_replaced != last_r)
+            {
+                last_n = tdh_n;
+                last_m = tdh_matches;
+                last_r = tdh_replaced;
+                tdh_dump();
+            }
+        }
 #if defined(CONFIG_BRINGUP_NO_CARD_EARLY) && !defined(CONFIG_BRINGUP_NO_CARD_AT_ALL)
         /* Open the card at t=5 s, not t=15 s: a body that dies at 8 s with
          * Err 70 never gets a second chance to write, and every short test
@@ -1363,20 +1409,22 @@ void boot_pre_init_task()
     // Install our task creation hooks
     qprint("[BOOT] installing task dispatch hook at "); qprintn((int)&task_dispatch_hook); qprint("\n");
     DryosDebugMsg(0, 15, "replacing task_dispatch_hook");
-    /* ===== TEMPORARY 5DS BRING-UP SWITCH (2026-12-06) =====
-     * Field log: markers 1..9 all fire, then the camera dies with a black
-     * screen at exactly the point DryOS starts switching tasks.  Two suspects
-     * fit that timing, and both are removed by skipping this store:
-     *   1. task_dispatch_hook's address (0x46EC) came from disassembling the
-     *      scheduler, so it may not be the real global - in which case this
-     *      store silently corrupts unrelated low SRAM;
-     *   2. my_task_dispatch_hook() dereferences next_task->context / ->name /
-     *      ->entry, i.e. it assumes a specific struct task layout.  If 5DS's
-     *      layout differs by even one field, the first context switch jumps
-     *      through a garbage pc.
-     * With the hook disabled the camera should at least reach Canon's normal
-     * screen.  If it does, re-enable it afterwards and fix the layout. */
-    // task_dispatch_hook = my_task_dispatch_hook;
+    /* ===== 5DS BRING-UP (2026-12-06, step 62): the hook is installed again =====
+     * It was disabled early on, when the body died at the exact moment DryOS
+     * began switching tasks, and two suspects were named: the address of the
+     * global, and the struct task layout.
+     *
+     * Both are now settled.  stubs.S carries the disassembly of the scheduler
+     * at 0xFEE9E082 - ldr r0,[pc] -> 0x46EC, ldr r3,[r0], blx r3 with
+     * (8, current_task, next) - so 0x46EC is the global and the call shape is
+     * this signature exactly.  The layout is settled too: ML already creates
+     * its own tasks through the same struct (0U ml_tasks=4, and those tasks
+     * run), so entry/name are where the header says.
+     *
+     * The one thing the old attempt did that must not be repeated is talking
+     * on the UART from here: this runs on every context switch.  The startup
+     * qprintf below is gone, and the diagnostic lines are bounded. */
+    task_dispatch_hook = my_task_dispatch_hook;
 
     /* 8: reached the point where the dispatch hook would be installed.  (The
      * store itself is disabled for this experiment - see above.)  Keeping the

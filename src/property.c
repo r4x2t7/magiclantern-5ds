@@ -58,6 +58,7 @@ global_property_handler(
     if (property == 0x80010001) return (void*)_prop_cleanup(global_token, property);
 #endif
 
+#ifdef CONFIG_BRINGUP_PROP_TRACE
     /* Bring-up trace (2026-12-06).
      *
      * This function is the only place where our code runs inside a Canon task
@@ -88,6 +89,14 @@ global_property_handler(
         if (((++prop_calls) & 0x1FF) == 0)
             boot_log_hex("0P calls", prop_calls);
     }
+#else
+    /* Step 62: the per-property trace is off.
+     *
+     * Canon emits these notifications dozens of times a second, and the card
+     * log is a 16 KB ring - the last read of it was almost entirely
+     * "0P prop=0x80020000" with the boot half already rotated out.  Which is
+     * why the line that mattered ("T saw", "K entry") could never be seen. */
+#endif
 
     for (int entry = 0; entry < actual_num_handlers; entry++)
     {
