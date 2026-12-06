@@ -940,6 +940,92 @@ void bringup_present_test(void)
 }
 #endif
 
+#ifdef CONFIG_BRINGUP_KEY_SHOW
+/* Step 53: stop identifying keys by arithmetic and read them off the screen.
+ *
+ * The sniffer proved that buttons arrive (type 0, and 0x04/0x05 is the SET
+ * press/release pair, exactly as gui.h claims), but mapping them to physical
+ * keys by "press it N times and count" kept failing: one press emits a burst of
+ * four or five entries, some of them housekeeping, and a wrong count silently
+ * invents a mapping that then gets copied into the port as truth - which is
+ * precisely how the 5D4 table in gui.h would have become a lie about this body.
+ *
+ * The display side is finished, so the honest instrument is the screen: every
+ * button event that is not housekeeping gets drawn in a corner, newest first,
+ * with its arg and obj.  Press MENU, read the number; press INFO, read the
+ * number.  No counting, no inference, and the reading is done by the person
+ * holding the camera.
+ *
+ * The header carries the number of button events seen so far, so "I pressed it
+ * and the box did not change" is also a definite answer - that key does not
+ * reach the ring at all.
+ */
+#define KEYBOX_X 40
+#define KEYBOX_Y 40
+#define KEYBOX_W 330
+#define KEYBOX_H 160
+
+static unsigned int keybox_hist[5][3];
+static int keybox_n;
+static unsigned int keybox_total;
+
+static int keybox_noise(unsigned int param)
+{
+    /* 0x54 opens every burst, 0x11 / 0x0F close it, 0x6A carries a pointer.
+     * None of them distinguishes one physical key from another. */
+    return param == 0x54 || param == 0x11 || param == 0x0F || param == 0x6A;
+}
+
+void bringup_key_show(unsigned int param, unsigned int arg, unsigned int obj)
+{
+    if (rgb_vram_info == NULL) return;
+
+    keybox_total++;
+
+    if (!keybox_noise(param))
+    {
+        for (int i = 4; i > 0; i--)
+        {
+            keybox_hist[i][0] = keybox_hist[i - 1][0];
+            keybox_hist[i][1] = keybox_hist[i - 1][1];
+            keybox_hist[i][2] = keybox_hist[i - 1][2];
+        }
+        keybox_hist[0][0] = param;
+        keybox_hist[0][1] = arg;
+        keybox_hist[0][2] = obj;
+        if (keybox_n < 5) keybox_n++;
+    }
+
+    bmp_fill(COLOR_GRAY(6), KEYBOX_X, KEYBOX_Y, KEYBOX_W, KEYBOX_H);
+    bmp_draw_rect(COLOR_GRAY(35), KEYBOX_X, KEYBOX_Y, KEYBOX_W, KEYBOX_H);
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(70), COLOR_BG),
+               KEYBOX_X + 10, KEYBOX_Y + 6, "ML key echo  ev=%u", keybox_total);
+
+    int y = KEYBOX_Y + 28;
+    for (int i = 0; i < keybox_n; i++)
+    {
+        if (i == 0)
+            bmp_draw_rect(COLOR_YELLOW, KEYBOX_X + 8, y + 2, 3, 16);
+
+        bmp_printf(FONT(i == 0 ? FONT_LARGE : FONT_MED,
+                        i == 0 ? COLOR_WHITE : COLOR_GRAY(60), COLOR_BG),
+                   KEYBOX_X + 18, y,
+                   "%02X", keybox_hist[i][0]);
+
+        if (i == 0)
+        {
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(60), COLOR_BG),
+                       KEYBOX_X + 120, y + 4, "arg=%X obj=%X",
+                       keybox_hist[i][1], keybox_hist[i][2]);
+        }
+        y += 26;
+    }
+
+    ml_refresh_display_needed = 1;
+    refresh_yuv_from_rgb();
+}
+#endif
+
 #ifdef CONFIG_BRINGUP_UI_TOAST
 /* Step 42, second half: take it back.  If this works, ML can draw and un-draw
  * at will, which is the whole prerequisite for menu-on-demand UI. */

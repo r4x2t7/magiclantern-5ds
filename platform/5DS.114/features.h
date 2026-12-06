@@ -170,6 +170,24 @@
  * log that carries no timestamps.
  */
 #define CONFIG_BRINGUP_GUI_EVENT_SNIFF
+
+/* Step 53 (2026-12-06, 19:10) - read the key code off the screen.
+ *
+ * "Press it N times and count" got the SET pair right (0x04 press, 0x05
+ * release) but could not separate MENU / INFO / Q from it: one press emits a
+ * burst of four or five entries, some of which are housekeeping that repeats,
+ * so the counts do not stay clean.  Guessing there would have copied a wrong
+ * table into the port and every later menu bug would have been blamed on
+ * something else.
+ *
+ * With drawing and presenting finished, the display itself is the instrument:
+ * every non-housekeeping button event is drawn in the corner, newest first,
+ * with arg and obj, and the header counts all button events.  The person
+ * holding the camera reads the number back.  That is a direct measurement
+ * instead of an inference, and "I pressed it and the counter did not move" is
+ * a definite answer too.
+ */
+#define CONFIG_BRINGUP_KEY_SHOW
 /* Step 44 result: the scan found exactly ONE 960x540 MARV - the very one we
  * already write (0x034C6100 / bitmap 0x032CBD00) - painted it solid red, and
  * the screen did not change at all.  So there is no "other buffer" to find:

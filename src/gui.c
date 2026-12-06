@@ -301,6 +301,18 @@ void bringup_gui_event_sniff(void)
         boot_log_hex("PG arg    ", p[2]);
         boot_log_hex("PG obj    ", p[3]);
         logged++;
+
+#ifdef CONFIG_BRINGUP_KEY_SHOW
+        /* Step 53: show it.  Reading the code off the screen is the only
+         * identification method that cannot be wrong - no counting, no
+         * inference from order, and it also answers "did this key reach the
+         * ring at all", because the counter in the box moves for every event. */
+        if (p[0] == 0)
+        {
+            extern void bringup_key_show(unsigned int, unsigned int, unsigned int);
+            bringup_key_show(p[1], p[2], p[3]);
+        }
+#endif
     }
 
     if (real) idle = 0;
