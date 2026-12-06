@@ -1139,7 +1139,11 @@ static uint32_t *mp_surface(void)
 
 static int mp_stride(void)
 {
-    return (rgb_vram_info && rgb_vram_info->width) ? rgb_vram_info->width : 960;
+    /* A wrong stride would put a 2 MB paint across whatever follows the
+     * surface, so anything that is not a plausible line length falls back to
+     * the one this body uses. */
+    int w = rgb_vram_info ? (int) rgb_vram_info->width : 0;
+    return (w > 0 && w <= 2048) ? w : 960;
 }
 
 static int mp_alloc(void)
@@ -1173,8 +1177,37 @@ static int mp_alloc(void)
 
 static int mp_save(void)
 {
+    /* Step 57: rgb_vram_preinit() used to be called from the key echo box when
+     * the sniffer opened its gate.  That box is retired, nothing else touched
+     * the pointer, and mp_surface() therefore returned NULL - which short-
+     * circuited this function before mp_alloc() ever ran.  The log showed four
+     * "P7 no backup - not opening" lines and not a single P6 line, and that
+     * absence is what identified the short circuit rather than a rejected
+     * allocation. */
+    if (rgb_vram_info == NULL) rgb_vram_preinit();
+    if (rgb_vram_info == NULL)
+    {
+        boot_log("P7 no MARV yet");
+        return 0;
+    }
+
+    /* rgb_vram_preinit() trusts the Canon global; refresh_yuv_from_rgb() has
+     * always checked the signature afterwards, and this path writes megabytes,
+     * so check it here too before touching a single pixel. */
+    if (rgb_vram_info->signature != 0x5652414D)
+    {
+        boot_log_hex("P7 bad MARV ", (unsigned int) rgb_vram_info->signature);
+        rgb_vram_info = NULL;
+        return 0;
+    }
+
     uint32_t *s = mp_surface();
-    if (!s || !mp_alloc()) return 0;
+    if (!s) return 0;
+
+    boot_log_hex("P6 surface ", (unsigned int) s);
+    boot_log_hex("P6 wh      ", ((unsigned int) rgb_vram_info->width << 16) | rgb_vram_info->height);
+
+    if (!mp_alloc()) return 0;
 
     int stride = mp_stride();
     for (int r = 0; r < mp_h; r++)
