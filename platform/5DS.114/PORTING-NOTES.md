@@ -148,6 +148,56 @@ calls `rgb_vram_preinit()` itself whenever the pointer is still NULL, so the
 "Canon has not filled the global yet" race disappears instead of being slept
 through.
 
+### 3.2 Text: the fonts load, but only after closing a DMA-allocator gap
+
+With pixels proven, the next layer is text, and text needs fonts. This body is
+`CONFIG_NO_BFNT`, so every glyph comes from RBF files on the card, loaded by
+`_load_fonts()` — which had never once succeeded here, because
+`CONFIG_BRINGUP_NO_CARD_EARLY` deferred it and nothing re-ran it. Running it
+again after the card opened was necessary but not sufficient:
+
+```
+04q fio_malloc NULL
+04n read   = 0x00000000
+04n magic1 = 0x00000000
+```
+
+`fio_malloc()` expands to `__mem_malloc(len, MEM_TEMPORARY | MEM_DMA)`, and
+`search_for_allocator()` only accepts a pool that provides `malloc_dma`. On this
+body the three pools that do — `shoot_malloc`, `srm_malloc` and
+`AllocateMemory` — all fail the free-space test because
+`CONFIG_MEMINFO_STUBS_UNVERIFIED` makes their pool queries return zero. ML's own
+pool (the one with 688 KB free, logged as `04c0 malloc pool free`) has no
+`malloc_dma` at all. Net effect: **every `MEM_DMA` request on 5DS returns
+NULL**, and the font reader never gets its staging buffer.
+
+Step 40 works around it inside `font_read()`: when `fio_malloc()` fails, read
+straight into the cached destination with `_FIO_ReadFile()`, and wrap the
+transfer in `dcache_clean_inval_range()` (clean+invalidate by MVA,
+`mcr p15,0,<addr>,c7,c14,1`, 32-byte lines) so the CPU does not keep hitting
+lines that hold pre-transfer data. The card log marks this path
+`04r direct dma read`; a font that loaded prints `04o loaded <height>`.
+
+On the body `ML/FONTS/{term12,term20,argnor23,argnor28,argnor32}.RBF` then load,
+`bmp_printf()` renders, and the first UI is visible
+(`screenshots/5ds-hud-panel-2026-12-06.jpg`).
+
+The workaround is not the real fix. The same gap reaches `beep()`'s WAV buffers
+and the video bulk-transfer buffer, so the allocator has to be completed
+eventually — either give ML's pool a DMA path, or re-derive
+`GetMemoryInformation` so `shoot_malloc` reports usable space.
+
+Two smaller traps on the way, worth knowing:
+
+* `font_by_name()` builds `ML/FONTS/%s.RBF` with an upper-case extension while
+  `data/fonts` ships lower-case names. It now tries both, and logs the path it
+  used, so a future "font is right there but does not load" is one log line
+  instead of a screen.
+* the display test function was originally compiled out by the same switch that
+  disabled the test *bar*, so turning the bar off also disabled the UI code and
+  the body drew nothing at all. The bar now has its own switch
+  (`CONFIG_BRINGUP_BAR_TEST`).
+
 ---
 
 ## 4. Open items
@@ -162,6 +212,14 @@ through.
   `XimrExe` are no longer needed at all).
 * `DISPLAY_IS_ON` is still `*(int *)0x58f4`, a 5D4 leftover; step 35 logs it as
   `P7 disp_on` and it must be re-derived before the refresh can be gated on it.
+* **Allocator**: `MEM_DMA` requests have no pool on this body (see 3.2), worked
+  around only inside `font_read()`. `beep`'s WAV buffers and the bulk-transfer
+  buffer will fail the same way. Either add a DMA path to ML's pool or re-derive
+  `GetMemoryInformation`.
+* **UI layout**: the 300×150 panel at (16,306) covers Canon's mode / quality
+  indicators in P mode, and ML's own module-loading notice prints at the bottom
+  edge on top of `Q CLOSE`. The layout needs a home that does not fight the
+  stock screen — a narrow strip, or a panel only while the menu is open.
 * Large partitions / exFAT, once the UI is up.
 
 ---
@@ -177,7 +235,10 @@ current setting written above each `#define`. Summary:
 | `CONFIG_BRINGUP_VRAM_MSLEEP` | on | one `msleep(100)` where the poll used to be |
 | `CONFIG_BRINGUP_VRAM_PROBE` | on | read-only probe of the MARV at t≈25 s |
 | `CONFIG_BRINGUP_VRAM_DRAW_TEST` | off | paint two raw blocks (step 34; superseded) |
-| `CONFIG_BRINGUP_VRAM_REFRESH_TEST` | on | run the full ML path by hand at t≈25 s |
+| `CONFIG_BRINGUP_VRAM_REFRESH_TEST` | on | run the display test function at t≈25 s |
+| `CONFIG_BRINGUP_BAR_TEST` | off | the red/white bar inside that function (step 35 evidence) |
+| `CONFIG_BRINGUP_HUD_DEMO` | on | HUD + 300×150 panel, the first UI |
+| `CONFIG_BRINGUP_LATE_FONTS` | on | `_load_fonts()` right after the card opens |
 | `CONFIG_VRAM_REFRESH_SKIP` | off | used to stop the whole refresh |
 | `CONFIG_VRAM_REFRESH_NO_XIMR` | on | refresh runs, only the 5D4 `XimrExe` call is dropped |
 | `CONFIG_BRINGUP_NO_REDRAW_FROM_PROP` | on | no fake key from property handlers |

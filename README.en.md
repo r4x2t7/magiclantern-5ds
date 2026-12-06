@@ -8,21 +8,28 @@ contains the 5Ds platform directory (`platform/5DS.114`) plus the boot, GUI and
 display fixes needed to get ML running on that body.
 
 > **Status (2026-12-06): the camera boots with ML loaded, ML stays alive, and ML
-> now draws on the rear screen.**
+> now draws text and a panel on the rear screen.**
 > All 24 feature inits complete, the property system is registered and working,
 > ML tasks run, and the body takes pictures, plays back and answers its buttons
 > exactly like stock firmware. The full drawing path — indexed buffer →
 > `indexed2rgb()` with alpha → Canon's 960×540 RGBA layer — has now been run on
 > hardware and the pixels appear over the live Canon UI, with no `XimrExe` call.
-> **There is no ML menu yet**, but the display is no longer a research problem.
+> RBF font loading and `bmp_printf` text output are working too.
+> **Menu interaction is not there yet**, but display, fonts and layout have all
+> been verified on the body.
 
-![Magic Lantern drawing on the 5Ds rear screen](screenshots/5ds-rgb-path-2026-12-06.jpg)
+![ML HUD and panel on the 5Ds rear screen](screenshots/5ds-hud-panel-2026-12-06.jpg)
 
-*Step 35, 2026-12-06. A 400×60 bar drawn by ML's own `bmp_vram()` →
-`refresh_yuv_from_rgb()` path, on top of Canon's live shooting screen: left half
-`COLOR_RED`, right half `COLOR_WHITE`, so the picture also confirms the channel
-order and the 720×480 crop. Where ML wrote nothing, Canon's UI is untouched —
-the alpha path works. Shot on the body with `autoexec.bin` from this tree.*
+*Step 40, 2026-12-06. A one-line HUD at the top left (`ISO 100 F2.8 1/250`,
+right aligned, with a 1 px hairline under it) and a 300×150 dark panel at the
+bottom left (title `ML 5DS`, two value rows, a 2 px amber selection mark on the
+left, `Q CLOSE` at the bottom), all drawn by ML's own path over Canon's live
+screen. The glyphs come from the RBF files on the card, which means font
+loading, the width table and glyph rendering all work. Shot on the body with
+`autoexec.bin` from this tree.*
+
+The earlier, simpler two-colour bar (RGB path only, no text):
+![RGB path verification bar](screenshots/5ds-rgb-path-2026-12-06.jpg)
 
 Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NOTES.md`](platform/5DS.114/PORTING-NOTES.md)**
 
@@ -37,9 +44,11 @@ Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NO
 | Canon property notifications (PropMgr callbacks) | yes, verified over 60 s |
 | ML tasks `console`, `module`, `debug`, `redraw` | yes |
 | **ML drawing: indexed → RGBA → screen** | **yes, verified on the body** |
+| **RBF font loading + `bmp_printf` text** | **yes, verified on the body** |
+| **HUD + panel layout (first UI)** | **yes, verified on the body** |
 | Photo capture, playback, Canon buttons | yes |
 | Card log (`B2.TXT` in the card root) | yes, throttled to 1 write / 250 ms |
-| ML menu / overlays / liveview | not yet — next step |
+| Menu interaction (open, page, change values) | not yet — next step |
 | Diagnosis of liveview, zebra, focus peaking | not yet |
 | Large partitions / exFAT | not yet |
 

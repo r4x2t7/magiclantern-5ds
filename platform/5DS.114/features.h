@@ -44,8 +44,15 @@
  *   bar missing, log sane    -> copy ran but photo mode is not compositing
  *   Err 70 / black           -> the copy is unsafe and needs throttling
  */
+/* Step 38: this switch now only decides whether the display test function
+ * exists and gets called; what it draws is controlled by BAR_TEST and
+ * HUD_DEMO below.  Turning it off disabled the whole function, UI included,
+ * so the build drew nothing at all. */
 #define CONFIG_VRAM_REFRESH_NO_XIMR
 #define CONFIG_BRINGUP_VRAM_REFRESH_TEST
+/* The red/white bar from step 35 - its job is done and it sits where the UI
+ * panel now goes. */
+/* #define CONFIG_BRINGUP_BAR_TEST */
 
 /* BISECT STEP 36 (2026-12-06, 17:20) - "the bar is on the screen, now the text".
  *

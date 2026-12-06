@@ -86,18 +86,41 @@ uint32_t font_by_name(char *file, uint32_t fg_color, uint32_t bg_color)
         return FONT_CANON;
     }
     
-    /* was not loaded, try to load */
+    /* was not loaded, try to load.
+     *
+     * The RBF files shipped in data/fonts are lower-case (term12.rbf), while
+     * this call has always asked for the upper-case ".RBF" that old ML
+     * packages used.  On the 5Ds Canon's FIO is case sensitive, so the file
+     * is right there on the card and the size probe still fails - which is
+     * how a full ML/FONTS directory produced "P9 no font bitmap".  Try both
+     * extensions, and an explicit drive-letter path as a last resort, then
+     * name the file that actually worked so the card log answers this
+     * question next time instead of the screen. */
     char filename[128];
-    snprintf(filename, sizeof(filename), "ML/FONTS/%s.RBF", file);
-    
-    uint32_t size;
-    if((FIO_GetFileSize( filename, &size ) != 0) || (size == 0))
+    uint32_t size = 0;
+    int found = 0;
+    const char *prefix[2] = { "ML/FONTS/", "B:/ML/FONTS/" };
+    const char *suffix[2] = { ".RBF", ".rbf" };
+
+    for (int p = 0; p < 2 && !found; p++)
+    {
+        for (int s = 0; s < 2 && !found; s++)
+        {
+            snprintf(filename, sizeof(filename), "%s%s%s", prefix[p], file, suffix[s]);
+            if ((FIO_GetFileSize(filename, &size) == 0) && size)
+                found = 1;
+        }
+    }
+
+    if (!found)
     {
         /* failed to load, return default font */
+        boot_log("04k font missing");
         beep();
         bmp_printf(FONT_CANON, 0, 0, "%s not found", file);
         return FONT_CANON;
     }
+    boot_log(filename);
     
     void *font = new_font();
     
@@ -166,6 +189,22 @@ static inline char* FAST rbf_font_char(font* f, int ch)
     return 0;
 }
 //-------------------------------------------------------------------
+/* ARMv7 data-cache maintenance by MVA: mcr p15,0,<addr>,c7,c14,1 is
+ * "clean and invalidate by MVA".  Needed whenever a Canon DMA read fills a
+ * cacheable buffer - without it the CPU keeps hitting lines that hold the
+ * data from before the transfer. */
+static void dcache_clean_inval_range(void *addr, unsigned int len)
+{
+    unsigned int a = (unsigned int) addr & ~31u;
+    unsigned int end = (unsigned int) addr + len;
+
+    for (; a < end; a += 32)
+        asm volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(a) : "memory");
+
+    asm volatile("dsb" ::: "memory");
+    asm volatile("isb" ::: "memory");
+}
+
 // Read data from SD file using uncached buffer and copy to cached
 // font memory
 static int font_read(FILE* fd, unsigned char *dest, int len)
@@ -181,6 +220,29 @@ static int font_read(FILE* fd, unsigned char *dest, int len)
         bytes_read += FIO_ReadFile(fd, ubuffer, len);
         memcpy(dest, ubuffer, len);
         fio_free(ubuffer);
+    }
+    else
+    {
+        /* 5DS bring-up: fio_malloc() asks for MEM_DMA, and the only allocators
+         * that advertise DMA are shoot_malloc and srm_malloc - both of whose
+         * pool queries read zero until GetMemoryInformation is re-derived on
+         * this body (see CONFIG_MEMINFO_STUBS_UNVERIFIED).  So every MEM_DMA
+         * request returns NULL here, which is exactly what the card said:
+         *
+         *     04q fio_malloc NULL
+         *     04n read    = 0
+         *
+         * and that is why no font ever loaded even with the right file path.
+         *
+         * Read straight into the destination instead.  It is a normal cached
+         * malloc block, so the range is cleaned+invalidated around the DMA
+         * transfer; otherwise the CPU would keep reading whatever the cache
+         * held before Canon filled it. */
+        extern int _FIO_ReadFile(FILE* stream, void* ptr, size_t count);
+        boot_log("04r direct dma read");
+        dcache_clean_inval_range(dest, len);
+        bytes_read = _FIO_ReadFile(fd, dest, len);
+        dcache_clean_inval_range(dest, len);
     }
 
     return bytes_read;
@@ -201,6 +263,7 @@ static int rbf_font_load(char *file, font* f, int maxchar)
     FILE *fd = FIO_OpenFile(file, O_RDONLY | O_SYNC);
     if (!fd)
     {
+        boot_log("04m open fail");
         return 0;
     }
     
@@ -210,6 +273,9 @@ static int rbf_font_load(char *file, font* f, int maxchar)
     // check size read is correct and magic numbers are valid
     if ((i != sizeof(font_hdr)) || (f->hdr.magic1 != RBF_HDR_MAGIC1) || (f->hdr.magic2 != RBF_HDR_MAGIC2))
     {
+        boot_log_hex("04n read   ", i);
+        boot_log_hex("04n magic1 ", f->hdr.magic1);
+        boot_log_hex("04n magic2 ", f->hdr.magic2);
         return 0;
     }
     
@@ -234,6 +300,7 @@ static int rbf_font_load(char *file, font* f, int maxchar)
     /* hardcoded tab width: 4 spaces */
     f->wTable['\t'] = f->wTable[' '] * 4;
 
+    boot_log_hex("04o loaded ", f->hdr.height);
     return 1;
 }
 

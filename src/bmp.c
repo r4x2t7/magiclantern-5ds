@@ -350,6 +350,11 @@ void bringup_refresh_test(void)
         return;
     }
 
+    /* Step 38: the bar was step 35's evidence and it is kept behind its own
+     * switch, separate from the function itself.  Keeping them in one define
+     * made "turn the bar off" also mean "do not run this function at all" -
+     * which is exactly why step 38 showed neither the bar nor the UI. */
+#ifdef CONFIG_BRINGUP_BAR_TEST
     /* bmp_vram() is indexed + BMP_HDMI_OFFSET, i.e. ML's (0,0) is the
      * top-left pixel of the visible 720x480 area, exactly like bmp_printf. */
     uint8_t *b = bmp_vram();
@@ -370,6 +375,7 @@ void bringup_refresh_test(void)
     boot_log_hex("P7 rgba red", rgba[60 * BMPPITCH + 220]);
     boot_log_hex("P7 rgba wht", rgba[60 * BMPPITCH + 400]);
     boot_log("P7 refresh done - bar should be on screen");
+#endif
 
 #ifdef CONFIG_BRINGUP_HUD_DEMO
     /* Step 37: the first real UI, and the font test at the same time.
