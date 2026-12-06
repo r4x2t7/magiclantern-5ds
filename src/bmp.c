@@ -1302,6 +1302,22 @@ void lvp_apply_vram(void)
     vram_lv.pitch  = lvp_pitch;
     vram_lv.width  = lvp_pitch / 2;      /* YUYV: 2 bytes per pixel */
     vram_lv.height = lvp_lines;
+    /* Step 73: feed the very same pointer the diagnostic histogram reads.
+     * get_yuv422_vram() used to CACHEABLE() the DispVCtrl address, which on
+     * this body clears bit30 and lands on 0x3F42xxxx - a different, static
+     * region.  That is why the official histogram/spotmeter/percentage were
+     * frozen at the same values on a black frame, a white frame and a normal
+     * frame, while lvp_draw_hist (raw pointer) always showed real changes.
+     * Canon writes the LV frame through this uncached/alias view; reading it
+     * back through the same view is the only thing proven to work here. */
+    vram_lv.vram = (void *) lvp_ptr;
+}
+
+/* Step 73: let vram.c refresh the frame pointer without exposing the probe
+ * internals.  Returns 0 until the geometry measurement has completed. */
+uint32_t lvp_frame_ptr(void)
+{
+    return lvp_geometry_ready() ? lvp_ptr : 0;
 }
 
 static void lvp_step(void)
@@ -1954,6 +1970,15 @@ int bringup_menu_demo_key(unsigned int key)
              * which is why pressing INFO over "Overlay" did nothing on screen. */
             if (mp_sel == 0) bringup_set_gdraw(!bringup_get_gdraw());
             else if (mp_sel == 1) bringup_toggle_zebra();
+            /* Step 74: wipe the stale overlay immediately.  Once global_draw
+             * goes 0 the livev task parks in while(!zebra_should_run()) and
+             * never erases the pixels it already drew, which is why the user
+             * had to leave and re-enter LV before the screen changed.  On this
+             * RGBA port clrscr() only clears ML's indexed buffer: transparent
+             * pixels do not overwrite the RGBA surface during the conversion,
+             * so Canon's own UI survives (steps 42/47/48 proved the round
+             * trip).  mp_draw() then repaints the menu and presents it. */
+            clrscr();
             mp_draw();
             return 1;
         }

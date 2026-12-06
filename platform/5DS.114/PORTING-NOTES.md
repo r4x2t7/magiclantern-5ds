@@ -666,3 +666,165 @@ so the check is local-vs-card after deployment, never across builds.
   is no address to add; this remains the last, hardest block.
 - **No exposure value is changed by this build.** `prop_request_change` is a
   stub until a switch is explicitly defined and code calls it.
+
+## 9. Step 74 - fix the data, not the drawing (2026-12-07, offline)
+
+Built while the battery was charging.  No camera was available, so this step
+is static analysis plus a compile; the hardware verdict is the next card read.
+
+### 9.1 Where step 72 stopped
+
+The last OVL.TXT proved the *draw* pipeline is healthy:
+
+    get_global_draw = 1   should_run = 1
+    draw_call = draw_pass = 0x17B   hiprio_beat = 0x17C
+    every GD_* clause = 1
+
+The user's three photos (black / white / normal) nevertheless showed the same
+frozen histogram, the same green peak, the same centre percentage and no zebra
+stripes.  So the gate is open and the brush is moving; what is wrong is the
+pixels it reads, plus a second gate that was never instrumented.
+
+### 9.2 Cause 1 - the 0x7F... / 0x3F... LV frame alias
+
+`DispVCtrl+0x78` reads `0x7F424000` / `0x7F81E800` on this body.  Canon writes
+the LV frame through that uncached/alias view.  `CACHEABLE()` in
+`src/mem_defs.h` is `x & ~0x40000000`, so every generic ML reader turned it
+into `0x3F42xxxx` - a different region that never changes.  The diagnostic
+page `lvp_draw_hist()` reads the raw pointer and always showed real scene
+changes, which is the only data source proven on hardware.
+
+Step 73 patched the final assignment in `get_yuv422_vram()`.  Three readers
+were still left, now all routed through `lvp_frame_ptr()`:
+
+- `get_yuv422buffer()` (`CONFIG_DIGIC_678X` branch), and therefore
+  `get_lcd_422_buf()` / `get_fastrefresh_422_buf()`;
+- `get_spot_motion()`'s `vr1`/`vr2` (`vr1` was already the raw alias, `vr2`
+  was not);
+- `draw_zebra_and_focus()`'s focus-peak path (behind `FEATURE_FOCUS_PEAK`,
+  currently off, patched so enabling it later cannot reintroduce the bug).
+
+`CACHEABLE()` itself is deliberately **not** redefined.  `FIO_ReadFile()`,
+`FIO_WriteFile()`, EDMAC and RAW all depend on its current meaning; a
+platform-wide override would break card I/O and DMA semantics.  The fix is
+surgical, only on LV frame reads.
+
+### 9.3 Cause 2 - `lv_luma_is_accurate()`
+
+In photo mode the official gate is:
+
+    get_expsim() && get_digic_iso_gain_photo() == 1024
+
+`get_digic_iso_gain_photo()` returns 1024 by default (so that half is fine),
+but `get_expsim()` reads `_expsim` from `PROP_LIVE_VIEW_VIEWTYPE`.  If it is
+0, `draw_zebras()`, the waveform routine, `falsecolor.c` and several
+histogram paths all bail out - precisely "no zebra, histogram never changes".
+This gate was not in OVL.TXT at all, which is why step 72 could not see it.
+
+`CONFIG_BRINGUP_LUMA_GATE_BYPASS` forces it open for bring-up, and OVL.TXT now
+logs `luma_gate`, `luma_official` (the un-bypassed verdict), `iso_gain` and
+the existing `expsim` slot, so the real behaviour can be restored from a
+measurement instead of a guess.
+
+### 9.4 ROM check - is `PROP_LIVE_VIEW_VIEWTYPE` right on 5DS?
+
+Yes, as far as the firmware is concerned:
+
+- ROM1.BIN contains `SetLvExpSimulationToStorage(%d)`,
+  `SetLvExpSimulationToWinSystem(%d)`,
+  `PROP_LIVE_VIEW_VIEWTYPE_SELECT: %d -> %d`,
+  `PROP_LV_VIEWTYPE_MOVIE is to be abolished`, and
+  `DisplayPropertyEvent_Value_LiveViewViewtypeSelect Data(%d)`.
+- `0x80000034` occurs 11 times as a literal; the hits at `0xFE9E2A98` /
+  `0xFE9E4E3C` sit inside the property table, where the surrounding words are
+  a clean run of `0x80000002 .. 0x80000030` property IDs.
+- `PROP_LIVE_VIEW_VIEWTYPE_SELECT` has one Thumb ADR reference at
+  `0xFE401CE6`, i.e. real code owns the string.
+
+ML already registers the handler (`propvalues.c:83`
+`volatile PROP_INT(PROP_LIVE_VIEW_VIEWTYPE, _expsim);` and
+`movtweaks.c:697 PROP_HANDLER(PROP_LIVE_VIEW_VIEWTYPE)`).  So neither the ID
+nor the handler is the problem: the gate is closed by the body's current
+ExpSim state (or by a property notification that never arrived during this
+bring-up).  Bypassing it is the correct temporary measure; the permanent fix
+is to confirm `_expsim` on hardware, not to change the property ID.
+
+### 9.5 Cause 3 - `magic.cfg` was never loaded
+
+`CONFIG_BRINGUP_NO_CARD_EARLY` compiles `config_load()` out of the boot path
+(card I/O inside Canon's startup window = Err 70), and the deferred
+`_find_ml_card()` at `tick == 1` never followed up.  `MAGIC.CFG` on the card
+contains only `disp.mode.x = 195`, so every boot fell back to the CONFIG_INT
+defaults (`global.draw = 3`, `zebra.draw = 1`) - the reported "always on at
+power-on".
+
+`CONFIG_BRINGUP_DEFER_CONFIG`:
+
+- calls `config_load()` once, from the parked task after `_load_fonts()`,
+  well outside the boot window;
+- makes the bring-up toggles set a RAM flag `bringup_config_dirty` only;
+  the parked task turns it into the official `config_save()` within 5 s.
+  **No GUI hook ever touches the card** - the rule this whole port rests on;
+- maps the ON/OFF menu row onto the official Global Draw values `0` / `3`
+  (OFF / "ON, all modes") instead of the old `0` / `1`, so `magic.cfg` ends
+  up byte-for-byte what a real ML Overlay menu would write.
+
+### 9.6 Immediate visual feedback
+
+`global_draw = 0` parks `livev_hiprio_task` in `while (!zebra_should_run())`,
+which never erases the pixels it already drew.  The INFO handler now calls
+`clrscr()` before repainting the menu.  On this RGBA port that is safe:
+`clrscr()` clears only ML's indexed buffer, and transparent pixels do not
+overwrite the RGBA surface during conversion, so Canon's UI survives
+(steps 42/47/48 proved the round trip).  `redraw()` is deliberately NOT used -
+`CONFIG_BRINGUP_NO_REDRAW_FROM_PROP` exists because injecting GUI events into
+Canon's queue killed PropMgr in step 17.
+
+### 9.7 Build
+
+    PATH="/c/Users/jw/arm-toolchain/shim:/c/msys64/usr/bin:$PATH" \
+      make -C platform/5DS.114 ARM_BINPATH=/c/Users/jw/arm-toolchain/bin \
+      build/autoexec.bin
+
+`EXIT=0`; only the known Makefile target-override and linker RWX warnings.
+`build/magiclantern.bin` 315876 B, `autoexec.bin` **319744 B** (step 72 was
+319488 B), MD5 `a5708ed76146ae1e0ccb021bbb88f5e7`, whole-file XOR `0x0`.
+`xor_chk.py` is a one-shot footer fixup: re-running it on an already-fixed
+binary reports "Footer magic error" by design and writes nothing.
+
+New/changed symbols verified present in the ELF: `bringup_config_dirty`,
+`lv_luma_is_accurate`, `lvp_frame_ptr`, `lvp_apply_vram`,
+`get_lcd_422_buf`, `get_fastrefresh_422_buf`, `bringup_overlay_gates`,
+`config_save`, `config_load`, `get_digic_iso_gain_photo`.
+
+### 9.8 What the next hardware run must read
+
+OVL.TXT grew from 32 to 40 slots.  The decisive new lines:
+
+    lv_frame_raw / lv_frame_disp / vram_lv_ptr / lcd_422_ptr /
+    fastrefresh_ptr
+
+All five must be the same `0x7F42xxxx` / `0x7F81Exxx` value.  Any `0x3F...`
+means `CACHEABLE()` is still in that path.  Then:
+
+    luma_gate = 1, luma_official = 0  -> bypass active, official gate closed
+    expsim = 0                        -> confirms why zebra never drew
+
+Behaviour to check on screen: histogram/percentage react to a black vs white
+scene, zebra stripes appear, toggling Overlay OFF clears the OSD immediately
+(without leaving LV), and after a power cycle the setting stays off.
+
+The three switches in `features.h` are independent
+(`CONFIG_BRINGUP_LV_FRAME_ALIAS`, `CONFIG_BRINGUP_LUMA_GATE_BYPASS`,
+`CONFIG_BRINGUP_DEFER_CONFIG`) so one card flash can bisect any regression.
+
+### 9.9 Still deliberately not done
+
+- The bring-up menu is still a hand-written 4-row panel.  Bridging it to the
+  official `menu_add("Overlay", zebra_menus, ...)` / Global Draw 4-way menu is
+  the next structural step; it needs the official GUI event path, which is
+  exactly what `CONFIG_BRINGUP_NO_REDRAW_FROM_PROP` is holding back.
+- EDMAC / RAW / MLV / dual ISO / audio: unchanged, still the last block.  On
+  every DIGIC 6 reference port those stubs are `0x????????`; there is no
+  address to add yet.
+

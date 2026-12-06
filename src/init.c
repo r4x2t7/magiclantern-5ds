@@ -905,10 +905,14 @@ void boot_log_hex(const char *label, unsigned int v)
 static void ovl_dump(void)
 {
     extern void bringup_overlay_gates(uint32_t *g);
-    uint32_t g[32];
+    uint32_t g[40];
     bringup_overlay_gates(g);
 
-    static const char *name[32] = {
+    /* Step 74: eight more slots log the LV frame addresses themselves, so one
+     * card read proves whether the overlay is looking at the same buffer the
+     * diagnostic histogram reads - and logs the raw luma gate inputs that the
+     * bring-up bypass is standing in for. */
+    static const char *name[40] = {
         "global_draw", "zebra_draw", "lv", "lv_paused",
         "lv_disp_mode", "gui_state", "gui_mode", "display_on",
         "bmp_is_on", "job_ready", "LVApp_dialog", "get_global_draw",
@@ -916,13 +920,15 @@ static void ovl_dump(void)
         "idle_gdraw_off", "is_zoom_no_z", "hiprio_beat", "loprio_beat",
         "draw_call", "draw_pass", "shouldrun_hit", "reserved",
         "GD_ml_started", "GD_recording", "GD_play_mode", "GD_console",
-        "GD_disp_mode0", "GD_idle_ok", "GD_disp_on", "GD_paused_ready"
+        "GD_disp_mode0", "GD_idle_ok", "GD_disp_on", "GD_paused_ready",
+        "luma_gate", "luma_official", "iso_gain", "lv_frame_raw",
+        "lv_frame_disp", "vram_lv_ptr", "lcd_422_ptr", "fastrefresh_ptr"
     };
 
     char line[96];
-    char buf[3600];
+    char buf[4800];
     int len = 0;
-    for (int i = 0; i < 32; i++)
+    for (int i = 0; i < 40; i++)
     {
         int n = snprintf(line, sizeof(line), "%s = 0x%08X\n", name[i], g[i]);
         if (n < 0) n = 0;
@@ -1360,6 +1366,23 @@ static void my_big_init_task()
             if (boot_log_flush_enabled) ovl_dump();
             #endif
         }
+#ifdef CONFIG_BRINGUP_DEFER_CONFIG
+        /* Step 74: a toggle made from the GUI hook only set a RAM flag.  Do
+         * the actual card write from this parked task, at most 5 s later, so
+         * the setting survives the next boot.  config_save() is the official
+         * path (it re-encodes global_draw / zebra_draw into disp.mode.x), so
+         * magic.cfg ends up exactly as a real ML Overlay menu would write it. */
+        if (tick >= 2)
+        {
+            extern int bringup_config_dirty;
+            if (bringup_config_dirty)
+            {
+                bringup_config_dirty = 0;
+                config_save();
+                boot_log("0S bringup config saved");
+            }
+        }
+#endif
 #if defined(CONFIG_BRINGUP_NO_CARD_EARLY) && !defined(CONFIG_BRINGUP_NO_CARD_AT_ALL)
         /* Open the card at t=5 s, not t=15 s: a body that dies at 8 s with
          * Err 70 never gets a second chance to write, and every short test
@@ -1384,6 +1407,18 @@ static void my_big_init_task()
             {
                 boot_log_hex("0F dyn bitmap", (unsigned int) font_dynamic[f].bitmap);
             }
+#endif
+#ifdef CONFIG_BRINGUP_DEFER_CONFIG
+            /* Step 74: config_load() was compiled out of the boot path by
+             * CONFIG_BRINGUP_NO_CARD_EARLY, and the deferred _find_ml_card()
+             * above never followed it up - so magic.cfg was never read and
+             * every power-on fell back to the CONFIG_INT defaults
+             * (global.draw=3, zebra.draw=1).  The card is open now and the
+             * body is long since up, so it is safe here.  Fonts are loaded
+             * first because config_load() can raise a NotifyBox when a
+             * startup preset is selected. */
+            config_load();
+            boot_log("0C deferred config_load ok");
 #endif
         }
 #endif

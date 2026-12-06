@@ -823,3 +823,54 @@
 #define FEATURE_GHOST_IMAGE
 #define FEATURE_WAVEFORM
 #define FEATURE_VECTORSCOPE
+
+/* ===========================================================================
+ * STEP 74 (2026-12-07, offline while the battery charges) - "fix the data,
+ * not the drawing".
+ *
+ * Step 72 proved the overlay DRAW pipeline is alive: OVL.TXT came back with
+ * get_global_draw=1, should_run=1, draw_call=draw_pass=0x17B and every GD_*
+ * clause green.  The three photos (black / white / normal) still showed the
+ * same frozen histogram, the same green peak, the same centre percentage and
+ * no zebra stripes.  The gate is open and the brush is moving - what is wrong
+ * is the pixels it reads.
+ *
+ * Cause 1 - LV frame alias.  Canon publishes the frame at DispVCtrl+0x78 as
+ * 0x7F424000 / 0x7F81E800 (double buffered) and writes through that uncached
+ * view.  ML's generic CACHEABLE() clears bit30 -> 0x3F42xxxx, a different
+ * region that never changes.  lvp_draw_hist() on the diagnostic page reads
+ * the raw pointer and always showed real changes, so that is the only source
+ * proven on hardware.  Step 73 fixed get_yuv422_vram(); three readers were
+ * still left behind:
+ *   - get_yuv422buffer() -> get_lcd_422_buf() / get_fastrefresh_422_buf()
+ *   - get_spot_motion()'s vr2
+ *   - draw_zebra_and_focus()'s focus-peak path
+ * CONFIG_BRINGUP_LV_FRAME_ALIAS routes all of them through lvp_frame_ptr().
+ * CACHEABLE() itself is deliberately NOT redefined: FIO_ReadFile,
+ * FIO_WriteFile, EDMAC and RAW all depend on its current meaning.
+ *
+ * Cause 2 - lv_luma_is_accurate().  In photo mode it requires
+ * get_expsim() && DIGIC_ISO_GAIN_PHOTO == 1024.  get_expsim() reads _expsim,
+ * populated by PROP_LIVE_VIEW_VIEWTYPE - an inherited 5D4 property that has
+ * never been verified on this body.  If it reads 0 the entire zebra /
+ * waveform / false-colour family is skipped, which is exactly the reported
+ * "no zebra, histogram never changes".  CONFIG_BRINGUP_LUMA_GATE_BYPASS
+ * forces the gate open for bring-up; OVL.TXT now also logs the raw expsim,
+ * iso gain and the official verdict, so the real property can be ported later
+ * from a measurement instead of a guess.
+ *
+ * Cause 3 - config never loaded.  CONFIG_BRINGUP_NO_CARD_EARLY skips
+ * config_load() during boot (card I/O inside Canon's startup window = Err 70)
+ * and the deferred _find_ml_card() at tick==1 never followed it up.  MAGIC.CFG
+ * therefore never reached global_draw / zebra_draw, so every boot fell back
+ * to the CONFIG_INT defaults (global.draw=3, zebra.draw=1) - the reported
+ * "always on at power-on".  CONFIG_BRINGUP_DEFER_CONFIG adds a deferred
+ * config_load() once the card is open and routes the bring-up toggles through
+ * a RAM dirty flag that the parked task turns into a real config_save().
+ * No GUI hook ever touches the card, which is the rule this port is built on.
+ *
+ * The three switches are independent so a single card flash can bisect them.
+ * =========================================================================== */
+#define CONFIG_BRINGUP_LV_FRAME_ALIAS
+#define CONFIG_BRINGUP_LUMA_GATE_BYPASS
+#define CONFIG_BRINGUP_DEFER_CONFIG

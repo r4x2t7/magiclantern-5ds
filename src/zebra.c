@@ -145,10 +145,21 @@ static int is_zoom_mode_so_no_zebras()
 // true if LV image reflects accurate luma of the final picture / video
 int lv_luma_is_accurate()
 {
+#ifdef CONFIG_BRINGUP_LUMA_GATE_BYPASS
+    /* Step 74: on 5DS both inputs to this gate are still inherited 5D4
+     * values.  get_expsim() reads _expsim from PROP_LIVE_VIEW_VIEWTYPE, which
+     * has never been confirmed on this body; a 0 there silently disables
+     * zebras, waveform and false colour while the histogram keeps drawing a
+     * stale readout - exactly the reported symptom.  Force the gate open for
+     * bring-up; OVL.TXT logs the RAW inputs so the real property can be
+     * ported later from a measurement instead of a guess. */
+    return 1;
+#else
     if (is_movie_mode()) return 1;
     
     int digic_iso_gain_photo = get_digic_iso_gain_photo();
     return get_expsim() && digic_iso_gain_photo == 1024;
+#endif
 }
 
 #ifdef FEATURE_SHOW_OVERLAY_FPS
@@ -1819,7 +1830,17 @@ draw_zebra_and_focus( int Z, int F )
         }
         dirty_pixels_num = 0;
         
+        #ifdef CONFIG_BRINGUP_LV_FRAME_ALIAS
+        /* Step 74: the focus-peak reader must use the same raw LV frame as
+         * everything else.  This branch sits behind FEATURE_FOCUS_PEAK (off
+         * on 5DS), but keep it consistent so enabling that feature later does
+         * not silently reintroduce the frozen-frame bug. */
+        extern uint32_t lvp_frame_ptr(void);
+        uint32_t vram = lvp_frame_ptr();
+        if (!vram) vram = (uint32_t) YUV422_LV_BUFFER_DISPLAY_ADDR;
+        #else
         uint32_t vram = (uint32_t)CACHEABLE(YUV422_LV_BUFFER_DISPLAY_ADDR);
+        #endif
         if (!vram) return 0;
         
         int off = get_y_skip_offset_for_overlays();
@@ -2284,8 +2305,20 @@ int get_spot_motion(int dxb, int xcb, int ycb, int draw)
 
     if( !vram->vram )
         return 0;
+    #ifdef CONFIG_BRINGUP_LV_FRAME_ALIAS
+    /* Step 74: vr1 was already the raw alias (correct), but vr2 came from
+     * get_fastrefresh_422_buf()->CACHEABLE() and pointed at the static
+     * 0x3F... region.  Route both through the probe pointer; the helper is
+     * also fixed in vram.c so the two readers agree. */
+    extern uint32_t lvp_frame_ptr(void);
+    uint32_t raw = lvp_frame_ptr();
+    if (!raw) raw = (uint32_t) YUV422_LV_BUFFER_DISPLAY_ADDR;
+    const uint16_t*     vr1 = (void*)raw;
+    const uint16_t*     vr2 = (void*)get_fastrefresh_422_buf();
+    #else
     const uint16_t*     vr1 = (void*)YUV422_LV_BUFFER_DISPLAY_ADDR;
     const uint16_t*     vr2 = (void*)get_fastrefresh_422_buf();
+    #endif
     uint8_t * const     bm = bmp_vram();
     if (!bm) return 0;
     const unsigned      width = vram->width;
@@ -4815,18 +4848,58 @@ void bringup_overlay_gates(uint32_t *g)
         g[30] = (uint32_t) (DISPLAY_IS_ON ? 1 : 0);
         g[31] = (uint32_t) (!LV_PAUSED && job_state_ready_to_take_pic());
     }
+
+    /* Step 74: the data-path evidence.  If the overlay is healthy these four
+     * addresses are all the same 0x7F42xxxx / 0x7F81Exxx value: the one Canon
+     * writes, the one the diagnostic histogram reads, and the one ML's 422
+     * helpers hand out.  A 0x3F... anywhere here means CACHEABLE() is still
+     * in the path.  The first four entries record the luma gate inputs that
+     * CONFIG_BRINGUP_LUMA_GATE_BYPASS is standing in for. */
+    {
+        extern int get_digic_iso_gain_photo();
+        extern uint32_t lvp_frame_ptr(void);
+        extern void* get_lcd_422_buf();
+        extern void* get_fastrefresh_422_buf();
+        int expsim = get_expsim();
+        int gain   = get_digic_iso_gain_photo();
+        g[32] = (uint32_t) lv_luma_is_accurate();
+        g[33] = (uint32_t) (expsim && gain == 1024);  /* official verdict */
+        g[34] = (uint32_t) gain;
+        g[35] = lvp_frame_ptr();                       /* raw probe pointer */
+        g[36] = (uint32_t) YUV422_LV_BUFFER_DISPLAY_ADDR;
+        g[37] = (uint32_t)(uintptr_t) get_yuv422_vram()->vram;
+        g[38] = (uint32_t)(uintptr_t) get_lcd_422_buf();
+        g[39] = (uint32_t)(uintptr_t) get_fastrefresh_422_buf();
+    }
 }
+
+/* Step 74: RAM-only dirty handshake.  The GUI hook must never touch the card
+ * (that rule is the reason CONFIG_BRINGUP_NO_CARD_EARLY exists), so a toggle
+ * only sets this flag; the parked init task turns it into a real config_save()
+ * on its next tick.  This is the same split used for every other card write
+ * in this port. */
+volatile int bringup_config_dirty;
 
 /* Step 70: let the bring-up menu's Overlay/Zebra rows really toggle the
  * ML draw master switch instead of just flipping a local label. */
 void bringup_set_gdraw(int v)
 {
-    global_draw = v ? 1 : 0;
+    /* Official Global Draw is 0..3 (OFF / LiveView / QuickReview / all modes).
+     * The bring-up menu only offers ON/OFF, so ON maps to the official default
+     * 3 rather than 1: otherwise the value written back to magic.cfg would not
+     * match what a real ML Overlay menu produces. */
+    int next = v ? 3 : 0;
+    if (global_draw != next)
+    {
+        global_draw = next;
+        bringup_config_dirty = 1;
+    }
 }
 
 void bringup_toggle_zebra(void)
 {
     zebra_draw = zebra_draw ? 0 : 1;
+    bringup_config_dirty = 1;
 }
 
 int bringup_get_gdraw(void) { return global_draw; }

@@ -596,6 +596,19 @@ static inline void * get_yuv422buffer(int offset)
     // D678 are double-buffered for LV.  Can't put in similar prior block
     // because we want the 0x01000000 check.
     #ifdef CONFIG_DIGIC_678X
+    #ifdef CONFIG_BRINGUP_LV_FRAME_ALIAS
+    /* Step 74: this is the second half of the LV frame fix.  Step 73 patched
+     * get_yuv422_vram()'s final assignment, but every other 422 helper still
+     * went through CACHEABLE() and returned 0x3F42xxxx instead of the 0x7F...
+     * alias Canon actually writes.  Return the probe's raw pointer whenever
+     * the measurement is ready; before that, keep the old behaviour so a
+     * not-yet-probed body cannot hand out a NULL frame. */
+    {
+        extern uint32_t lvp_frame_ptr(void);
+        uint32_t p = lvp_frame_ptr();
+        if (p) return (void *) p;
+    }
+    #endif
     return (void*)CACHEABLE(YUV422_LV_BUFFER_DISPLAY_ADDR);
     #endif
 
@@ -698,6 +711,23 @@ struct vram_info * get_yuv422_vram()
         vram_lv.vram = CACHEABLE(get_lcd_422_buf());
     else
         vram_lv.vram = CACHEABLE(get_fastrefresh_422_buf());
+
+    #ifdef CONFIG_BRINGUP_LV_OVERLAYS
+    /* Step 73: overwrite the address with the one the LV probe measured.
+     * On 5DS the firmware publishes the frame through an alias (0x7F42xxxx)
+     * and Canon's display engine writes into that same view.  ML's generic
+     * CACHEABLE() clears bit30 -> 0x3F42xxxx, a different region that never
+     * changes; every overlay reading it (histogram, waveform, vectorscope,
+     * spotmeter, false colour, zebra) therefore produced the same frozen
+     * numbers on a black, a white and a normal scene.  The diagnostic page
+     * lvp_draw_hist() reads the raw pointer and always showed real changes,
+     * so use exactly that pointer here.  No-op until the probe completes. */
+    {
+        extern uint32_t lvp_frame_ptr(void);
+        uint32_t p = lvp_frame_ptr();
+        if (p) vram_lv.vram = (void *) p;
+    }
+    #endif
     return &vram_lv;
 }
 
