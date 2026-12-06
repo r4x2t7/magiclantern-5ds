@@ -232,6 +232,13 @@ void bringup_gui_event_sniff(void)
         boot_log_hex("PG ring base word", *(volatile unsigned int *) GUI_RING_BASE);
         boot_log_hex("PG queue   ", g[0x30 / 4]);
 
+#ifdef CONFIG_BRINGUP_KEY_SHOW
+        {
+            extern void bringup_key_box_init(void);
+            bringup_key_box_init();
+        }
+#endif
+
         /* Keep the queue's own words as well.  If buttons turn out not to travel
          * through the ring above, they are still posted into this queue, and its
          * head/tail counters are enough to peek without consuming anything. */

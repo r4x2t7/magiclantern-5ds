@@ -976,6 +976,29 @@ static int keybox_noise(unsigned int param)
     return param == 0x54 || param == 0x11 || param == 0x0F || param == 0x6A;
 }
 
+/* Draw the empty box as soon as the sniffer opens its gate.  Without this the
+ * screen stays untouched until the first key arrives, and "nothing is shown"
+ * then has two possible meanings: the box never drew, or no key got through.
+ * Seeing the empty box first removes that ambiguity before a single press. */
+void bringup_key_box_init(void)
+{
+    if (rgb_vram_info == NULL) rgb_vram_preinit();
+    if (rgb_vram_info == NULL) return;
+
+    bmp_fill(COLOR_GRAY(6), KEYBOX_X, KEYBOX_Y, KEYBOX_W, KEYBOX_H);
+    bmp_draw_rect(COLOR_GRAY(35), KEYBOX_X, KEYBOX_Y, KEYBOX_W, KEYBOX_H);
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(70), COLOR_BG),
+               KEYBOX_X + 10, KEYBOX_Y + 6, "ML key echo  waiting for a press");
+    bmp_printf(FONT(FONT_MED, COLOR_GRAY(55), COLOR_BG),
+               KEYBOX_X + 12, KEYBOX_Y + 30, "press MENU");
+
+    ml_refresh_display_needed = 1;
+    refresh_yuv_from_rgb();
+    osd_present_keepalive = 1;
+
+    boot_log_hex("P4 box init", (unsigned int) rgb_vram_info);
+}
+
 void bringup_key_show(unsigned int param, unsigned int arg, unsigned int obj)
 {
     if (rgb_vram_info == NULL) return;
@@ -1023,6 +1046,35 @@ void bringup_key_show(unsigned int param, unsigned int arg, unsigned int obj)
 
     ml_refresh_display_needed = 1;
     refresh_yuv_from_rgb();
+
+    /* Step 54: a single present is not enough here, and that is why the box was
+     * invisible while the log proved 34 button events had arrived.
+     *
+     * Presenting hands our layer to Canon's display engine, but Canon recomposes
+     * its own layers on every UI change - and pressing MENU is the largest such
+     * change there is.  The box was drawn, presented, and then wiped by the very
+     * repaint the key press triggered, so from the outside it looked as if
+     * nothing had been drawn at all.  This is exactly what the toast test showed
+     * earlier: the card only survived while the keepalive was on.
+     *
+     * So the keepalive goes on with the first event and stays on for this test
+     * build: twice a second the redraw task re-presents the layer, and the box
+     * follows every Canon repaint instead of losing to it. */
+    osd_present_keepalive = 1;
+
+    /* Self-proof for the log: whether this ran at all, and what actually
+     * reached the surface.  If the logged word is the box grey while the screen
+     * is empty, the remaining problem is presentation, not drawing. */
+    static int proof;
+    if (proof < 8)
+    {
+        proof++;
+        int w = rgb_vram_info->width ? rgb_vram_info->width : 960;
+        uint32_t *rgba = (uint32_t *) rgb_vram_info->bitmap_data;
+        boot_log_hex("P4 key    ", param);
+        boot_log_hex("P4 total  ", keybox_total);
+        boot_log_hex("P4 rgba px", rgba[(KEYBOX_Y + 30 + 30) * w + KEYBOX_X + 120 + 40]);
+    }
 }
 #endif
 
