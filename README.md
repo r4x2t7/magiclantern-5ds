@@ -7,16 +7,28 @@
 包含 5Ds 的机型目录 `platform/5DS.114`，以及让 ML 在这台机器上跑起来所需的
 引导、GUI 和显示修复。
 
-> **当前状态（2026-12-06）：相机能带着 ML 正常开机，ML 全程存活，ML 自己的菜单能呼出、能操作、能关闭。**
-> 24 个功能模块的 init 全部完成，属性系统注册并正常工作，ML 任务在跑；
-> 机身拍照、回放、按键全部和原厂固件一样。完整的绘制通路——indexed 缓冲 →
-> 带 alpha 的 `indexed2rgb()` → Canon 的 960×540 RGBA 图层——已在真机上跑通，
-> 像素直接压在 Canon 实时界面上，**全程没有调用 `XimrExe`**。
-> 字体（RBF）加载和 `bmp_printf` 文字输出也已打通。
-> **MENU 仍然是 Canon 的菜单**：ML 不抢这个键，ML 自己的菜单改用删除键打开
-> （打开条件与官方 ML 相同：只在 Canon 的 GUI 空闲时），菜单打开时才能被 ML 认领，
-> 不认领的键原样交给 Canon，所以快门和拨轮行为不变。菜单开着时按 MENU 或
-> 半按快门就退出，两个界面不会同时出现。
+> **当前状态（2026-12-07，step 75 里程碑）：官方 Magic Lantern 的叠加已经画在 LV 取景画面上，直方图与中央点测光百分比随场景变化。**
+> 不是自建菜单里的诊断页：Histogram / Zebra / Waveform / Vectorscope /
+> Spotmeter / False Color / Cropmarks 按官方架构作为 OSD 叠加，菜单只放开关和配置。
+> 实拍证据：纯黑 → `0%`、日常场景 → `92%`、纯白 → `100%`，右下角彩色 RGB 直方图
+> 的峰位同步左右移动；M 挡下 Canon 的原生亮度直方图可作参照。
+> 相机仍能正常开机、拍照、回放，MENU 归 Canon，ML 菜单走删除键。
+> **这是进行中的开源移植里程碑，不是 ML 官方发行版**：精度仍在迭代，
+> 刷写第三方固件有风险。
+
+![5DS LV 取景界面叠加里程碑](screenshots/5ds-lv-overlay-cover-2026-12-07.png)
+
+| 纯黑 `0%` | 日常 `92%` | 纯白 `100%` |
+|---|---|---|
+| ![纯黑](screenshots/5ds-lv-overlay-black-2026-12-07.jpg) | ![日常](screenshots/5ds-lv-overlay-daily-2026-12-07.jpg) | ![纯白](screenshots/5ds-lv-overlay-white-2026-12-07.jpg) |
+
+*同一个 ML 叠加在三种场景下的实拍（2026-12-07）。屏幕中央的百分比是 ML 的
+点测光，右下角彩色小框是 ML 的 RGB 直方图；上方带 5 列网格的大方框是 Canon
+自己在 M 挡下的原生直方图，可作对照。注意 ML 是 YUV 显示缓冲隔像素抽样的
+RGB 直方图，Canon 是传感器/JPEG 的亮度直方图，形状不会像素级一致——我们对齐
+的是黑白峰位与百分比。step 75 修的采样几何尚未烧卡验证，见下文。*
+
+下面按时间倒序保留更早的证据：
 
 ![ML 第一个可交互菜单在 5Ds 背屏上](screenshots/5ds-menu-first-working-2026-12-06.jpg)
 
@@ -58,9 +70,16 @@ Display test / Key codes` 及右侧数值，当前项左侧 2px 黄色标记、�
 | 拍照、回放、机身按键 | 正常 |
 | 卡上日志（根目录 `B2.TXT`） | 有，限速 250ms 一次 |
 | **ML 菜单：SET 移动 / INFO 切换 / Q 关闭** | **已在真机验证（step 63）** |
-| **删除键呼出 ML 菜单**（与官方 ML 相同） | 已实现，真机确认中 |
+| **删除键呼出 ML 菜单**（与官方 ML 相同） | **已在真机验证** |
 | **Canon 自己的菜单（MENU 键）** | **ML 不再占用** |
-| 斑马纹、峰值对焦等诊断功能 | 还没有 |
+| **官方 overlay 特性集编译进固件**（step 72） | **已启用** |
+| **LV 取景界面 OSD 叠加**（Histogram / Zebra / Waveform / Vectorscope / Spotmeter / False Color / Cropmarks） | **已在真机确认可见** |
+| **直方图 / 点测光随黑白场景变化** | **已在真机确认（step 74 帧地址修复后）** |
+| **BM2LV 采样几何与 1920×1080 真实帧同步** | 已实现，待烧卡验证（step 75） |
+| **`MAGIC.CFG` 配置持久化 / 关 Overlay 即时清屏** | 已实现，待烧卡验证 |
+| **卡上独立 `OVL.TXT` 自检（52 项，不被环形日志覆盖）** | 有，由 parked 任务写出 |
+| 自建 bring-up 菜单 → 官方 `Overlay` 菜单体系 | 未桥接（下一步，被 GUI 事件注入禁令挡着） |
+| EDMAC / RAW / MLV / 双 ISO / 音频 | 还没有 |
 | 大分区 / exFAT | 还没有 |
 
 ## 四个故障，四个根因
@@ -90,6 +109,46 @@ Display test / Key codes` 及右侧数值，当前项左侧 2px 黄色标记、�
    它只显示右下角，因为图层是 960×540 但**背屏只显示其中 720×480 的一个窗口**
    （偏移 (120,30)，就是 `BMP_W_MINUS/BMP_H_MINUS`），代码却按 960 排版，
    文字全落在可见区左侧外面 —— 见 `PORTING-NOTES.md` 3.7。
+
+## 里程碑：官方 LV 叠加真正画进取景界面（step 72 → 75）
+
+用户明确要求「参考魔灯官方」：功能必须在取景画面上，菜单只放开关。做到之后，
+又花了四版才让叠加**读到真实画面**而不是冻结数据。四个根因：
+
+1. **`FEATURE_GLOBAL_DRAW` 等宏缺失** —— 这个 port 的 `features.h` 是从零写的
+   最小集，没有 include `all_features.h`。`get_global_draw()` 的整个函数体在
+   `#ifdef FEATURE_GLOBAL_DRAW` 里，于是编译成空函数恒返回 0，官方叠加永不画。
+   step 72 补齐 9 个 overlay feature 宏后，取景界面第一次出现 ML 内容。
+2. **LV 帧地址别名 `0x7F…` 被 `CACHEABLE()` 翻成 `0x3F…`** ——
+   `DispVCtrl+0x78` 在 5DS 上是 `0x7F424000 / 0x7F81E800`，Canon 从这个
+   uncached view 写帧；通用宏 `CACHEABLE(x) = x & ~0x40000000` 把地址改到
+   静态区，官方 histogram / spotmeter / zebra 全部读到冻结内存。诊断页的
+   `lvp_draw_hist()` 一直读裸指针、一直有真实起伏，正是这条证据。
+   **没有全局改 `CACHEABLE()`**（FIO 读写、EDMAC、RAW 都依赖它），只对 LV
+   帧读取路径做外科式覆盖：`get_yuv422buffer()` / `get_yuv422_vram()` /
+   `get_spot_motion()` / focus-peak。
+3. **`lv_luma_is_accurate()` 门控与 `MAGIC.CFG` 从未加载** —— 照片模式要求
+   `get_expsim() && digic_iso_gain_photo == 1024`，`draw_zebras()`、waveform、
+   false color 全被它挡住。ROM 逆向确认 `0x80000034`
+   （`PROP_LIVE_VIEW_VIEWTYPE`）在 5DS 属性注册表里有效、ML 侧 handler 也在，
+   问题出在相机当前 ExpSim 状态/通知链路，bring-up 阶段强制放行并记录原值。
+   同时 `CONFIG_BRINGUP_NO_CARD_EARLY` 让 `config_load()` 从未执行，开机回落
+   默认 `global.draw=3 / zebra.draw=1`；现在由 parked 任务在开卡后加载，开关
+   只置 RAM 标志、由 parked 任务走官方 `config_save()` —— **GUI 钩子全程不碰卡**。
+4. **BM2LV 采样几何不同步** —— `lvp_apply_vram()` 把 `vram_lv` 换成探测到的
+   真实帧 1920×1080 / pitch 3840，但 `_update_vram_params()` 没有 5DS 表项，
+   `bm2lv.sx = bm2lv.sy = 1024`（1:1，720×480）。官方直方图因此只扫到真实帧
+   左上角约 1/6，中央点测光取的是 (360,240) 而不是 (960,540) —— 这就是
+   「会变了但不准」。step 75 新增 `lvp_sync_bm2lv()`，按探测尺寸推导官方 1080p
+   那套变换（`sx=sy=2048, tx=240, ty=60`）并重建 `bm2lv_x_cache`，只改读帧
+   映射、不动 OSD 绘制坐标。
+
+`OVL.TXT` 是独立于 `B2.TXT` 8KB 环形日志的诊断文件，由 parked 任务写出，
+step 75 扩到 52 项：门控拆解、五个 LV 帧地址、bm2lv 几何 8 项、直方图自检 4 项。
+判据：五个地址同为 `0x7F…`；纯黑 `hist_bin0 ≈ hist_total` 且 `hist_peak=0`，
+纯白 `hist_bin127 ≈ hist_total` 且 `hist_peak=127`。四个 `features.h` 开关
+互相独立，可一次烧卡二分定位回归。完整记录见
+**[`platform/5DS.114/PORTING-NOTES.md`](platform/5DS.114/PORTING-NOTES.md)** 第 9、10 节。
 
 ## 在真机上验证过的地址
 
@@ -155,11 +214,28 @@ handler 追踪）、`0H alive`（心跳）、`P4` / `P5` / `P6`（显示探测�
 注意这版的 `FIO_CreateFile()` 不会截断同名文件，而是再加一条目录项，所以
 写日志前会先循环删除同名文件。
 
+## 里程碑固件与发布
+
+step 75 的预编译 `autoexec.bin`（320256 B，MD5 `133db1467f1d27813657fca2db02a784`，
+全文 XOR `0x0`）附在
+**[Releases](https://github.com/r4x2t7/magiclantern-5ds/releases)**，
+不含 step 74 之前的旧版本；直接烧它即可，不用先烧 step 74。写卡后务必核对
+本地/卡内 MD5 一致。上机跑一轮 LV，把卡放回读卡器，看 `OVL.TXT` 的 52 项自检。
+
+* **在线成果展示页**：<https://ml-5ds-lv-overlay.app.workbuddy.host/?sharecode=66CTILHG4M>
+* **魔灯论坛发布帖（英文正文，可直接复制发布）**：[`FORUM_POST_MILESTONE.md`](FORUM_POST_MILESTONE.md)
+* **Releases（固件 / 封面 / 展示页 / 三张实拍）**：<https://github.com/r4x2t7/magiclantern-5ds/releases>
+
 ## 相关链接
 
 * 上游：[`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)
 * Magic Lantern 官网：<https://www.magiclantern.fm/>
+* 魔灯论坛 5Ds / DIGIC 6 讨论串：<https://www.magiclantern.fm/forum/index.php?topic=22267.0>
 * 上游原始 README 保留为 [`README.upstream.md`](README.upstream.md)
+
+> ⚠️ **免责声明**：这是实验性、进行中的移植，不是 Magic Lantern 官方发行版，
+> 也未经 ML 开发团队审核。刷写第三方 `autoexec.bin` 可能导致相机异常或失去保修，
+> 请自行评估风险。直方图/斑马纹阈值、UYVY 字节序等精度问题仍在迭代。
 
 ## 许可
 

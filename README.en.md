@@ -7,20 +7,36 @@ This fork of [`reticulatedpines/magiclantern_simplified`](https://github.com/ret
 contains the 5Ds platform directory (`platform/5DS.114`) plus the boot, GUI and
 display fixes needed to get ML running on that body.
 
-> **Status (2026-12-06): the body boots with ML loaded, ML stays alive, and ML's
-> own menu opens, responds and closes.**
-> All 24 feature inits complete, the property system is registered and working,
-> ML tasks run, and the body takes pictures, plays back and answers its buttons
-> exactly like stock firmware. The full drawing path — indexed buffer →
-> `indexed2rgb()` with alpha → Canon's 960×540 RGBA layer — has now been run on
-> hardware and the pixels appear over the live Canon UI, with no `XimrExe` call.
-> RBF font loading and `bmp_printf` text output are working too.
-> **MENU stays Canon's**: ML does not take it. ML's own menu opens on the erase
-> key instead — the same rule upstream ML uses, including its guard, which only
-> lets the key through while Canon's GUI is idle — and only while that menu is
-> up does ML claim keys; everything else reaches Canon untouched, so the shutter
-> and the dials behave exactly as before. MENU, Q or a half press closes it, so
-> the two screens never appear at once.
+> **Status (2026-12-07, step 75 milestone): upstream Magic Lantern overlays now
+> draw on the LiveView image, and the histogram and centre spotmeter percentage
+> follow the scene.**
+> Not a diagnostic page in a home-grown menu: Histogram / Zebra / Waveform /
+> Vectorscope / Spotmeter / False Color / Cropmarks are OSD overlays as upstream
+> ML does it, with the menu holding only the switches and settings. Real shots:
+> pure black → `0%`, an everyday scene → `92%`, pure white → `100%`, and the small
+> RGB histogram at the bottom right shifts its peak accordingly. Canon's own
+> luminance histogram in M mode is there as a reference.
+> The body still boots, shoots and plays back normally; MENU stays Canon's and
+> ML's menu opens on the erase key.
+> **This is a work-in-progress open-source port milestone, not an official ML
+> release.** Accuracy is still being iterated and flashing third-party firmware
+> carries risk.
+
+![5DS LiveView overlay milestone](screenshots/5ds-lv-overlay-cover-2026-12-07.png)
+
+| pure black `0%` | everyday `92%` | pure white `100%` |
+|---|---|---|
+| ![black](screenshots/5ds-lv-overlay-black-2026-12-07.jpg) | ![daily](screenshots/5ds-lv-overlay-daily-2026-12-07.jpg) | ![white](screenshots/5ds-lv-overlay-white-2026-12-07.jpg) |
+
+*The same ML overlay in three scenes (2026-12-07). The percentage in the centre
+is ML's spotmeter; the small colour box at bottom right is ML's RGB histogram;
+the large gridded box above it is Canon's own luminance histogram in M mode, kept
+as a reference. ML samples every other pixel of a YUV display buffer into an RGB
+histogram while Canon measures sensor/JPEG luminance, so the shapes will never
+match pixel-for-pixel — what we align is the black/white peak position and the
+percentage. The step 75 geometry fix has not been verified on the body yet.*
+
+Earlier evidence, newest first:
 
 ![ML's first working interactive menu on the 5Ds rear screen](screenshots/5ds-menu-first-working-2026-12-06.jpg)
 
@@ -67,9 +83,16 @@ Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NO
 | Photo capture, playback, Canon buttons | yes |
 | Card log (`B2.TXT` in the card root) | yes, throttled to 1 write / 250 ms |
 | **ML menu: SET moves / INFO toggles / Q closes** | **yes, verified on the body (step 63)** |
-| **Erase key opens the ML menu** (same as upstream ML) | implemented, confirming on hardware |
+| **Erase key opens the ML menu** (same as upstream ML) | **yes, verified on the body** |
 | **Canon's own menu (MENU)** | **no longer claimed by ML** |
-| Diagnosis of liveview, zebra, focus peaking | not yet |
+| **Upstream overlay feature set compiled in** (step 72) | **enabled** |
+| **OSD overlays on the LiveView image** (Histogram / Zebra / Waveform / Vectorscope / Spotmeter / False Color / Cropmarks) | **yes, seen on the body** |
+| **Histogram / spotmeter respond to black and white scenes** | **yes, verified on the body (after step 74 frame-address fix)** |
+| **BM2LV sampling geometry synced to the 1920×1080 frame** | implemented, pending a card run (step 75) |
+| **`MAGIC.CFG` persistence / instant clear when Overlay is off** | implemented, pending a card run |
+| **Standalone `OVL.TXT` self-check (52 fields, outside the ring log)** | yes, written by the parked task |
+| Home-grown bring-up menu → upstream `Overlay` menu tree | not bridged yet (next, blocked by the GUI-event injection ban) |
+| EDMAC / RAW / MLV / dual ISO / audio | not yet |
 | Large partitions / exFAT | not yet |
 
 ## Four faults, four causes
@@ -104,6 +127,56 @@ Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NO
    corner was visible, because the layer is 960×540 but **the panel shows a
    720×480 window of it** at offset (120,30) — `BMP_W_MINUS/BMP_H_MINUS` — while
    the layout had been written for 960. See `PORTING-NOTES.md` 3.7.
+
+## Milestone: upstream LV overlays really drawing on the image (step 72 → 75)
+
+The explicit requirement was "follow upstream ML": features belong on the LiveView
+image, with the menu holding only the switches. Getting there took four more builds
+to make the overlays read **live pixels** instead of frozen memory. Four causes:
+
+1. **Missing `FEATURE_GLOBAL_DRAW` and friends** — this port's `features.h` is a
+   from-scratch minimal set and never included `all_features.h`. The entire body
+   of `get_global_draw()` sits inside `#ifdef FEATURE_GLOBAL_DRAW`, so it compiled
+   to an empty function returning 0 and upstream overlays never drew. Step 72
+   added nine overlay feature macros and ML content appeared on the LV image for
+   the first time.
+2. **The `0x7F…` LV frame alias flipped to `0x3F…` by `CACHEABLE()`** —
+   `DispVCtrl+0x78` is `0x7F424000 / 0x7F81E800` on the 5Ds and Canon writes the
+   frame through that uncached view, while the generic
+   `CACHEABLE(x) = x & ~0x40000000` redirects reads to a static region. Upstream
+   histogram / spotmeter / zebra all read frozen memory. The diagnostic
+   `lvp_draw_hist()` always read the raw pointer and always showed real peaks —
+   that was the clue. **`CACHEABLE()` was NOT changed globally** (FIO, EDMAC and
+   RAW all depend on it); the fix is surgical, on the LV frame read paths only:
+   `get_yuv422buffer()` / `get_yuv422_vram()` / `get_spot_motion()` / focus peak.
+3. **`lv_luma_is_accurate()` gate and `MAGIC.CFG` never loaded** — photo mode
+   requires `get_expsim() && digic_iso_gain_photo == 1024`; `draw_zebras()`,
+   waveform and false color were all blocked by it. ROM work confirmed
+   `0x80000034` (`PROP_LIVE_VIEW_VIEWTYPE`) is valid in the 5Ds property table and
+   the ML handler exists, so the problem is the body's current ExpSim state /
+   notification chain; bring-up forces the gate open and logs the original value.
+   Meanwhile `CONFIG_BRINGUP_NO_CARD_EARLY` meant `config_load()` never ran, so
+   every boot fell back to `global.draw=3 / zebra.draw=1`. It now runs from the
+   parked task after the card opens; switches only set a RAM flag and the parked
+   task calls upstream `config_save()` — **no card I/O from GUI hooks, ever**.
+4. **BM2LV sampling geometry out of sync** — `lvp_apply_vram()` swaps `vram_lv`
+   for the probed real frame (1920×1080, pitch 3840), but
+   `_update_vram_params()` has no 5Ds entry and leaves
+   `bm2lv.sx = bm2lv.sy = 1024` (1:1, 720×480). Upstream histogram therefore
+   scanned only about the top-left sixth of the real frame and the centre
+   spotmeter read (360,240) instead of (960,540) — exactly "it changes now but
+   is not accurate". Step 75 adds `lvp_sync_bm2lv()`, deriving the upstream 1080p
+   transform from the probed size (`sx=sy=2048, tx=240, ty=60`) and rebuilding
+   `bm2lv_x_cache`. Only the read mapping changes; OSD drawing coordinates stay.
+
+`OVL.TXT` is a standalone diagnostic file, separate from the 8 KB `B2.TXT` ring
+log, written by the parked task. Step 75 grew it to 52 fields: gate breakdown,
+five LV frame addresses, eight geometry values, four histogram self-checks.
+Pass criteria: all five addresses in `0x7F…`; pure black gives
+`hist_bin0 ≈ hist_total` and `hist_peak=0`, pure white gives
+`hist_bin127 ≈ hist_total` and `hist_peak=127`. Four independent `features.h`
+switches allow one-card bisection of any regression. Full record in
+**[`platform/5DS.114/PORTING-NOTES.md`](platform/5DS.114/PORTING-NOTES.md)** §9–10.
 
 ## Addresses verified on this body
 
@@ -165,11 +238,31 @@ alive` (heartbeat), `P4`/`P5`/`P6` (display probe and draw test).
 Note that `FIO_CreateFile()` on this port appends a directory entry instead of
 truncating, so the log code deletes the name in a loop before creating it.
 
+## Prebuilt firmware and release
+
+The step 75 `autoexec.bin` (320256 B, MD5 `133db1467f1d27813657fca2db02a784`,
+whole-file XOR `0x0`) is attached to
+**[Releases](https://github.com/r4x2t7/magiclantern-5ds/releases)**; it already
+contains every step 74 fix, so flash it directly. Always compare the local and
+on-card MD5. After one LV run, put the card back in the reader and check the
+52-field `OVL.TXT` self-report.
+
+* **Online showcase**: <https://ml-5ds-lv-overlay.app.workbuddy.host/?sharecode=66CTILHG4M>
+* **Magic Lantern forum post (English, ready to copy)**: [`FORUM_POST_MILESTONE.md`](FORUM_POST_MILESTONE.md)
+* **Releases (firmware / cover / showcase / three real shots)**: <https://github.com/r4x2t7/magiclantern-5ds/releases>
+
 ## Links
 
 * Upstream: [`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)
 * Magic Lantern: <https://www.magiclantern.fm/>
+* ML forum 5Ds / DIGIC 6 thread: <https://www.magiclantern.fm/forum/index.php?topic=22267.0>
 * Original upstream README kept as [`README.upstream.md`](README.upstream.md)
+
+> ⚠️ **Disclaimer**: this is an experimental, work-in-progress port — not an
+> official Magic Lantern release and not reviewed by the ML developers.
+> Flashing a third-party `autoexec.bin` can cause camera malfunction or void the
+> warranty; assess the risk yourself. Histogram/zebra thresholds and UYVY byte
+> order are still being iterated.
 
 ## Licence
 
