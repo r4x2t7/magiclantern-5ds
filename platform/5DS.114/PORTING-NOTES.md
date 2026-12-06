@@ -244,6 +244,36 @@ rebuilds the layer from our surface, so no 518k-pixel convert is involved.
 The final design should not need the keepalive for long — presenting after every
 Canon-driven redraw (the property handler) is the correct trigger.
 
+### 3.4 Erasing needs a copy, not a transparent pixel
+
+With presenting working, a card could be drawn and seen — and then could not be
+removed. Drawing it again in `COLOR_TRANSPARENT_BLACK` did nothing, and the card
+stayed on screen for the rest of the session. The log said it plainly:
+
+```
+PA left px  = 0            the indexed buffer really is transparent
+PA rgba ctr = 0xFF292929   but the surface still holds the card colour
+```
+
+`refresh_yuv_from_rgb()` **skips** fully transparent pixels instead of writing
+them. That is the right rule for a 5D4, where Canon has already painted its own
+UI into the same surface and skipping is exactly what transparency means. This
+body has only one 960×540 MARV, so the same rule writes nothing at all: the card
+is still in memory, and the present loop hands it to the display again two
+seconds later.
+
+So ML keeps the other half of layer ownership in `src/bmp.c`:
+
+* `toast_backup_save()` copies the rectangle it is about to cover before drawing
+  it (per-row `dcache_inval_range` first — Canon draws this surface from its own
+  core, so the copy must come from memory, not from this core's cache line);
+* `toast_backup_restore()` writes that copy back, and a present makes it live.
+
+121 KB of heap for the card, no dependency on how the compositor treats alpha,
+and it is the primitive a menu needs for open and close. Verified pixel for
+pixel: the surface went Canon `0xFFF0F0F0` → card `0xFF292929` → Canon
+`0xFFF0F0F0`, and the screen followed both transitions.
+
 ---
 
 ## 4. Open items

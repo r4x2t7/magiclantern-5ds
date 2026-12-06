@@ -171,3 +171,86 @@ void ml_gui_main_task()
 }
 
 TASK_OVERRIDE( gui_main_task, ml_gui_main_task);
+
+#ifdef CONFIG_BRINGUP_GUI_EVENT_SNIFF
+extern void boot_log(const char *msg);
+extern void boot_log_hex(const char *label, unsigned int v);
+
+/* Step 49 (2026-12-06, 18:40) - "what does a button press look like?".
+ *
+ * The display side is finished: drawing, presenting and erasing all work. The
+ * gate to anything interactive is input, and ML's input is `ml_gui_main_task`
+ * above - it takes over Canon's GUI task, receives from `msg_queue`, and
+ * dispatches through `GMT_FUNCTABLE`. On this body that override is unusable:
+ * both the task list and the function table are still 5D4 values, and trying
+ * to drive them is what killed PropMgr in step 20.
+ *
+ * There is a smaller, non-destructive way to see the same traffic. This ROM's
+ * GUI_Control (0xFE12B396) tail-calls 0xFE12B188, which stores its four
+ * arguments as one 16-byte entry in a ring buffer at 0x1C7F0 and posts the
+ * queue at [gui_main_struct+0x30]. The write index lives at
+ * [gui_main_struct+0x28] and wraps at 0x401. So sampling that index from an
+ * already-running task reveals every GUI request Canon makes - read only,
+ * nothing is consumed, no task is replaced, and Canon's own handler still gets
+ * its event.
+ *
+ * Called from refresh_yuv_from_rgb_task every 50 ms. Idle time between events
+ * opens a new "group", so a person pressing one button, pausing, then pressing
+ * another produces groups that can be told apart in a log that has no
+ * timestamps.
+ */
+#define GUI_RING_BASE     0x001C7F0u
+#define GUI_RING_ENTRIES  0x401
+
+void bringup_gui_event_sniff(void)
+{
+    static int started, logged, group;
+    static unsigned int last;
+    static int idle;
+
+    volatile unsigned int *g = (volatile unsigned int *) 0x4B80;
+    unsigned int idx = g[0x28 / 4] % GUI_RING_ENTRIES;
+
+    if (!started)
+    {
+        started = 1;
+        last = idx;
+        boot_log_hex("PG ring idx", idx);
+        boot_log_hex("PG ring base word", *(volatile unsigned int *) GUI_RING_BASE);
+        boot_log_hex("PG queue   ", g[0x30 / 4]);
+        return;
+    }
+
+    if (idx == last)
+    {
+        if (idle < 1000) idle++;
+        return;
+    }
+
+    /* A new run of events.  Two seconds of quiet separates groups. */
+    if (idle > 40)
+    {
+        group++;
+        boot_log_hex("PG group  ", (unsigned int) group);
+    }
+    idle = 0;
+
+    unsigned int n = (idx + GUI_RING_ENTRIES - last) % GUI_RING_ENTRIES;
+    if (n > 8) n = 8;          /* a burst is not interesting; keep the log small */
+
+    for (unsigned int k = 1; k <= n && logged < 100; k++)
+    {
+        unsigned int e = (last + k) % GUI_RING_ENTRIES;
+        volatile unsigned int *p =
+            (volatile unsigned int *) (GUI_RING_BASE + e * 16);
+
+        boot_log_hex("PG type   ", p[0]);
+        boot_log_hex("PG param  ", p[1]);
+        boot_log_hex("PG arg    ", p[2]);
+        boot_log_hex("PG obj    ", p[3]);
+        logged++;
+    }
+
+    last = idx;
+}
+#endif

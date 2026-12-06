@@ -145,7 +145,31 @@
  *                                  and the answer is to present after every
  *                                  Canon redraw instead of on a timer
  */
-#define CONFIG_BRINGUP_UI_TOAST
+/* Step 48 RESULT (2026-12-06, 18:33): the round trip is complete, pixel for
+ * pixel - the card covers Canon, and restoring the saved rectangle brings
+ * Canon's own pixels back bit for bit (PA rgba ctr = 0xFFF0F0F0 again).  The
+ * toast has done its job, so it is off and the screen stays clean for the
+ * next measurement. */
+/* #define CONFIG_BRINGUP_UI_TOAST */
+
+/* Step 49 (2026-12-06, 18:40) - "what does a button press look like?".
+ *
+ * Drawing, presenting and erasing all work now, so the gate to a real UI is
+ * input.  ML's own path is ml_gui_main_task(), which replaces Canon's GUI task
+ * and dispatches through GMT_FUNCTABLE - both still 5D4 values, and driving
+ * them is what killed PropMgr in step 20.
+ *
+ * The same traffic can be watched without touching it: GUI_Control
+ * (0xFE12B396) tail-calls 0xFE12B188, which writes each 16-byte request into a
+ * ring at 0x1C7F0 and posts [gui_main_struct+0x30].  The write index at
+ * [gui_main_struct+0x28] wraps at 0x401, so sampling it from the redraw task
+ * every 50 ms reveals every request - read only, nothing consumed, Canon's own
+ * handler still receives everything.
+ *
+ * Two seconds of quiet opens a new "group", so presses can be told apart in a
+ * log that carries no timestamps.
+ */
+#define CONFIG_BRINGUP_GUI_EVENT_SNIFF
 /* Step 44 result: the scan found exactly ONE 960x540 MARV - the very one we
  * already write (0x034C6100 / bitmap 0x032CBD00) - painted it solid red, and
  * the screen did not change at all.  So there is no "other buffer" to find:

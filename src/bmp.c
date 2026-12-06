@@ -1009,6 +1009,14 @@ void refresh_yuv_from_rgb_task(void *unused)
     #endif
     TASK_LOOP
     {
+#ifdef CONFIG_BRINGUP_GUI_EVENT_SNIFF
+        /* Step 49: sample Canon's GUI request ring from a task that is already
+         * running, rather than replacing Canon's GUI task. */
+        {
+            extern void bringup_gui_event_sniff(void);
+            bringup_gui_event_sniff();
+        }
+#endif
         if (ml_refresh_display_needed && !ml_shutdown_requested && DISPLAY_IS_ON)
         {
             refresh_yuv_from_rgb();   /* step 47: draws and then presents */
