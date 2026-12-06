@@ -3073,10 +3073,12 @@ struct menu_entry zebra_menus[] = {
             {
                 .name = "Histogram type",
                 .priv = &hist_type,
-                .update = raw_histo_update,
                 #ifdef FEATURE_RAW_HISTOGRAM
+                .update = raw_histo_update,
                 .max = 3,
                 #else
+                /* raw_histo_update only exists with FEATURE_RAW_HISTOGRAM;
+                 * 5DS has no RAW path, so don't reference it. */
                 .max = 1,
                 #endif
                 .choices = (const char *[]) {
@@ -4798,6 +4800,21 @@ void bringup_overlay_gates(uint32_t *g)
     g[21] = (uint32_t) ovl_draw_pass;
     g[22] = (uint32_t) ovl_should_run_hit;
     g[23] = 0;  /* reserved */
+    /* Step 71: expand the get_global_draw() verdict into its individual
+     * clauses, so one hardware run names the exact gate that returns 0. */
+    {
+        extern int ml_started;
+        extern int console_visible;
+        g[24] = (uint32_t) ml_started;                    /* gate 1 */
+        g[25] = (uint32_t) __recording;                   /* RECORDING_H264_STARTING = (__recording==1) */
+        g[26] = (uint32_t) PLAY_MODE;
+        g[27] = (uint32_t) (console_visible && !lv);
+        /* the big LV return expression, clause by clause */
+        g[28] = (uint32_t) (lv_disp_mode == 0);
+        g[29] = (uint32_t) (!idle_globaldraw_disable);
+        g[30] = (uint32_t) (DISPLAY_IS_ON ? 1 : 0);
+        g[31] = (uint32_t) (!LV_PAUSED && job_state_ready_to_take_pic());
+    }
 }
 
 /* Step 70: let the bring-up menu's Overlay/Zebra rows really toggle the

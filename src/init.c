@@ -905,22 +905,24 @@ void boot_log_hex(const char *label, unsigned int v)
 static void ovl_dump(void)
 {
     extern void bringup_overlay_gates(uint32_t *g);
-    uint32_t g[24];
+    uint32_t g[32];
     bringup_overlay_gates(g);
 
-    static const char *name[24] = {
+    static const char *name[32] = {
         "global_draw", "zebra_draw", "lv", "lv_paused",
         "lv_disp_mode", "gui_state", "gui_mode", "display_on",
         "bmp_is_on", "job_ready", "LVApp_dialog", "get_global_draw",
         "lv_idle", "should_run", "is_movie", "expsim",
         "idle_gdraw_off", "is_zoom_no_z", "hiprio_beat", "loprio_beat",
-        "draw_call", "draw_pass", "shouldrun_hit", "hist_draw"
+        "draw_call", "draw_pass", "shouldrun_hit", "reserved",
+        "GD_ml_started", "GD_recording", "GD_play_mode", "GD_console",
+        "GD_disp_mode0", "GD_idle_ok", "GD_disp_on", "GD_paused_ready"
     };
 
     char line[96];
-    char buf[2600];
+    char buf[3600];
     int len = 0;
-    for (int i = 0; i < 24; i++)
+    for (int i = 0; i < 32; i++)
     {
         int n = snprintf(line, sizeof(line), "%s = 0x%08X\n", name[i], g[i]);
         if (n < 0) n = 0;

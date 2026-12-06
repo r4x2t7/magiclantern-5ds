@@ -796,3 +796,30 @@
 // We can't yet rely on image capture.  Cam crashes due to null pointer,
 // I think?  If it fails to AF lock, for example.
 #define CONFIG_IMAGE_CAPTURE_NOT_WORKING
+
+/* Step 72 (2026-12-06, 23:10) - enable the ML overlay feature set.
+ *
+ * This port's features.h is a from-scratch minimal set and never included
+ * all_features.h, so FEATURE_GLOBAL_DRAW and friends were all undefined.
+ * get_global_draw() is wrapped in #ifdef FEATURE_GLOBAL_DRAW; with the macro
+ * missing, its entire body compiled out and it always returned 0. That made
+ * zebra_should_run() false forever, so livev_hiprio_task parked after one
+ * loop and draw_zebra_and_focus() was never called - no overlay, ever,
+ * regardless of the menu switches. OVL.TXT on step 70/71 confirmed every
+ * gate was green except get_global_draw == 0. Define the core overlay
+ * features here; the RAW/EDMAC, audio and movie features stay off (not ported).
+ */
+#define FEATURE_GLOBAL_DRAW
+#define FEATURE_ZEBRA
+/* FEATURE_ZEBRA_FAST is the hardware DIGIC highlight-zebra path (direct
+ * EngDrvOut to 0xC0F140cc + alter_bitmap_palette_entry, which lives behind
+ * FEATURE_COLOR_SCHEME). 5DS is DIGIC6 and neither the color-scheme palette
+ * nor that register path is ported; the software zebra drawn on the OSD is
+ * what we want here. Leave FEATURE_ZEBRA_FAST undefined. */
+#define FEATURE_HISTOGRAM
+#define FEATURE_CROPMARKS
+#define FEATURE_SPOTMETER
+#define FEATURE_FALSE_COLOR
+#define FEATURE_GHOST_IMAGE
+#define FEATURE_WAVEFORM
+#define FEATURE_VECTORSCOPE
