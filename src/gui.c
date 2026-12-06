@@ -208,7 +208,9 @@ void bringup_gui_event_sniff(void)
     static unsigned int last;
     static int idle;
     static unsigned int heartbeat;
+#ifndef CONFIG_BRINGUP_GUI_EVENT_QUIET
     static unsigned int seq;
+#endif
 
     volatile unsigned int *g = (volatile unsigned int *) 0x4B80;
     unsigned int idx = g[0x28 / 4] % GUI_RING_ENTRIES;
@@ -236,6 +238,13 @@ void bringup_gui_event_sniff(void)
         {
             extern void bringup_key_box_init(void);
             bringup_key_box_init();
+        }
+#endif
+
+#ifdef CONFIG_BRINGUP_GUI_STRUCT_SCAN
+        {
+            extern void bringup_gui_struct_scan(void);
+            bringup_gui_struct_scan();
         }
 #endif
 
@@ -301,12 +310,19 @@ void bringup_gui_event_sniff(void)
             real = 1;
         }
 
+#ifndef CONFIG_BRINGUP_GUI_EVENT_QUIET
+        /* Step 58: the codes are measured and recorded, so the per-event trace
+         * is off - it costs six log lines per press and rotates the ring, which
+         * is how the first half of two earlier runs disappeared before it could
+         * be read.  What remains in the log is what this step needs: the
+         * allocator's answers and the pointer scan. */
         boot_log_hex("PG n      ", (unsigned int) ++seq);
         boot_log_hex("PG t      ", (unsigned int) ml_alive_ticks); /* 500 ms units */
         boot_log_hex("PG type   ", p[0]);
         boot_log_hex("PG param  ", p[1]);
         boot_log_hex("PG arg    ", p[2]);
         boot_log_hex("PG obj    ", p[3]);
+#endif
         logged++;
 
 #ifdef CONFIG_BRINGUP_KEY_SHOW
@@ -336,5 +352,48 @@ void bringup_gui_event_sniff(void)
     else if (idle < 1000) idle++;
 
     last = idx;
+}
+#endif
+
+#ifdef CONFIG_BRINGUP_GUI_STRUCT_SCAN
+/* Step 58, groundwork for taking MENU away from Canon.
+ *
+ * Right now the ring is only sampled, so every press reaches Canon as well:
+ * MENU opens Canon's menu underneath ours, and Canon repaints over our screen
+ * whenever it feels like it.  That is the "both sides are driving" the screen
+ * shows.  ML's normal answer is to replace Canon's GUI task, which is where
+ * step 20 died - the dispatch table it needs is a 5D4 address.
+ *
+ * A lighter way in is a single word: if the GUI loop calls through a function
+ * pointer stored in gui_main_struct, replacing that word redirects every event
+ * without understanding anything else - data, not code.  This scan lists the
+ * words in the first 0x100 bytes that point into ROM, which is where such a
+ * pointer would be.  Nothing is written.
+ */
+void bringup_gui_struct_scan(void)
+{
+    volatile unsigned int *g = (volatile unsigned int *) 0x4B80;
+    static char lbl[8];
+    static const char hx[] = "0123456789ABCDEF";
+    int found = 0;
+
+    for (int i = 0; i < 0x40; i++)
+    {
+        unsigned int v = g[i];
+        if (v < 0xFE000000u || v >= 0xFEF00000u) continue;
+
+        lbl[0] = 'P';
+        lbl[1] = '8';
+        lbl[2] = '+';
+        lbl[3] = hx[(i >> 4) & 0xF];
+        lbl[4] = hx[i & 0xF];
+        lbl[5] = ' ';
+        lbl[6] = '\0';
+        boot_log_hex(lbl, v);
+        found++;
+    }
+
+    boot_log_hex("P8 count  ", (unsigned int) found);
+    boot_log_hex("P8 queue  ", g[0x30 / 4]);
 }
 #endif

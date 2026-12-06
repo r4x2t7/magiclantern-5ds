@@ -171,6 +171,13 @@
  */
 #define CONFIG_BRINGUP_GUI_EVENT_SNIFF
 
+/* Step 58: the per-event trace is off (the six lines per press rotated the log
+ * ring and lost the half that mattered), and the first 0x100 bytes of
+ * gui_main_struct are scanned for ROM pointers - the candidate for a one-word
+ * interception of Canon's GUI dispatch. */
+#define CONFIG_BRINGUP_GUI_EVENT_QUIET
+#define CONFIG_BRINGUP_GUI_STRUCT_SCAN
+
 /* Step 53 (2026-12-06, 19:10) - read the key code off the screen.
  *
  * "Press it N times and count" got the SET pair right (0x04 press, 0x05

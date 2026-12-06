@@ -366,7 +366,7 @@ void refresh_yuv_from_rgb(void)
             for(uint x = 0; x < BMPPITCH; x++ )
             {
                 uint32_t rgb = indexed2rgb(*b);
-                if ((rgb && 0xff000000) == 0x00000000)
+                if ((rgb & 0xff000000) == 0x00000000)
                     rgb_data++;
                 else
                     *rgb_data++ = rgb;
@@ -382,7 +382,15 @@ void refresh_yuv_from_rgb(void)
             // don't copy into dest.  This is COLOR_TRANSPARENT_BLACK in
             // the LUT
             uint32_t rgb = indexed2rgb(*b);
-            if ((rgb && 0xff000000) == 0x00000000)
+            /* Step 58: && was a typo for &.  Logically-anding a non-zero pixel
+             * with a constant yields 1, never 0, so this test was false for
+             * every pixel and the else branch ran for all of them - the
+             * conversion wrote all 518400 pixels including the transparent
+             * ones.  On a 5D4 that only wastes time; here it stomped Canon's
+             * whole screen with 0x00000000 on every refresh, which is the black
+             * screen with a live backlight and the black bottom third that
+             * survived Canon's own repaint. */
+            if ((rgb & 0xff000000) == 0x00000000)
                 rgb_data++;
             else
                 *rgb_data++ = rgb;
