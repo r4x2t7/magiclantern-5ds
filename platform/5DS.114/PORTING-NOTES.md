@@ -96,6 +96,38 @@ accumulated on the card, reads landed on stale ones, and several test runs
 looked like they had produced no log at all. `boot_log_flush_to()` now deletes
 the name in a loop before creating it.
 
+### 2.5 Three duds in a row hid the task override
+
+Every build from step 55 to 61 pressed MENU and got Canon's menu, with normal
+keys and no ML at all. The card log finally said what that meant: not one
+`T saw` line, ever — the override table had never been searched.
+
+1. **`task_dispatch_hook = my_task_dispatch_hook` was commented out** in
+   `src/init.c`. It had been disabled early, when the body died as DryOS started
+   switching tasks, on the suspicion that `0x46EC` was the wrong global or that
+   `struct task` was laid out differently. Disassembly of the scheduler at
+   `0xFEE9E082` settles both: `ldr r3,[0x46EC]; cbz r3; movs r0,#8;
+   ldr r1,[current_task]; mov r2,next; blx r3` — the hook is NULL by default and
+   the arguments are `(context, prev, next)` — and the next instruction,
+   `add.w r0,r4,#0x50`, proves `next+0x50 == ->context`, i.e. `CONFIG_TASK_STRUCT_V2`
+   with `entry` at `+0x0c`.
+2. **The hook's own front gate never opened**: `if (context->pc != task_trampoline)
+   return;`, and `task_trampoline` is `stubs.S` `THUMB_FN(0x80001724, ...)`,
+   commented "5D4.133, placeholder". It now compares against the previous task
+   instead, which needs no address.
+3. **The evidence was being overwritten**: `property.c` logged every property
+   notification, tens per second, into a 16 KB ring, so the boot lines were
+   rotated out before anyone read them. That trace is behind
+   `CONFIG_BRINGUP_PROP_TRACE`, off by default.
+
+With all three fixed the menu appeared on the next press. Two related traps, both
+already handled: `boot_log()` rewrites `B2.TXT` every 250 ms and the hook runs in
+the scheduler, where that deadlocks — the hook now only fills an in-RAM array
+that ML's own task dumps afterwards; and the earlier attempt to swap entry 0 of
+Canon's seven-pointer GUI table (`0xFE743808`) could never work, because DIGIC 6
+can only patch RAM, and `gui_main_task` copies that table to its own stack on the
+first instruction anyway.
+
 ---
 
 ## 3. Display: pixels are live without XimrExe
@@ -338,9 +370,10 @@ it got.
 
 **The size.** A 600x200 card on top of Canon's menu means two interfaces talk
 at once and neither is readable, which is exactly what the photograph showed.
-A menu in ML is a screen: it is painted over all 960x540 and given back on
-close. Since the surface is one shared MARV, "given back" has to be literal —
-every pixel of it is saved before the first stroke.
+A menu in ML is a screen: it is painted over the visible area (720x480 of a
+960x540 layer, see 3.7) and given back on close. Since the surface is one shared
+MARV, "given back" has to be literal — every pixel of it is saved before the
+first stroke.
 
 **The erase.** Closing restored the saved pixels, but the menu's glyphs were
 still in the indexed buffer, and `refresh_yuv_from_rgb()` converts that buffer
@@ -364,10 +397,55 @@ through `bmp_printf()` into the indexed buffer and is converted on top. The
 conversion skips transparent pixels, so the two do not fight: the direct fill
 is the floor, the glyphs are laid over it.
 
-**Canon still receives MENU**, because the ring is sampled and not consumed, so
-its own menu opens underneath. That is why the ML screen has to be opaque — and
-it is also the argument for interception later: ML cannot claim a key it does
-not take.
+**Canon still receives MENU** (at this step), because the ring is sampled and not
+consumed, so its own menu opens underneath. That is why the ML screen has to be
+opaque. Step 62 then took the key properly — the GUI task override had never been
+installed, see 2.5 — so from that build on MENU opens only the ML screen and the
+opacity stops being a workaround.
+
+### 3.7 The panel shows 720x480 of a 960x540 layer
+
+Step 62 produced the first menu that appeared at all — and it was cut: only the
+tail of every label was readable (`est` of "Display test", `es` of "Key codes"),
+the header was a sliver along the top edge, and the footer line was clipped by
+the bottom. The menu was not mispositioned; it was drawn outside the region the
+compositor displays.
+
+The layer really is 960x540 — `MARV.width/height` reports `0x3C0/0x21C`, and a
+full 518400-pixel write blanks the whole screen. But what reaches the panel is a
+720x480 window sitting at surface offset (+120, +30), which is exactly
+`-BMP_W_MINUS, -BMP_H_MINUS` from `src/bmp.h`:
+
+    #define BMP_W_MINUS -120      // "you can go at most 30 lines and
+    #define BMP_H_MINUS  -30      //  120 columns back"
+    #define BMP_HDMI_OFFSET ((-BMP_H_MINUS)*BMPPITCH + (-BMP_W_MINUS))  // 28920
+
+So ML's `(0,0)` *is* the visible top-left corner, `bmp_vram()` is the indexed
+buffer plus 28920 bytes, and a bmp coordinate `x` lands on surface column
+`x + 120`. Filling "the whole screen" at bmp `-120..840` therefore still filled
+the visible area by accident — that is why the grey background reached the edges
+and the text did not.
+
+The photograph confirmed it to the pixel after scaling the LCD to 810x540
+(810 px = 720 bmp columns, 540 px = 480 bmp rows, so 1.125 px per bmp unit):
+
+| drawn at bmp y | predicted view y | seen |
+|---|---|---|
+| item 0 value, 56 | 63 | ~65 |
+| item 1 value, 100 | 112 | ~110 |
+| item 2 value, 144 | 162 | ~166 |
+| item 3 value, 188 | 212 | ~210 |
+| footer, 470 | 529 (clipped at 540) | clipped |
+| header, -20 | -22 (only the bottom 10 px) | sliver |
+
+The menu region is therefore `mp_sx = 120, mp_sy = 30, mp_w = 720, mp_h = 480`,
+which makes `mp_bx()`/`mp_by()` return 0 and turns every layout coordinate into a
+plain screen coordinate. Two consequences worth remembering:
+
+* the backup buffer is 1.3 MB instead of 2 MB, which helps `_AllocateMemory()`;
+* a layout written for 960 px does not simply shrink — the footer's left text ran
+  from 26 to ~576 and the right-hand "last key" label starts at `bw-190`, so on
+  720 px those two overlapped and the foot line had to be shortened, not moved.
 
 ---
 

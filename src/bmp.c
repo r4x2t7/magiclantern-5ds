@@ -1122,8 +1122,30 @@ void bringup_key_show(unsigned int param, unsigned int arg, unsigned int obj)
  * surface on every call - so the text was written straight back.  Closing now
  * clears the indexed region first, then restores, then presents.
  */
-#define MP_FULL_W 960
-#define MP_FULL_H 540
+/* Step 63: the panel shows 720x480, not the layer's 960x540.
+ *
+ * The photograph of step 62 was unambiguous once scaled to the right size: only
+ * the right-hand end of every label was visible ("est" of "Display test", "es"
+ * of "Key codes"), the header was a sliver at the very top, and the footer line
+ * was cut by the bottom edge.  That is a fixed 120/30 window sitting on top of a
+ * larger layer, and bmp.h has been saying so all along: "ML will always use a
+ * pointer to the CROPPED (720x480) BMP VRAM ... you can go at most 30 lines and
+ * 120 columns back".
+ *
+ * So ML's (0,0) is the visible top-left corner, and the 720x480 area starting
+ * there is what the panel displays.  Everything drawn at negative bmp
+ * coordinates - which is what filling "the whole screen" looked like - lands in
+ * surface pixels the compositor never shows.  Drawing the background over
+ * 0..959x0..539 therefore covered the screen by accident, while the text, laid
+ * out from bx = -120, was pushed off the left edge.
+ *
+ * Region is now the visible window in surface pixels: MP_ORIGIN_X/Y are
+ * exactly -BMP_W_MINUS / -BMP_H_MINUS, so mp_bx()/mp_by() come back as 0 and
+ * every bmp coordinate the layout uses is a plain screen coordinate. */
+#define MP_FULL_W 720
+#define MP_FULL_H 480
+#define MP_ORIGIN_X 120
+#define MP_ORIGIN_Y 30
 
 static uint32_t *mp_backup;         /* the pixels we covered, surface order */
 static int mp_sx, mp_sy, mp_w, mp_h;/* that region in surface pixels */
@@ -1172,8 +1194,8 @@ static int mp_alloc(void)
         if (p)
         {
             mp_backup = p;
-            mp_sx = 0;
-            mp_sy = 0;
+            mp_sx = MP_ORIGIN_X;
+            mp_sy = MP_ORIGIN_Y;
             mp_w  = MP_FULL_W;
             mp_h  = heights[i];
             return 1;
@@ -1230,8 +1252,8 @@ static int mp_save(void)
          * in the log read like a design decision rather than the reason the
          * screen stayed empty. */
         boot_log("P7 no backup - drawing anyway");
-        mp_sx = 0;
-        mp_sy = 0;
+        mp_sx = MP_ORIGIN_X;
+        mp_sy = MP_ORIGIN_Y;
         mp_w  = MP_FULL_W;
         mp_h  = MP_FULL_H;
         return 1;
@@ -1358,7 +1380,7 @@ static void mp_draw(void)
                       : (i == 2) ? "passed"
                       : "measured";
         bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
-                   bx + bw - 210, ry + 14, v);
+                   bx + bw - 150, ry + 14, v);
 
         if (i < MP_ITEMS - 1)
             bmp_fill(COLOR_GRAY(11), bx, ry + 40, bw, 1);
@@ -1374,8 +1396,11 @@ static void mp_draw(void)
 
     int foot_y = by + bh - 40;
     bmp_fill(COLOR_GRAY(12), bx, foot_y - 12, bw, 1);
+    /* Step 63: the foot line had to get shorter, not just move.  It used to run
+     * from bx+26 to about bx+576, and the right-hand "last key" label starts at
+     * bw-190 - on a 960-wide layout those two never met, on 720 they did. */
     bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(40), COLOR_BG), bx + 26, foot_y,
-               "Q close     SET next     INFO toggle     MENU back");
+               "SET next   INFO toggle   Q close");
     bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(30), COLOR_BG), bx + bw - 190, foot_y,
                "last key 0x%x", mp_last_key);
 
