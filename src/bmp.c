@@ -1241,9 +1241,14 @@ static int lvp_state;         /* 0 not read yet, 1 measured, 9 no frame */
 
 static int lvp_plausible(uint32_t v)
 {
-    /* A LV frame buffer is large and aligned; the two candidates in consts.h
-     * (0x5F422800, 0x5F817000) are 2 KB aligned, so require that much. */
-    if (v < 0x02000000u || v >= 0x60000000u) return 0;
+    /* A LV frame buffer is large and 2 KB aligned.  On this body the firmware
+     * publishes it in the 0x7F... uncached DRAM alias (DispVCtrl+0x78 gave
+     * 0x7F424000 on hardware), which is the same RAM as the 0x5F... addresses
+     * in consts.h with bit 29 - the DRAM bank select - set.  The old upper
+     * bound of 0x60000000 rejected that valid pointer and left every overlay
+     * with "no frame", so accept the whole sub-1G DRAM range up to the ROM
+     * window at 0xFE000000 instead. */
+    if (v < 0x02000000u || v >= 0xC0000000u) return 0;
     return (v & 0x7FFu) == 0;
 }
 
