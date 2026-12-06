@@ -180,6 +180,18 @@ static int transparent_overlay_hidden = 0;
 
 static CONFIG_INT( "global.draw",   global_draw, 3 );
 
+/* Step 70: bring-up heartbeat.  The overlay tasks and their draw path are
+ * compiled in, but nothing so far has proved on hardware that either task is
+ * ever scheduled or that zebra_should_run() ever goes true.  B2.TXT is an
+ * 8 KB ring that the park dump overwrites within seconds, so a boot-time line
+ * there is useless.  These counters live in RAM and are read out by the park
+ * task into the separate OVL.TXT file, which nothing else writes. */
+volatile uint32_t ovl_hiprio_beat;   /* livev_hipriority_task loop iterations */
+volatile uint32_t ovl_loprio_beat;   /* livev_lopriority_task loop iterations */
+volatile uint32_t ovl_draw_call;     /* draw_zebra_and_focus() calls */
+volatile uint32_t ovl_draw_pass;     /* ...that passed get_global_draw() */
+volatile uint32_t ovl_should_run_hit;/* ...where zebra_should_run() was true */
+
 #define ZEBRAS_IN_QUICKREVIEW (global_draw > 1)
 #define ZEBRAS_IN_LIVEVIEW (global_draw & 1)
 
@@ -1749,7 +1761,9 @@ static void focus_found_pixel_playback(int x, int y, int e, int thr, uint8_t * c
 static int FAST
 draw_zebra_and_focus( int Z, int F )
 {
+    ovl_draw_call++;
     if (unlikely(!get_global_draw())) return 0;
+    ovl_draw_pass++;
 
     uint8_t * const bvram = bmp_vram_real();
     if (unlikely(!bvram)) return 0;
@@ -3659,10 +3673,12 @@ int liveview_display_idle()
 // when it's safe to draw zebras and other on-screen stuff
 int zebra_should_run()
 {
-    return liveview_display_idle() && get_global_draw() &&
+    int r = liveview_display_idle() && get_global_draw() &&
         !is_zoom_mode_so_no_zebras() &&
         !(clearscreen == 1 && (get_halfshutter_pressed() || dofpreview)) &&
         !WAVEFORM_FULLSCREEN;
+    if (r) ovl_should_run_hit++;
+    return r;
 }
 
 #ifdef FEATURE_OVERLAYS_IN_PLAYBACK_MODE
@@ -4098,6 +4114,7 @@ livev_hipriority_task( void* unused )
     
     TASK_LOOP
     {
+        ovl_hiprio_beat++;
         //~ vsync(&YUV422_LV_BUFFER_DISPLAY_ADDR);
         fps_ticks++;
 
@@ -4302,6 +4319,7 @@ livev_lopriority_task( void* unused )
     msleep(500);
     TASK_LOOP
     {
+        ovl_loprio_beat++;
         #if defined(LV_OVERLAYS_MODE) && defined(CONFIG_COMPOSITOR_DEDICATED_LAYER)
         // Monitor overlays mode and clear screen if needed
         // Existing code counts on Canon to overdraw screen.
@@ -4742,3 +4760,57 @@ void peaking_benchmark()
     lv = old_lv;
     focus_peaking = old_peaking;
 }
+
+/* Step 70: overlay gate snapshot for the bring-up diagnostic.
+ * Fills g[0..23] with the raw inputs and the derived verdicts of the
+ * overlay draw pipeline.  Called only from the parked task, never from a
+ * scheduler hook, so reading these globals is safe.  No card I/O here. */
+void bringup_overlay_gates(uint32_t *g)
+{
+    extern struct dialog * LiveViewApp_dialog;
+    extern int lv;
+    extern int lv_paused;
+    extern int lv_disp_mode;
+    extern int gui_state;
+    extern int idle_globaldraw_disable;
+
+    g[0]  = (uint32_t) global_draw;
+    g[1]  = (uint32_t) zebra_draw;
+    g[2]  = (uint32_t) lv;
+    g[3]  = (uint32_t) lv_paused;
+    g[4]  = (uint32_t) lv_disp_mode;
+    g[5]  = (uint32_t) gui_state;
+    g[6]  = (uint32_t) CURRENT_GUI_MODE;
+    g[7]  = (uint32_t) DISPLAY_IS_ON;
+    g[8]  = (uint32_t) bmp_is_on();
+    g[9]  = (uint32_t) job_state_ready_to_take_pic();
+    g[10] = (uint32_t)(uintptr_t) LiveViewApp_dialog;
+    g[11] = (uint32_t) get_global_draw();
+    g[12] = (uint32_t) liveview_display_idle();
+    g[13] = (uint32_t) zebra_should_run();
+    g[14] = (uint32_t) is_movie_mode();
+    g[15] = (uint32_t) get_expsim();
+    g[16] = (uint32_t) idle_globaldraw_disable;
+    g[17] = (uint32_t) is_zoom_mode_so_no_zebras();
+    g[18] = (uint32_t) ovl_hiprio_beat;
+    g[19] = (uint32_t) ovl_loprio_beat;
+    g[20] = (uint32_t) ovl_draw_call;
+    g[21] = (uint32_t) ovl_draw_pass;
+    g[22] = (uint32_t) ovl_should_run_hit;
+    g[23] = 0;  /* reserved */
+}
+
+/* Step 70: let the bring-up menu's Overlay/Zebra rows really toggle the
+ * ML draw master switch instead of just flipping a local label. */
+void bringup_set_gdraw(int v)
+{
+    global_draw = v ? 1 : 0;
+}
+
+void bringup_toggle_zebra(void)
+{
+    zebra_draw = zebra_draw ? 0 : 1;
+}
+
+int bringup_get_gdraw(void) { return global_draw; }
+int bringup_get_zebra(void) { return zebra_draw; }

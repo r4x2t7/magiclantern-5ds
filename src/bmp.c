@@ -202,6 +202,12 @@ void bmp_idle_copy(int direction, int fullsize)
 extern void boot_log(const char *msg);
 extern void boot_log_hex(const char *label, unsigned int v);
 
+/* Step 70: real overlay toggles for the bring-up menu (zebra.c). */
+extern void bringup_set_gdraw(int v);
+extern void bringup_toggle_zebra(void);
+extern int bringup_get_gdraw(void);
+extern int bringup_get_zebra(void);
+
 // XimrExe is used to trigger refreshing the OSD after the RGBA buffer
 // has been updated.  Should probably take a XimrContext *,
 // but this struct is not yet determined for 200D
@@ -1156,7 +1162,6 @@ static uint32_t *mp_backup;         /* the pixels we covered, surface order */
 static int mp_sx, mp_sy, mp_w, mp_h;/* that region in surface pixels */
 static int mp_on;
 static int mp_sel;
-static int mp_overlay;
 static unsigned int mp_last_key;
 
 /* A few background pixels remembered from the last draw.  Canon repaints this
@@ -1597,9 +1602,9 @@ static int mp_by(void) { return mp_sy - 30; }
 static const char *mp_item_name[MP_ITEMS] = { "Overlay", "Zebra", "LV frame", "Key codes", "Hooks" };
 static const char *mp_item_note[MP_ITEMS] =
 {
-    "Draw on the OSD layer ML owns, then present it.",
-    "Needs the LiveView frame - see item 3.",
-    "Full screen painted, then returned pixel for pixel.",
+    "INFO: ML overlays master on/off (Global Draw).",
+    "INFO: zebra stripes on/off. Needs LV + ExSim.",
+    "LV frame probe: pointer, pitch, histogram.",
     "MENU 06   INFO 07   Q 1D   SET 04 / 05",
     "What the scheduler and the GUI task have seen.",
 };
@@ -1666,8 +1671,11 @@ static void mp_draw(void)
         bmp_printf(FONT(FONT_MED, i == mp_sel ? COLOR_WHITE : COLOR_GRAY(50), COLOR_BG),
                    bx + 30, ry + 8, mp_item_name[i]);
 
-        const char *v = (i == 0) ? (mp_overlay ? "on" : "off")
-                      : (i == 1) ? (lvp_state == 1 ? "ready" : "no frame")
+        /* Step 70: rows 0/1 are now real toggles into the overlay pipeline,
+         * not local labels.  Read the actual ML globals so the menu reflects
+         * what the draw tasks will do. */
+        const char *v = (i == 0) ? (bringup_get_gdraw() ? "on" : "off")
+                      : (i == 1) ? (bringup_get_zebra() ? "on" : "off")
                       : (i == 2) ? (lvp_state == 1 ? "found" : (lvp_state == 9 ? "none" : "read"))
                       : (i == 3) ? "measured"
                       : "running";
@@ -1941,7 +1949,11 @@ int bringup_menu_demo_key(unsigned int key)
 
         if (key == 0x07)                            /* INFO: toggle the item */
         {
-            if (mp_sel == 0) mp_overlay = !mp_overlay;
+            /* Step 70: Overlay and Zebra now drive the real ML draw switches.
+             * The old code only flipped mp_overlay, a label nothing consumed,
+             * which is why pressing INFO over "Overlay" did nothing on screen. */
+            if (mp_sel == 0) bringup_set_gdraw(!bringup_get_gdraw());
+            else if (mp_sel == 1) bringup_toggle_zebra();
             mp_draw();
             return 1;
         }

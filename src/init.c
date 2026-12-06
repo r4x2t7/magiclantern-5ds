@@ -893,6 +893,56 @@ void boot_log_hex(const char *label, unsigned int v)
     boot_log(tmp);
 }
 
+/* Step 70: overlay draw diagnostic.
+ *
+ * The overlay pipeline's gate verdicts are the one thing B2.TXT cannot tell
+ * us: that file is an 8 KB ring which the park dump overwrites every few
+ * seconds, so any boot-time line about livev_hiprio_task or zebra_should_run()
+ * is gone before the user can pull the card.  This writes a SEPARATE file that
+ * nothing else touches, once per park tick, from the parked task (never from a
+ * scheduler hook).  One hardware run then says exactly which gate is shut. */
+#ifdef CONFIG_BRINGUP_LV_OVERLAYS
+static void ovl_dump(void)
+{
+    extern void bringup_overlay_gates(uint32_t *g);
+    uint32_t g[24];
+    bringup_overlay_gates(g);
+
+    static const char *name[24] = {
+        "global_draw", "zebra_draw", "lv", "lv_paused",
+        "lv_disp_mode", "gui_state", "gui_mode", "display_on",
+        "bmp_is_on", "job_ready", "LVApp_dialog", "get_global_draw",
+        "lv_idle", "should_run", "is_movie", "expsim",
+        "idle_gdraw_off", "is_zoom_no_z", "hiprio_beat", "loprio_beat",
+        "draw_call", "draw_pass", "shouldrun_hit", "hist_draw"
+    };
+
+    char line[96];
+    char buf[2600];
+    int len = 0;
+    for (int i = 0; i < 24; i++)
+    {
+        int n = snprintf(line, sizeof(line), "%s = 0x%08X\n", name[i], g[i]);
+        if (n < 0) n = 0;
+        if (n > (int)sizeof(line) - 1) n = sizeof(line) - 1;
+        if (len + n >= (int)sizeof(buf) - 1) break;
+        memcpy(buf + len, line, n);
+        len += n;
+    }
+    buf[len] = '\0';
+
+    for (int i = 0; i < 8; i++)
+        if (FIO_RemoveFile("OVL.TXT") != 0) break;
+
+    FILE *f = FIO_CreateFile("OVL.TXT");
+    if (f)
+    {
+        FIO_WriteFile(f, buf, len);
+        FIO_CloseFile(f);
+    }
+}
+#endif
+
 /* Bring-up A/B helper: which ML tasks are allowed to exist right now.
  * Temporary - the goal is to confirm or rule out task-table exhaustion. */
 static int ml_task_wanted(const char *name)
@@ -1300,6 +1350,13 @@ static void my_big_init_task()
              * the same reason - the hook itself must not touch the card. */
             extern int bringup_menu_key_dump(void);
             bringup_menu_key_dump();
+
+            /* Step 70: overlay gate verdicts into their own file, so the B2.TXT
+             * ring cannot overwrite them before the card is read. */
+            #ifdef CONFIG_BRINGUP_LV_OVERLAYS
+            extern int boot_log_flush_enabled;
+            if (boot_log_flush_enabled) ovl_dump();
+            #endif
         }
 #if defined(CONFIG_BRINGUP_NO_CARD_EARLY) && !defined(CONFIG_BRINGUP_NO_CARD_AT_ALL)
         /* Open the card at t=5 s, not t=15 s: a body that dies at 8 s with
