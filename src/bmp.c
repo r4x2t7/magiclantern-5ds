@@ -189,6 +189,8 @@ void bmp_idle_copy(int direction, int fullsize)
 /* The present routine below hands bitmap_data to Canon's engine, which reads
  * physical memory, so the surface has to be cleaned out of the D-cache. */
 #include "cache-range.h"
+/* The toast keeps a copy of the rectangle it covers (step 48). */
+#include "mem.h"
 
 /* Boot-time tracing helpers (see init.c); declared here because the guard in
  * refresh_yuv_from_rgb() below needs them before bmp_init's own copies. */
@@ -440,6 +442,74 @@ void refresh_yuv_from_rgb(void)
  *                                this surface in photo mode
  *   Err 70 / black            -> the copy itself is unsafe on this body
  */
+#ifdef CONFIG_BRINGUP_UI_TOAST
+/* Step 48 (2026-12-06, 18:35) - "the card cannot be erased, and the log says
+ * exactly why".
+ *
+ *     PA left px  = 0            <- the indexed buffer really is transparent
+ *     PA rgba ctr = 0xFF292929   <- but the surface still holds the card colour
+ *
+ * refresh_yuv_from_rgb() *skips* fully transparent pixels instead of writing
+ * them - it is the "leave Canon's pixels alone" branch of the copy loop.  On a
+ * 5D4 that is correct, because Canon has already painted its own UI into that
+ * surface and skipping is exactly what transparency means there.  This body
+ * has only one 960x540 MARV (the step 44 scan looked for more and found none),
+ * so the same rule is fatal: an erase writes nothing at all, the card's pixels
+ * stay in memory, and the present loop keeps handing them to the display.
+ * That is why the card came up and then never left.
+ *
+ * So ML needs the other half of layer ownership: copy the rectangle it is
+ * about to cover, and erase by writing that copy back.  w*h*4 bytes of heap
+ * (121 KB for this card), no dependency on how the compositor treats alpha,
+ * and it is the same primitive a menu needs for open and close anyway.
+ */
+#define TOAST_X 180
+#define TOAST_Y 198
+#define TOAST_W 360
+#define TOAST_H 84
+/* ML coordinates are the visible 720x480 crop of the 960x540 surface - the
+ * same +120 / +30 that bmp.h applies (BMP_W_MINUS / BMP_H_MINUS). */
+#define TOAST_SX (TOAST_X + 120)
+#define TOAST_SY (TOAST_Y + 30)
+
+static uint32_t *toast_backup;
+
+static uint32_t *toast_surface(void)
+{
+    return rgb_vram_info ? (uint32_t *) rgb_vram_info->bitmap_data : NULL;
+}
+
+static int toast_backup_save(void)
+{
+    uint32_t *surf = toast_surface();
+    if (!surf) return 0;
+    if (!toast_backup) toast_backup = malloc(TOAST_W * TOAST_H * 4);
+    if (!toast_backup) return 0;
+
+    for (int r = 0; r < TOAST_H; r++)
+    {
+        uint32_t *src = surf + (TOAST_SY + r) * 960 + TOAST_SX;
+        /* Canon draws this surface from its own core, so the copy has to come
+         * from memory instead of from a line this core still holds. */
+        dcache_inval_range(src, TOAST_W * 4);
+        memcpy(toast_backup + r * TOAST_W, src, TOAST_W * 4);
+    }
+    return 1;
+}
+
+static int toast_backup_restore(void)
+{
+    uint32_t *surf = toast_surface();
+    if (!surf || !toast_backup) return 0;
+
+    for (int r = 0; r < TOAST_H; r++)
+        memcpy(surf + (TOAST_SY + r) * 960 + TOAST_SX,
+               toast_backup + r * TOAST_W, TOAST_W * 4);
+
+    return 1;   /* the caller presents, and that cleans the cache */
+}
+#endif
+
 void bringup_refresh_test(void)
 {
     /* Resolving the MARV is common to every test below; the logs and the bar
@@ -527,8 +597,12 @@ void bringup_refresh_test(void)
             uint32_t *rgba = (uint32_t *) rgb_vram_info->bitmap_data;
             uint32_t before = rgba[270 * w + 480];
 
-            bmp_fill(COLOR_GRAY(10), 180, 198, 360, 84);
-            bmp_draw_rect_chamfer(COLOR_GRAY(45), 180, 198, 360, 84, 12, 0);
+            /* Step 48: keep what is under the card, so "erase" has something
+             * real to put back. */
+            boot_log_hex("P9 saved   ", toast_backup_save());
+
+            bmp_fill(COLOR_GRAY(10), TOAST_X, TOAST_Y, TOAST_W, TOAST_H);
+            bmp_draw_rect_chamfer(COLOR_GRAY(45), TOAST_X, TOAST_Y, TOAST_W, TOAST_H, 12, 0);
             bmp_draw_rect(COLOR_YELLOW, 188, 210, 2, 40);
 
             bmp_printf(FONT(FONT_LARGE, COLOR_WHITE,   COLOR_BG), 202, 208, "ML 5DS");
@@ -879,14 +953,29 @@ void bringup_toast_hide(void)
         return;
     }
 
-    bmp_fill(COLOR_TRANSPARENT_BLACK, 180, 198, 360, 84);
-    ml_refresh_display_needed = 1;
-    refresh_yuv_from_rgb();
+    /* Step 48: the indexed buffer is wiped so ML does not redraw the card, but
+     * that alone never erased anything - the copy skips transparent pixels.
+     * The pixel-level undo is the saved rectangle. */
+    bmp_fill(COLOR_TRANSPARENT_BLACK, TOAST_X, TOAST_Y, TOAST_W, TOAST_H);
+    ml_refresh_display_needed = 0;
+
+    int restored = toast_backup_restore();
+    boot_log_hex("PA restored", restored);
+
+    if (restored)
+    {
+        osd_present();
+    }
+    else
+    {
+        ml_refresh_display_needed = 1;
+        refresh_yuv_from_rgb();
+    }
 
     uint8_t *ib = bmp_vram();
     int left = 0;
-    for (int y = 198; y < 282; y++)
-        for (int x = 180; x < 540; x++)
+    for (int y = TOAST_Y; y < TOAST_Y + TOAST_H; y++)
+        for (int x = TOAST_X; x < TOAST_X + TOAST_W; x++)
             if (ib[x + y * BMPPITCH] != COLOR_TRANSPARENT_BLACK) left++;
 
     int w = rgb_vram_info->width ? rgb_vram_info->width : 960;
