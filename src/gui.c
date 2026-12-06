@@ -104,35 +104,31 @@ struct gui_main_struct {
 
 extern struct gui_main_struct gui_main_struct;
 
-#ifdef CONFIG_BRINGUP_GUI_TASK_TAKEOVER
+#ifdef CONFIG_BRINGUP_GUI_HOOK_TABLE
 
-/* Step 59: the GUI task, actually taken over this time.
+/* Step 60: intercept the button handler, not the whole task.
  *
- * Every previous step only *watched* Canon's event ring, so both interfaces
- * reacted to one press: MENU opened Canon's menu underneath ours, SET changed
- * a Canon setting, Q closed Canon's menu and ours fought over the same pixels.
- * The two cannot be separated by watching - the event has to be taken.
+ * Step 59 replaced gui_main_task and the body behaved as if nothing had been
+ * installed - every press still reached Canon, MENU still opened Canon's menu,
+ * and ML drew nothing.  The reason is ordering: ML's init task finishes and
+ * sets ml_started long before Canon creates the GUI task, and
+ * task_dispatch_hook() stops matching overrides the moment ml_started is set.
+ * The override was registered, matched nothing, and could never match.
  *
- * Taking it needs the dispatch table gui_main_task uses, and that was the
- * missing piece: the value inherited from the 5D4 (0xfe850ba8) is ARM code on
- * this ROM.  gui_main_task itself (0xFE12B1F0) loads its table from the
- * literal at 0xFE12B5B8, which holds 0xFE743808 - seven pointers, all inside
- * the same GUI module, the first of them the button handler that looks up
- * event->param in a table.
+ * The dispatch table is the seam that does not depend on that ordering.
+ * gui_main_task keeps the address of its seven-pointer table in a register and
+ * indexes it on every event, so rewriting entry 0 - the button handler at
+ * 0xFE12B53B - takes MENU, SET, INFO and Q away from Canon while the
+ * heartbeat, property events and the dials keep running through Canon's own
+ * handlers, untouched.
  *
- * With the table in hand the takeover is small: copy it, swap entry 0 for a
- * wrapper, and run the same receive loop the firmware runs.  The wrapper asks
- * ML first and passes anything ML declines to the original handler, so the
- * shutter, the dials and every key the menu does not claim behave exactly as
- * before - which is the only way a key can be taken over without a camera
- * that stops responding.
- *
- * ML's own handle_buttons()/handle_other_events() are deliberately not called:
- * they carry a pile of 5D4 assumptions and this step only needs the menu.  The
- * wrapper is the whole feature. */
+ * This form cannot brick the body either: no task is replaced, no queue handle
+ * is guessed, and a write that does not stick leaves Canon exactly as it was.
+ * The read-back below is the proof it stuck. */
 
 extern void boot_log(const char *msg);
 extern void boot_log_hex(const char *label, unsigned int v);
+#include "cache-range.h"
 
 static void (*gmt_orig_0)(void *);
 
@@ -153,41 +149,29 @@ static void gmt_hook_0(void *ev)
     if (gmt_orig_0) gmt_orig_0(ev);
 }
 
-void ml_gui_main_task()
+void gmt_install(void)
 {
-    struct event * event = NULL;
-    void* funcs[GMT_NFUNCS];
+    volatile uint32_t *tab = (volatile uint32_t *) GMT_FUNCTABLE;
+    uint32_t orig = tab[0];
 
-    memcpy(funcs, (void*)GMT_FUNCTABLE, 4*GMT_NFUNCS);
+    boot_log_hex("G tab0   ", orig);
+    boot_log_hex("G hook   ", (uint32_t) &gmt_hook_0);
 
-    boot_log_hex("G gmt0   ", (unsigned int) funcs[0]);
-    boot_log_hex("G gmt6   ", (unsigned int) funcs[6]);
-    boot_log_hex("G queue  ", (unsigned int) gui_main_struct.msg_queue);
-
-    gmt_orig_0 = (void (*)(void *)) funcs[0];
-    funcs[0] = (void *) gmt_hook_0;
-
-    gui_init_end(); // no params?
-
-    while(1)
+    /* Entry 0 must look like a handler in the GUI module.  Anything else means
+     * the literal at 0xFE12B5B8 points somewhere we have not verified, and
+     * writing into it blind is how a body stops booting. */
+    if (orig < 0xFE100000u || orig > 0xFE2FFFFFu)
     {
-        msg_queue_receive(gui_main_struct.msg_queue, &event, 0);
-        gui_main_struct.counter--;
-
-        if (event == NULL) {
-            continue;
-        }
-
-        int index = event->type;
-
-        if ((index >= GMT_NFUNCS) || (index < 0)) {
-            continue;
-        }
-
-        void(*f)(struct event *) = funcs[index];
-        if (f != NULL)
-            f(event);
+        boot_log("G tab0 not a GUI handler - not installed");
+        return;
     }
+
+    gmt_orig_0 = (void (*)(void *)) orig;
+    tab[0] = (uint32_t) &gmt_hook_0;   /* Thumb bit is part of the pointer */
+    dcache_clean_inval_range((void *) tab, 4);
+
+    boot_log_hex("G tab0 now", tab[0]);
+    boot_log("G hook installed");
 }
 
 #else
@@ -260,7 +244,14 @@ void ml_gui_main_task()
 
 #endif
 
+/* Step 60: on this body the task override is deliberately not registered.
+ * init_task finishes (and ml_started is set) before Canon creates the GUI
+ * task, so this mapping could only ever match by luck - and it did not.  The
+ * table hook above replaces it, and keeping both would make gmt_orig_0 point
+ * at gmt_hook_0 itself, i.e. an infinite loop on the first press. */
+#if !defined(CONFIG_BRINGUP_GUI_HOOK_TABLE)
 TASK_OVERRIDE( gui_main_task, ml_gui_main_task);
+#endif
 
 #ifdef CONFIG_BRINGUP_GUI_EVENT_SNIFF
 extern void boot_log(const char *msg);

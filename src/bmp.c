@@ -1215,7 +1215,27 @@ static int mp_save(void)
     boot_log_hex("P6 surface ", (unsigned int) s);
     boot_log_hex("P6 wh      ", ((unsigned int) rgb_vram_info->width << 16) | rgb_vram_info->height);
 
-    if (!mp_alloc()) return 0;
+    if (!mp_alloc())
+    {
+        /* Step 60: no backup buffer is not a reason to show nothing.
+         *
+         * MENU is taken from Canon now, so there is no Canon menu underneath
+         * to preserve - the surface holds liveview or the shooting display,
+         * and the worst case of drawing without a copy is that closing leaves
+         * our own background in that rectangle.  mp_restore() paints the
+         * region over instead of failing, so Q still closes cleanly.
+         *
+         * This is the line that mattered most: the menu had been refused right
+         * here on every build since step 55, and "P7 no backup - not opening"
+         * in the log read like a design decision rather than the reason the
+         * screen stayed empty. */
+        boot_log("P7 no backup - drawing anyway");
+        mp_sx = 0;
+        mp_sy = 0;
+        mp_w  = MP_FULL_W;
+        mp_h  = MP_FULL_H;
+        return 1;
+    }
 
     int stride = mp_stride();
     for (int r = 0; r < mp_h; r++)
@@ -1232,9 +1252,24 @@ static int mp_save(void)
 static int mp_restore(void)
 {
     uint32_t *s = mp_surface();
-    if (!s || !mp_backup) return 0;
+    if (!s) return 0;
 
     int stride = mp_stride();
+
+    if (mp_backup == NULL)
+    {
+        /* Step 60: nothing was saved, so closing paints the rectangle with the
+         * menu's own background.  It is not Canon's pixels, but a clean band
+         * reads as "menu closed" while frozen glyphs read as a crash. */
+        uint32_t bg = indexed2rgb(COLOR_GRAY(3));
+        for (int r = 0; r < mp_h; r++)
+        {
+            uint32_t *row = s + (mp_sy + r) * stride + mp_sx;
+            for (int c = 0; c < mp_w; c++) row[c] = bg;
+        }
+        return 1;
+    }
+
     for (int r = 0; r < mp_h; r++)
         memcpy(s + (mp_sy + r) * stride + mp_sx, mp_backup + r * mp_w, mp_w * 4);
     return 1;

@@ -169,7 +169,31 @@
  * Two seconds of quiet opens a new "group", so presses can be told apart in a
  * log that carries no timestamps.
  */
-#define CONFIG_BRINGUP_GUI_TASK_TAKEOVER
+/* Step 60 (2026-12-06, 20:20) - and the takeover still never happened.
+ *
+ * The body reported "keys work normally, ML never appears", which is the
+ * signature of an override that was registered and matched nothing: Canon's
+ * GUI task kept running, so every press went to Canon and MENU opened Canon's
+ * menu, while ML's replacement task was never scheduled even once.
+ *
+ * The cause is ordering, not addresses.  my_big_init_task() sets ml_started=1
+ * when it finishes, and task_dispatch_hook() returns early on every task start
+ * after that.  Canon creates the GUI task later in its own boot, so by the time
+ * it was created the matching had already been switched off - no log line, no
+ * error, just silence.
+ *
+ * So the task is not touched at all now.  gui_main_task keeps the address of
+ * its seven-pointer table (0xFE743808) in a register and indexes it on every
+ * event, so replacing entry 0 with a wrapper intercepts buttons with no task
+ * replacement, no queue handle guess and no ordering assumption.  Everything
+ * ML does not claim - heartbeat, properties, dials, shutter - still reaches
+ * Canon's own handler untouched.
+ *
+ * The second fix is in bmp.c: mp_save() used to refuse to open the menu when
+ * the 844 KB backup allocation failed, which is what "P7 no backup - not
+ * opening" had been saying since step 55.  It now draws anyway; with MENU taken
+ * from Canon there is no Canon menu underneath worth preserving. */
+#define CONFIG_BRINGUP_GUI_HOOK_TABLE
 
 /* Step 59 (2026-12-06, 20:05) - taking MENU away from Canon, for real.
  *

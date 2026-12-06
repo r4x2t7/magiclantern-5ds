@@ -894,6 +894,18 @@ static void my_big_init_task()
     boot_log("05a DisablePowerSave skipped");
     _ml_cbr_init();
     boot_log("05c _ml_cbr_init ok");
+
+#ifdef CONFIG_BRINGUP_GUI_HOOK_TABLE
+    /* Step 60: entry 0 of Canon's seven-pointer GUI dispatch table replaced
+     * with a wrapper that asks ML first.  Done here rather than from a task
+     * override because the GUI task is created after ml_started is set, which
+     * is exactly why the override never matched.  The table lives in ROM and
+     * gui_main_task reloads it every event, so one word is enough. */
+    {
+        extern void gmt_install(void);
+        gmt_install();
+    }
+#endif
     menu_init();
     boot_log("05d menu_init ok");
     debug_init();
