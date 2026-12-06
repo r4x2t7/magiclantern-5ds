@@ -124,5 +124,18 @@ step 75 按探测尺寸推导官方 1080p 变换并重建 x LUT，**这一版还
   且不接受大段 LLM 直接生成的代码作为贡献。这句是合规所需。
 - 正文用的是 SMF 的 `[img]...[/img]` BBCode，图片走 GitHub raw 外链。若论坛拒绝外链图片，
   改成上传附件，或只保留「在线成果展示页」链接。
+- **国内网络可能加载不了 `raw.githubusercontent.com`**（本机实测 HTTP 000，但 GitHub API
+  与网页正常）。发布时已验证可用的备用图链（COS，HTTP 200），把正文里对应的 4 个
+  `[img]` 整段替换即可：
+
+  ```text
+  封面  https://acc-1258344699.cos.accelerate.myqcloud.com/community/draft/8246e85b-ec97-4b8a-870c-72b11a9ace56/media/3124995c-0a28-4724-80ed-c5d48ca13f6e_cover.png
+  纯黑  https://acc-1258344699.cos.accelerate.myqcloud.com/community/draft/8246e85b-ec97-4b8a-870c-72b11a9ace56/media/397755ee-f702-4133-8ad6-d67d4d152e52_lcd_black.jpg
+  日常  https://acc-1258344699.cos.accelerate.myqcloud.com/community/draft/8246e85b-ec97-4b8a-870c-72b11a9ace56/media/7d74ed04-0aef-4977-b78b-3beab565f5b2_lcd_daily.jpg
+  纯白  https://acc-1258344699.cos.accelerate.myqcloud.com/community/draft/8246e85b-ec97-4b8a-870c-72b11a9ace56/media/7162cc1f-bdfa-421f-a515-52f765c67828_lcd_white.jpg
+  ```
+
+  最稳妥仍是**把 4 张图作为论坛附件上传**（仓库 `screenshots/` 与 Release 里都有原图），
+  这样不依赖任何外链；draft 链接日后若失效，也以此为准。
 - 链接里的 Release 与展示页在发布时已上线；`OVL.TXT` 52 项自检要等 step 75 烧卡后才有实测值，
   帖子里已明确标注「尚未上机验证」，不要提前改口。
