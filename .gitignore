@@ -77,3 +77,5 @@ developer_guide/developer_guide.html
 developer_guide/developer_guide.pdf
 
 syntax: regexp
+# screenshots of the port running on hardware are documentation, not output
+!screenshots/*.jpg

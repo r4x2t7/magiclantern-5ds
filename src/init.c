@@ -662,7 +662,13 @@ static int ml_task_wanted(const char *name)
 #ifndef CONFIG_BRINGUP_SKIP_MODULE_TASK
         "module_task",
 #endif
-        "debug_task"
+        "debug_task",
+        /* Step 35: the render pipeline.  redraw_task does nothing until
+         * something sets ml_refresh_display_needed, and every call it makes
+         * now goes through rgb_vram_info, which refresh_yuv_from_rgb() fills
+         * itself the first time it runs.  Releasing it here is what turns ML's
+         * drawing into pixels on this body. */
+        "redraw_task"
     };
 
     for (unsigned k = 0; k < sizeof(keep) / sizeof(*keep); k++)
@@ -1055,6 +1061,17 @@ static void my_big_init_task()
             }
 
             boot_log_hex("P5 raw    ", (unsigned int) bmp_vram_raw());
+        }
+#endif
+#ifdef CONFIG_BRINGUP_VRAM_REFRESH_TEST
+        /* Step 35: the real ML path, by hand.  See bringup_refresh_test() in
+         * bmp.c - it paints through bmp_vram(), runs refresh_yuv_from_rgb()
+         * (now with the copy enabled and the 5D4 XimrExe call compiled out)
+         * and reads the RGBA word back. */
+        if (tick == 4)
+        {
+            extern void bringup_refresh_test(void);
+            bringup_refresh_test();
         }
 #endif
 #ifdef CONFIG_BRINGUP_VRAM_DRAW_TEST

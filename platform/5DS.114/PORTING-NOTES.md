@@ -121,16 +121,47 @@ Consequences:
 3. Drawing must happen after Canon has filled `_rgb_vram_info` (t > ~10 s),
    not in `platform_post_init()`.
 
+### 3.1 The whole ML path, end to end
+
+Step 35 ran ML's own half of the same pipeline rather than raw pixels:
+
+```
+bmp_vram()  ->  indexed buffer (960x540, 1 byte/pixel)
+            ->  refresh_yuv_from_rgb(): BMP_VRAM_SIZE x indexed2rgb() with alpha
+            ->  rgb_vram_info->bitmap_data
+```
+
+with `CONFIG_VRAM_REFRESH_NO_XIMR` dropping only the `XimrExe` trigger. The test
+painted a 400×60 bar at ML coordinates (0,0) — left half `COLOR_RED`, right half
+`COLOR_WHITE` — called the refresh directly, and read the RGBA words back out of
+the surface. On the body the bar appeared in the expected place, red left and
+white right, over Canon's untouched shooting screen
+(`screenshots/5ds-rgb-path-2026-12-06.jpg`). Three things follow:
+
+* the conversion loop, its alpha handling and the `BMPPITCH = 960` mapping are
+  all correct on this body;
+* the channel order matches `indexed2rgbLUT` without modification;
+* `redraw_task` can be released, which step 35 does.
+
+`rgb_vram_info` is not initialised at boot any more. `refresh_yuv_from_rgb()`
+calls `rgb_vram_preinit()` itself whenever the pointer is still NULL, so the
+"Canon has not filled the global yet" race disappears instead of being slept
+through.
+
 ---
 
 ## 4. Open items
 
-* Enable the GUI / menu tasks with `rgb_vram_info` initialised late, and check
-  that `refresh_yuv_from_rgb()` without the `XimrExe` call keeps the OSD alive.
+* Release the GUI / menu / liveview tasks. The render pipeline is live
+  (`redraw_task` enabled) and `rgb_vram_info` self-initialises, so this is now
+  ordinary UI work.
 * `PROP_LV_OUTPUT_TYPE` injection: retry only after `MLEV_REDRAW`'s event code
   and `gui_main_struct+0x30` are both validated at runtime (the queue is 0 until
   `GUI_Initialize` runs, so a NULL-queue guard is required regardless).
-* Re-derive `gui_task_list`, `XIMR_CONTEXT`, `dialog_redraw` from this ROM.
+* Re-derive `gui_task_list`, `dialog_redraw` from this ROM (`XIMR_CONTEXT` and
+  `XimrExe` are no longer needed at all).
+* `DISPLAY_IS_ON` is still `*(int *)0x58f4`, a 5D4 leftover; step 35 logs it as
+  `P7 disp_on` and it must be re-derived before the refresh can be gated on it.
 * Large partitions / exFAT, once the UI is up.
 
 ---
@@ -145,7 +176,10 @@ current setting written above each `#define`. Summary:
 | `CONFIG_BRINGUP_VRAM_NO_WAIT` | on | no GUI poll in `platform_post_init()` — the Err 70 fix |
 | `CONFIG_BRINGUP_VRAM_MSLEEP` | on | one `msleep(100)` where the poll used to be |
 | `CONFIG_BRINGUP_VRAM_PROBE` | on | read-only probe of the MARV at t≈25 s |
-| `CONFIG_BRINGUP_VRAM_DRAW_TEST` | on | paint two blocks, read them back 10 s later |
+| `CONFIG_BRINGUP_VRAM_DRAW_TEST` | off | paint two raw blocks (step 34; superseded) |
+| `CONFIG_BRINGUP_VRAM_REFRESH_TEST` | on | run the full ML path by hand at t≈25 s |
+| `CONFIG_VRAM_REFRESH_SKIP` | off | used to stop the whole refresh |
+| `CONFIG_VRAM_REFRESH_NO_XIMR` | on | refresh runs, only the 5D4 `XimrExe` call is dropped |
 | `CONFIG_BRINGUP_NO_REDRAW_FROM_PROP` | on | no fake key from property handlers |
 | `CONFIG_BRINGUP_DEFER_MODULE_LOAD` | on | card scan waits 20 s |
 | `CONFIG_PARK_INIT_TASK_RETURN` | on | park after Canon's init_task returns |

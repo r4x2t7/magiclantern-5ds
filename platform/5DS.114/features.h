@@ -5,11 +5,47 @@
  * lock/unlock pair out instead of handing BMP_LOCK a bogus handle. */
 #define CONFIG_BMP_LOCK_NOP
 
-/* Every address the OSD push uses is still the 5D4's (rgb_vram_info,
- * XIMR_CONTEXT 0x4d1fc, XimrExe 0xFE1FD630).  The first redraw after
- * ml_started writes 518400 pixels through them and the camera dies with
- * Err 70 and no assert log.  Stop the push until those are found. */
-#define CONFIG_VRAM_REFRESH_SKIP
+/* Every address the OSD push used to need is still the 5D4's, but only the
+ * Ximr part turned out to be needed at all - see CONFIG_VRAM_REFRESH_NO_XIMR
+ * below.  This switch stops the whole refresh, which was the right answer
+ * while rgb_vram_info was NULL and XimrExe unverified; it is off as of step
+ * 35, where the copy is enabled and only the Ximr call is dropped. */
+/* #define CONFIG_VRAM_REFRESH_SKIP */
+
+/* BISECT STEP 35 (2026-12-06, 17:10) - "the real ML path, by hand".
+ *
+ *   step 33  _rgb_vram_info = 0xDB5C is correct at runtime:
+ *            ptr 0x034C6100, sig "MARV", bitmap 0x032CBD00, 960x540
+ *   step 34  raw pixels written into bitmap_data appear on screen with no
+ *            Ximr call, and 0x1FA400 = 960*540*4 proves the surface is the
+ *            RGBA layer the compositor reads
+ *
+ * So the address question and the compositor question are both settled, and
+ * all that is left is ML's own half of the path:
+ *
+ *     indexed buffer -> indexed2rgb() with alpha -> bitmap_data
+ *
+ * This build compiles that copy back in and drops only the XimrExe trigger
+ * (0xFE1FD630 and XIMR_CONTEXT 0x4d1fc exist nowhere in this ROM), then runs
+ * it by hand from the boot task at t=25 s via bringup_refresh_test():
+ *
+ *   - paints a 400x60 bar through bmp_vram(), the same pointer bmp_printf
+ *     uses, left half COLOR_RED and right half COLOR_WHITE
+ *   - calls refresh_yuv_from_rgb() directly, so the result does not depend on
+ *     redraw_task being scheduled or on DISPLAY_IS_ON (0x58f4, still a 5D4
+ *     address and logged as P7 disp_on)
+ *   - reads the RGBA words back out of bitmap_data
+ *
+ * rgb_vram_info is no longer initialised once at t=0.2 s; refresh_yuv_from_rgb
+ * calls rgb_vram_preinit() itself whenever the pointer is still NULL, so the
+ * "Canon has not filled it yet" race is gone.
+ *
+ *   bar on screen, body fine -> RGB path complete; next is menus and overlays
+ *   bar missing, log sane    -> copy ran but photo mode is not compositing
+ *   Err 70 / black           -> the copy is unsafe and needs throttling
+ */
+#define CONFIG_VRAM_REFRESH_NO_XIMR
+#define CONFIG_BRINGUP_VRAM_REFRESH_TEST
 
 /* The two Canon calls that describe the AllocateMemory pool are wrong here,
  * both inherited from the 5D4 stub table:
@@ -296,7 +332,9 @@
  * Seeing them means the surface is live; the colours also give the channel
  * order.  Ten seconds later it reads the same pixels back to see whether Canon
  * overwrote them. */
-#define CONFIG_BRINGUP_VRAM_DRAW_TEST
+/* Off since step 35: the raw-block test did its job, and it paints over the
+ * same corner the refresh test uses. */
+/* #define CONFIG_BRINGUP_VRAM_DRAW_TEST */
 /* BISECT STEP 20 (2026-12-06, 15:58) - "injection back, Err 70 back".
  *
  * Step 19 turned the injection on with the two GUI values rebuilt from this

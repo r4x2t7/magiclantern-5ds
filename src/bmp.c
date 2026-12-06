@@ -216,6 +216,15 @@ void refresh_yuv_from_rgb(void)
     ml_refresh_display_needed = 0;
     return;
 #endif
+    /* 5DS: Canon fills _rgb_vram_info during its own GUI bring-up, which on
+     * this body happens later than ML's bmp_init.  The old build called
+     * rgb_vram_preinit() once at t=0.2 s, got NULL, and spun in a four-second
+     * poll.  The pointer is real and stable by t=25 s (step 33), so read it
+     * here instead: by the time anything wants to draw, it exists, and no
+     * boot-time wait is needed at all. */
+    if (rgb_vram_info == NULL)
+        rgb_vram_preinit();
+
     // get our indexed buffer, convert into our real rgb buffer
     uint8_t *b = bmp_vram_indexed;
     uint32_t *rgb_data = NULL;
@@ -281,7 +290,16 @@ void refresh_yuv_from_rgb(void)
     }
 #endif
 
-    // trigger Ximr to render to OSD from RGB buffer
+    /* trigger Ximr to render to OSD from RGB buffer
+     *
+     * 5DS: not needed.  Step 34 painted two raw blocks straight into
+     * bitmap_data with no Ximr call at all and they appeared on screen, and
+     * 0x034C6100 - 0x032CBD00 = 960*540*4 confirms this surface is exactly
+     * the RGBA layer the compositor reads.  XimrExe (0xFE1FD630) and
+     * XIMR_CONTEXT (0x4d1fc) are 5D4 addresses that occur nowhere in this
+     * 36 MB ROM, so calling them here can only fault.  The copy above is the
+     * whole job on this body. */
+#ifndef CONFIG_VRAM_REFRESH_NO_XIMR
 #ifdef CONFIG_DIGIC_VI
     XimrExe((void *)XIMR_CONTEXT);
 #else
@@ -289,8 +307,71 @@ void refresh_yuv_from_rgb(void)
     XimrExe((void *)XIMR_CONTEXT);
     give_semaphore(winsys_sem);
 #endif
+#endif
     ml_refresh_display_needed = 0;
 }
+
+#ifdef CONFIG_BRINGUP_VRAM_REFRESH_TEST
+/* Step 35 (2026-12-06) - the end-to-end display test.
+ *
+ * Steps 33/34 settled the address and the compositor: _rgb_vram_info = 0xDB5C
+ * holds a MARV whose bitmap_data is a live 960x540 RGBA surface, and raw
+ * pixels written straight into it show up on screen with no Ximr call.
+ *
+ * What has never run on this body is ML's own path - the one every overlay
+ * depends on:
+ *
+ *     indexed buffer (960x540, 1 byte/pixel, bmp_vram())
+ *         -> refresh_yuv_from_rgb(): 518400 x indexed2rgb() with alpha
+ *         -> bitmap_data
+ *
+ * This paints a bar into the indexed buffer through the same bmp_vram()
+ * pointer that bmp_printf and every drawing routine use, calls the refresh by
+ * hand so the result does not depend on redraw_task being scheduled, and then
+ * reads the RGBA word back out of the surface.  Left half of the bar is
+ * COLOR_RED, right half COLOR_WHITE, so the picture itself reports the channel
+ * order.  Nothing here touches Ximr.
+ *
+ *   bar visible, camera alive -> the RGB path is complete; release redraw_task
+ *                                and the menu tasks, drop CONFIG_VRAM_REFRESH_SKIP
+ *   bar invisible, log sane   -> the copy ran but the compositor is not reading
+ *                                this surface in photo mode
+ *   Err 70 / black            -> the copy itself is unsafe on this body
+ */
+void bringup_refresh_test(void)
+{
+    uint8_t *marv = rgb_vram_preinit();
+    boot_log_hex("P7 preinit ", (unsigned int) marv);
+    boot_log_hex("P7 disp_on ", (unsigned int) DISPLAY_IS_ON);
+
+    if (rgb_vram_info == NULL)
+    {
+        boot_log("P7 no MARV - refresh test aborted");
+        return;
+    }
+
+    /* bmp_vram() is indexed + BMP_HDMI_OFFSET, i.e. ML's (0,0) is the
+     * top-left pixel of the visible 720x480 area, exactly like bmp_printf. */
+    uint8_t *b = bmp_vram();
+    for (int y = 0; y < 60; y++)
+    {
+        for (int x = 0; x < 400; x++)
+        {
+            b[x + y * BMPPITCH] = (x < 200) ? COLOR_RED : COLOR_WHITE;
+        }
+    }
+    boot_log_hex("P7 idx px  ", b[30 * BMPPITCH + 100]);
+
+    ml_refresh_display_needed = 1;
+    refresh_yuv_from_rgb();
+
+    /* ML (100,30) -> absolute (220,60) in the 960x540 surface */
+    uint32_t *rgba = (uint32_t *) rgb_vram_info->bitmap_data;
+    boot_log_hex("P7 rgba red", rgba[60 * BMPPITCH + 220]);
+    boot_log_hex("P7 rgba wht", rgba[60 * BMPPITCH + 400]);
+    boot_log("P7 refresh done - bar should be on screen");
+}
+#endif
 
 void rgba_buffer_clear()
 {

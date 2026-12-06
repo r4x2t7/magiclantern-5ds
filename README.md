@@ -7,13 +7,22 @@ This fork of [`reticulatedpines/magiclantern_simplified`](https://github.com/ret
 contains the 5Ds platform directory (`platform/5DS.114`) plus the boot, GUI and
 display fixes needed to get ML running on that body.
 
-> **Status (2026-12-06): the camera boots with ML loaded and ML stays alive.**
+> **Status (2026-12-06): the camera boots with ML loaded, ML stays alive, and ML
+> now draws on the rear screen.**
 > All 24 feature inits complete, the property system is registered and working,
-> three ML tasks run, and the body takes pictures, plays back and answers its
-> buttons exactly like stock firmware. **There is no ML menu yet** — the GUI,
-> menu and liveview tasks are still disabled — but the display layer has been
-> located on hardware and pixels written into it are visible on the rear screen,
-> so building the UI is now ordinary work rather than an address hunt.
+> ML tasks run, and the body takes pictures, plays back and answers its buttons
+> exactly like stock firmware. The full drawing path — indexed buffer →
+> `indexed2rgb()` with alpha → Canon's 960×540 RGBA layer — has now been run on
+> hardware and the pixels appear over the live Canon UI, with no `XimrExe` call.
+> **There is no ML menu yet**, but the display is no longer a research problem.
+
+![Magic Lantern drawing on the 5Ds rear screen](screenshots/5ds-rgb-path-2026-12-06.jpg)
+
+*Step 35, 2026-12-06. A 400×60 bar drawn by ML's own `bmp_vram()` →
+`refresh_yuv_from_rgb()` path, on top of Canon's live shooting screen: left half
+`COLOR_RED`, right half `COLOR_WHITE`, so the picture also confirms the channel
+order and the 720×480 crop. Where ML wrote nothing, Canon's UI is untouched —
+the alpha path works. Shot on the body with `autoexec.bin` from this tree.*
 
 Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NOTES.md`](platform/5DS.114/PORTING-NOTES.md)**
 
@@ -26,10 +35,11 @@ Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NO
 | Boots with `autoexec.bin` on the card | yes |
 | All 24 feature inits (`module`, `fio-ml`, `exmem`, `lens`, `property`, …) | yes |
 | Canon property notifications (PropMgr callbacks) | yes, verified over 60 s |
-| ML tasks `console`, `module`, `debug` | yes |
+| ML tasks `console`, `module`, `debug`, `redraw` | yes |
+| **ML drawing: indexed → RGBA → screen** | **yes, verified on the body** |
 | Photo capture, playback, Canon buttons | yes |
 | Card log (`B2.TXT` in the card root) | yes, throttled to 1 write / 250 ms |
-| ML menu / overlays / liveview | not yet |
+| ML menu / overlays / liveview | not yet — next step |
 | Diagnosis of liveview, zebra, focus peaking | not yet |
 | Large partitions / exFAT | not yet |
 
@@ -64,6 +74,14 @@ so the layer is a 960×540 RGBA8888 surface. Painting two raw blocks into it
 shows up on the rear screen and the narrower of the two is exactly the block
 that runs under `x = 120` — the `BMP_W_MINUS -120` / `BMP_H_MINUS -30` crop is
 correct, and **`XimrExe` is not needed for the OSD to update**.
+
+Step 35 then ran ML's own half of the same path — `bmp_vram()` into the indexed
+buffer, `refresh_yuv_from_rgb()` with the alpha-aware `indexed2rgb()` loop
+compiled in and only the 5D4 `XimrExe` trigger dropped — and the bar in the
+photo above is that result. `redraw_task` is therefore enabled, and
+`rgb_vram_info` is no longer initialised at t=0.2 s: the refresh fills it
+itself if it is still NULL, which removes the "Canon has not filled the global
+yet" race.
 
 **Do not call** (5D4 leftovers, zero occurrences in this ROM): `gui_task_list
 0xFCFC`, `XIMR_CONTEXT 0x4d1fc`, `XimrExe 0xFE1FD630`, `dialog_redraw
