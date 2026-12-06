@@ -64,6 +64,8 @@ extern void platform_post_init();
 static int _hold_your_horses = 1; // 0 after config is read
 int ml_started = 0; // 1 after ML is fully loaded
 int ml_gui_initialized = 0; // 1 after gui_main_task is started 
+/* Step 49: 5-second ticks since ML took over, read by the GUI event sniffer. */
+volatile int ml_alive_ticks = 0;
 struct task *first_task = 0; // first item in the array of task structs
 
 /**
@@ -1000,6 +1002,10 @@ static void my_big_init_task()
     for (int tick = 0; ; tick++)
     {
         msleep(5000);
+        /* Step 49: the GUI event sniffer in gui.c only starts logging once the
+         * body has settled, so boot-time GUI traffic does not use up its
+         * budget before anyone has pressed a key. */
+        ml_alive_ticks = tick;
 #if defined(CONFIG_BRINGUP_NO_CARD_EARLY) && !defined(CONFIG_BRINGUP_NO_CARD_AT_ALL)
         /* Open the card at t=5 s, not t=15 s: a body that dies at 8 s with
          * Err 70 never gets a second chance to write, and every short test

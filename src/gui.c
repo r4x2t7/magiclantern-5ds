@@ -207,9 +207,21 @@ void bringup_gui_event_sniff(void)
     static int started, logged, group;
     static unsigned int last;
     static int idle;
+    static unsigned int heartbeat;
 
     volatile unsigned int *g = (volatile unsigned int *) 0x4B80;
     unsigned int idx = g[0x28 / 4] % GUI_RING_ENTRIES;
+
+    /* Step 49: only once the body has settled.  Canon generates GUI traffic
+     * throughout boot, and that would use up the log budget before anybody has
+     * pressed a key.  Keep following the index meanwhile, so the first logged
+     * group is a real press and not a backlog. */
+    extern volatile int ml_alive_ticks;
+    if (ml_alive_ticks < 4)
+    {
+        last = idx;
+        return;
+    }
 
     if (!started)
     {
@@ -218,6 +230,16 @@ void bringup_gui_event_sniff(void)
         boot_log_hex("PG ring idx", idx);
         boot_log_hex("PG ring base word", *(volatile unsigned int *) GUI_RING_BASE);
         boot_log_hex("PG queue   ", g[0x30 / 4]);
+
+        /* Keep the queue's own words as well.  If buttons turn out not to travel
+         * through the ring above, they are still posted into this queue, and its
+         * head/tail counters are enough to peek without consuming anything. */
+        volatile unsigned int *mq = (volatile unsigned int *) g[0x30 / 4];
+        if ((unsigned int) mq > 0x1000 && (unsigned int) mq < 0x400000)
+        {
+            for (int i = 0; i < 8; i++)
+                boot_log_hex("PG mq     ", mq[i]);
+        }
         return;
     }
 
@@ -227,22 +249,49 @@ void bringup_gui_event_sniff(void)
         return;
     }
 
-    /* A new run of events.  Two seconds of quiet separates groups. */
-    if (idle > 40)
-    {
-        group++;
-        boot_log_hex("PG group  ", (unsigned int) group);
-    }
-    idle = 0;
-
+    /* A new run of events.  Two seconds of quiet separates groups - but quiet
+     * has to mean "no real event", because the heartbeat keeps the index moving
+     * and would otherwise reset the timer forever. */
     unsigned int n = (idx + GUI_RING_ENTRIES - last) % GUI_RING_ENTRIES;
-    if (n > 8) n = 8;          /* a burst is not interesting; keep the log small */
+    if (n > 64) n = 64;        /* bounded walk; the index moves a few per 50 ms */
 
-    for (unsigned int k = 1; k <= n && logged < 100; k++)
+    /* 0xFE12B188 stores the entry under the OLD index and only then increments
+     * [gui_main_struct+0x28] (add.w r1, r0, r6, lsl #4 with r6 = the index it
+     * read first).  So the slots that were written since the last sample are
+     * last .. idx-1, not last+1 .. idx - reading the latter returns the next,
+     * still empty slot, which is exactly how the first attempt came back all
+     * zeros. */
+    int real = 0;
+    for (unsigned int k = 0; k < n && logged < 200; k++)
     {
         unsigned int e = (last + k) % GUI_RING_ENTRIES;
         volatile unsigned int *p =
             (volatile unsigned int *) (GUI_RING_BASE + e * 16);
+
+        /* Step 50: the ring is not idle, and that is why the first two presses
+         * recorded nothing at all.  Canon's GUI loop writes a type=2 /
+         * param=0x37 entry roughly forty times a second (its arg walks 2,4,6...
+         * which is what the previous log showed).  Logging those consumed the
+         * whole 100-entry budget in well under a second - the moment the gate
+         * opened - so by the time a finger reached MENU there was no room left
+         * to record it.  Count the heartbeat, never print it. */
+        if (p[0] == 2 && p[1] == 0x37)
+        {
+            heartbeat++;
+            continue;
+        }
+
+        if (!real)
+        {
+            if (idle > 40 || group == 0)
+            {
+                group++;
+                boot_log_hex("PG group  ", (unsigned int) group);
+                boot_log_hex("PG idx    ", idx);
+                boot_log_hex("PG hb sum ", heartbeat); /* proves the filter works */
+            }
+            real = 1;
+        }
 
         boot_log_hex("PG type   ", p[0]);
         boot_log_hex("PG param  ", p[1]);
@@ -250,6 +299,9 @@ void bringup_gui_event_sniff(void)
         boot_log_hex("PG obj    ", p[3]);
         logged++;
     }
+
+    if (real) idle = 0;
+    else if (idle < 1000) idle++;
 
     last = idx;
 }
