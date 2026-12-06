@@ -208,6 +208,7 @@ void bringup_gui_event_sniff(void)
     static unsigned int last;
     static int idle;
     static unsigned int heartbeat;
+    static unsigned int seq;
 
     volatile unsigned int *g = (volatile unsigned int *) 0x4B80;
     unsigned int idx = g[0x28 / 4] % GUI_RING_ENTRIES;
@@ -262,7 +263,7 @@ void bringup_gui_event_sniff(void)
      * still empty slot, which is exactly how the first attempt came back all
      * zeros. */
     int real = 0;
-    for (unsigned int k = 0; k < n && logged < 200; k++)
+    for (unsigned int k = 0; k < n && logged < 300; k++)
     {
         unsigned int e = (last + k) % GUI_RING_ENTRIES;
         volatile unsigned int *p =
@@ -293,6 +294,7 @@ void bringup_gui_event_sniff(void)
             real = 1;
         }
 
+        boot_log_hex("PG n      ", (unsigned int) ++seq);
         boot_log_hex("PG type   ", p[0]);
         boot_log_hex("PG param  ", p[1]);
         boot_log_hex("PG arg    ", p[2]);
