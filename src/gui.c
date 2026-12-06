@@ -269,14 +269,14 @@ void bringup_gui_event_sniff(void)
         volatile unsigned int *p =
             (volatile unsigned int *) (GUI_RING_BASE + e * 16);
 
-        /* Step 50: the ring is not idle, and that is why the first two presses
-         * recorded nothing at all.  Canon's GUI loop writes a type=2 /
-         * param=0x37 entry roughly forty times a second (its arg walks 2,4,6...
-         * which is what the previous log showed).  Logging those consumed the
-         * whole 100-entry budget in well under a second - the moment the gate
-         * opened - so by the time a finger reached MENU there was no room left
-         * to record it.  Count the heartbeat, never print it. */
-        if (p[0] == 2 && p[1] == 0x37)
+        /* Step 52: only buttons (type 0) and the rare GUI state change (type 1).
+         * Everything else here is noise that rotates the log out from under the
+         * measurement: type 2 is the heartbeat and the GUI notifications, type 4
+         * is a property-change notice fired in bursts of eight.  The previous
+         * run wrote ~17 KB through an 8 KB ring, so the first half of the good
+         * data was overwritten before it could be read - which is why the counts
+         * that were supposed to identify the keys did not add up. */
+        if (p[0] == 2 || p[0] == 4)
         {
             heartbeat++;
             continue;
@@ -295,6 +295,7 @@ void bringup_gui_event_sniff(void)
         }
 
         boot_log_hex("PG n      ", (unsigned int) ++seq);
+        boot_log_hex("PG t      ", (unsigned int) ml_alive_ticks); /* 500 ms units */
         boot_log_hex("PG type   ", p[0]);
         boot_log_hex("PG param  ", p[1]);
         boot_log_hex("PG arg    ", p[2]);

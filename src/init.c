@@ -481,7 +481,7 @@ static void led_fade(int arg1, void * on)
  * this body the pool has no headroom - a 24 KiB bigger buffer turned "boots and
  * shoots" into Err 70.  The log truncates its front and keeps the tail; that is
  * the right trade when the alternative is no usable camera. */
-#define BOOT_LOG_CAP 8192
+#define BOOT_LOG_CAP 16384
 
 /* Filled in by boot-d678.c from Canon's cstart struct, long before FIO exists.
  * Reported from the card log so we can see how many task slots DryOS actually
