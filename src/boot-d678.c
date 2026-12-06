@@ -3,6 +3,16 @@
  */
 
 #include "dryos.h"
+
+/* boot_led.h must be visible to boot.h, which inlines my_init_task() and calls
+ * the heartbeat hook below at its very first line. */
+#include "boot_led.h"
+/* 6: DryOS started the init task we handed to create_init_task.  Proven on
+ * hardware on 2026-12-06 with the long-solid signature, so it is a normal
+ * counted marker again and the counting scheme continues from here. */
+#define BOOT_LED_ALIVE_HOOK()   boot_led_mark_fast(6)
+#define BOOT_LED_INIT_TASK_DONE_HOOK() boot_led_mark_fast(10)
+
 #include "boot.h"
 #include "boot-d678.h"
 
@@ -112,6 +122,20 @@ static void patch_thumb_branch(uint32_t pc, uint32_t dest)
 
 static void my_bzero32(void *buf, size_t len)
 {
+    /* 2: the relocated cstart ran far enough to reach its bzero32 call.
+     * The gap between marker 1 (BR_CSTART reached) and this one is only the
+     * first 0x1E bytes of Canon's cstart, so "1 but no 2" would mean the
+     * problem is in cstart's prologue, not in the kernel copies.
+     *
+     * Fired only on the FIRST call: Canon may call bzero32 more than once
+     * (the field log showed "2" twice), and a repeated 2 makes the sequence
+     * harder to read than it needs to be. */
+    static int reported = 0;
+    if (!reported)
+    {
+        reported = 1;
+        boot_led_mark_fast(2);
+    }
     bzero32(buf, len);
 }
 
@@ -175,6 +199,7 @@ static void my_create_init_task(struct dryos_init_info *dryos, uint32_t init_tas
     // platform/99D/Makefile
 
     // basic tests on layout of regions
+    boot_led_mark_fast(3);   /* 3: Canon's cstart called create_init_task */
     if(dryos->sys_objs_start < dryos->sys_mem_start
        && dryos->user_mem_start < dryos->sys_objs_start)
     { // good
@@ -182,11 +207,24 @@ static void my_create_init_task(struct dryos_init_info *dryos, uint32_t init_tas
     else
     { // bad: we make assumptions that assume the ordering
       // is user_mem, sys_objs, sys_mem
-        goto fail;
+        boot_led_fail(1);   /* 1: dryos region ordering wrong */
     }
 
     // replace Canon's init_task with ours
     init_task = (uint32_t)my_init_task;
+
+    /* Stash the pool numbers before touching anything.  This runs long before
+     * FIO exists, so the values are kept in RAM and reported later from the
+     * card log.  task_max is the one that matters: ML adds 17 tasks of its own
+     * and the IDs it gets back (106..119, then 2, 5, 19) suggest the table is
+     * already at its ceiling. */
+    extern uint32_t ml_dryos_task_max, ml_dryos_prio_max,
+                    ml_dryos_user_len, ml_dryos_objs_start, ml_dryos_objs_end;
+    ml_dryos_prio_max   = dryos->prio_max;
+    ml_dryos_task_max   = dryos->task_max;
+    ml_dryos_user_len   = dryos->user_mem_len;
+    ml_dryos_objs_start = dryos->sys_objs_start;
+    ml_dryos_objs_end   = dryos->sys_objs_end;
 
     // user_mem_start must have the same alignment as the code section
     // of the ELF used during building ML binaries, or things like relocs don't work.
@@ -204,12 +242,13 @@ static void my_create_init_task(struct dryos_init_info *dryos, uint32_t init_tas
 
     // check if RESTARTSTART is correct
     // note - this will fail to print due to... misalignment. Catch 22.
+    boot_led_mark_fast(4);   /* 4: region ordering OK, past the alignment fixup */
     if (RESTARTSTART != dryos->user_mem_start)
     {
         qprint("[BOOT] Wrong or unaligned RESTARTSTART address!\n\n");
         qprint("[BOOT] RESTARTSTART: "); qprintn(RESTARTSTART); qprint("\n");
         qprint("[BOOT]     expected: "); qprintn(dryos->user_mem_start); qprint("\n");
-        goto fail;
+        boot_led_fail(2);   /* 2: RESTARTSTART != user_mem_start */
     }
 
     // steal memory from user_mem
@@ -239,7 +278,7 @@ static void my_create_init_task(struct dryos_init_info *dryos, uint32_t init_tas
         qprint("[BOOT] Not enough user mem is left, aborting!");
         qprint("[BOOT] "); qprintn(dryos->user_mem_len);
         qprint(" >  "); qprintn(MINIMUM_USER_MEM_LEFT); qprint(")\n");
-        goto fail;
+        boot_led_fail(3);   /* 3: not enough user_mem left */
     }
 
     if ( (dryos->user_mem_start + dryos->user_mem_len > dryos->sys_objs_start) ||
@@ -247,15 +286,16 @@ static void my_create_init_task(struct dryos_init_info *dryos, uint32_t init_tas
          (RESTARTSTART + ml_reserved_mem > dryos->sys_objs_start) )
     {
         qprint("[BOOT] User mem math gone wrong, aborting!");
-        goto fail;
+        boot_led_fail(4);   /* 4: user_mem arithmetic went wrong */
     }
 
+    boot_led_mark_fast(5);   /* 5: memory stolen, about to start Canon's init task */
     create_init_task(dryos, init_task, c);
 
-    return;
-
-fail:
-    while(1); // SJE FIXME kitor wants to do cool stuff here
+    /* Unreachable in theory: create_init_task hands control to DryOS and never
+     * comes back.  If it does, say so instead of returning into relocated code
+     * that has already finished. */
+    boot_led_fail(6);  /* 6: create_init_task returned */
 }
 
 /* M50: Canon code calling these cache functions expects R3 to be preserved after the call */
@@ -273,11 +313,40 @@ static void my_icache_invalidate(uint32_t addr, uint32_t size, uint32_t keep1, u
 }
 
 #if defined CONFIG_DIGIC_VI // seen on 5D4, 750D, 7D2, 80D
+/* The BR_PRE_CSTART patch and this wrapper are kept (the patch has to point
+ * somewhere) but are now silent: field testing already confirmed both the
+ * call into here and the normal return, so there is nothing left to learn and
+ * every extra blink just makes the remaining codes harder to count. */
 static void my_pre_cstart_func(void)
 {
     extern void pre_cstart_func(void);
     pre_cstart_func();
 }
+
+#if defined(CSTART_LEN)
+/** Marker 1 lives here.
+ *
+ * firmware_entry between 0xFE0A00A8 and 0xFE0A00FE does the expensive and
+ * dangerous part of the DIGIC 6 boot - it copies the DryOS kernel out of ROM
+ * into RAM with three loops (0xFEE9A0E8 -> 0x0 for 0x3CEA bytes,
+ * 0xFEE9DDD4 -> 0x80000800 for 0xC94C bytes, 0xFEEAA720 -> 0x4000 for
+ * 0x16770 bytes) and then wipes 0x1A770..0x71928.  Only after all of that does
+ * it branch to cstart.  Because that whole block is made of 2-byte
+ * instructions there is nowhere inside it to hook, so instead BR_CSTART itself
+ * (the final `b.w cstart`) is redirected here: reaching marker 1 therefore
+ * proves every one of those copies finished AND that the branch into our
+ * relocated cstart landed.
+ */
+static void my_cstart_entry(void) __attribute__((noreturn));
+static void my_cstart_entry(void)
+{
+    boot_led_mark_fast(1);
+    thunk __attribute__((long_call)) f =
+        (thunk)(reloc_addr((uint32_t)cstart & 0xfffffffe) | 0x1);
+    f();
+    boot_led_fail(5);  /* 5: cstart is not supposed to return */
+}
+#endif
 #endif
 
 void
@@ -289,6 +358,19 @@ copy_and_restart(int offset)
     // We copy the early code into a RWX region; the _reloc buffer
     // defined above.  We will later run this instead of the ROM code,
     // but before doing so we make our edits.
+
+    /* Stages 10, 11, 12 and 13 used to flash here.  All four were confirmed on
+     * hardware (zero_bss completes, firmware_entry+cstart get copied to
+     * RELOCADDR, every branch patch is applied), so they are silent now - the
+     * marker vocabulary restarts at 1 in my_cstart_entry() to keep the counts
+     * small enough to read off the LED by eye.
+     *
+     * The loader leaves the card LED solid ON when it hands over (it lights it
+     * to say "autoexec verified" and never clears it).  Clear it here so the
+     * whole boot is dark until the first ML stage pulse - otherwise a solid
+     * red lamp during the several seconds of DryOS init reads exactly like the
+     * old "hung after load" symptom. */
+    boot_led_set(BOOT_LED_OFF);
 
     zero_bss();
 
@@ -336,7 +418,14 @@ copy_and_restart(int offset)
     // if we're compacting firmware_entry and cstart,
     // we need to patch the jump
     uint32_t reloc_cstart = reloc_addr((uint32_t)cstart_start);
-    #if defined(BR_CSTART)
+    #if defined(BR_CSTART) && defined(CONFIG_DIGIC_VI)
+    /* Route BR_CSTART through my_cstart_entry instead of jumping straight to
+     * the relocated cstart.  That makes "the three kernel copies finished and
+     * the branch landed" observable as marker 1 - the single fact the last
+     * field test could not establish. */
+    (void)reloc_cstart;
+    patch_thumb_branch(BR_CSTART, (uint32_t)my_cstart_entry);
+    #elif defined(BR_CSTART)
     patch_thumb_branch(BR_CSTART, reloc_cstart | 0x1);
     #endif
 #endif
@@ -370,6 +459,5 @@ copy_and_restart(int offset)
     reloc_entry();
 
     // Unreachable
-    while(1)
-        ;
+    boot_led_fail(5);  /* 5: reloc_entry returned - it never should */
 }

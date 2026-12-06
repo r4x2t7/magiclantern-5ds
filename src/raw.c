@@ -265,6 +265,15 @@ static int get_default_white_level()
      -908, 10000,     2162, 10000,    5668, 10000
 #endif
 
+#if defined(CONFIG_5DS) || defined(CONFIG_5DSR)
+    // PLACEHOLDER: 5D4 matrix. Not colorimetrically correct for the 50MP sensor,
+    // but safe for boot testing (only affects ML raw preview colors).
+    #define CAM_COLORMATRIX1                       \
+     6722, 10000,     -635, 10000,    -963, 10000, \
+    -4287, 10000,    12460, 10000,    2028, 10000, \
+     -908, 10000,     2162, 10000,    5668, 10000
+#endif
+
 #ifdef CONFIG_550D
    //~ { "Canon EOS 550D", 0, 0x3dd7,
    //~	{  6941,-1164,-857,-3825,11597,2534,-416,1540,6039 } },
@@ -545,6 +554,11 @@ static int dynamic_ranges[] = {1097, 1087, 1069, 1041, 994, 923, 830, 748, 648, 
 #endif
 
 #ifdef CONFIG_5D4
+static int dynamic_ranges[] = {1260, 1243, 1186, 1120, 1048, 968, 884, 787, 684, 605, 520};
+#endif
+
+#if defined(CONFIG_5DS) || defined(CONFIG_5DSR)
+// PLACEHOLDER: 5D4 values, unverified for the 50MP sensor.
 static int dynamic_ranges[] = {1260, 1243, 1186, 1120, 1048, 968, 884, 787, 684, 605, 520};
 #endif
 

@@ -1047,28 +1047,52 @@ static void bvram_mirror_clear()
     BMP_LOCK( bzero32(bvram_mirror_start, BMP_VRAM_SIZE); )
     cropmark_cache_dirty = 1;
 }
+/* diagnostics from init.c */
+extern void boot_log(const char *msg);
+extern void boot_log_hex(const char *label, unsigned int v);
+/* raw DryOS allocator - bypasses ML's __mem_malloc wrapper */
+extern void *_malloc(size_t size);
+
 void bvram_mirror_init()
 {
+    boot_log("07m1 enter");
     if (!bvram_mirror_start)
     {
+        boot_log("07m2 start is null");
+        #ifdef CONFIG_BVRAM_MIRROR_SKIP
+        /* 518400 B faults in both allocators during boot; the mirror is not
+         * needed to get the main init chain through, so leave bvram_mirror
+         * NULL and move on.  Anything that draws will be revisited later. */
+        boot_log_hex("07m2b SKIP mirror, wanted", (unsigned int) BMP_VRAM_SIZE);
+        return;
+        #else
         #if defined(RSCMGR_MEMORY_PATCH_END)
         extern unsigned int ml_reserved_mem;
         bvram_mirror_start = (uint8_t*) (RESTARTSTART + ml_reserved_mem);
         #else
-        bvram_mirror_start = (void*)malloc(BMP_VRAM_SIZE);
+        boot_log_hex("07m3 want bytes", (unsigned int) BMP_VRAM_SIZE);
+        /* __mem_malloc() faults on this 518 KB request while the same wrapper
+         * happily serves the 4-6 KB requests from _ml_cbr_init, so take the
+         * raw allocator here.  The mirror lives for the whole session and is
+         * never freed, so skipping memcheck bookkeeping costs us nothing. */
+        bvram_mirror_start = (void*) _malloc(BMP_VRAM_SIZE);
+        boot_log_hex("07m4 got", (unsigned int) bvram_mirror_start);
         #endif
         if (!bvram_mirror_start) 
         {   
-            while(1)
-            {
-                bmp_printf(FONT_MED, 30, 30, "Failed to allocate BVRAM mirror");
-                msleep(100);
-            }
+            /* The stock path loops on bmp_printf here, which cannot work before
+             * the VRAM params are set up - it faults instead of reporting. */
+            boot_log("07m5 malloc FAILED - returning");
+            return;
         }
         // to keep the same addressing mode as with normal BMP VRAM - origin in 720x480 center crop
         bvram_mirror = bvram_mirror_start + BMP_HDMI_OFFSET;
+        boot_log_hex("07m6 bvram_mirror", (unsigned int) bvram_mirror);
         bvram_mirror_clear();
+        boot_log("07m7 clear ok");
+        #endif  /* CONFIG_BVRAM_MIRROR_SKIP */
     }
+    boot_log("07m8 done");
 }
 
 #ifdef FEATURE_FOCUS_PEAK

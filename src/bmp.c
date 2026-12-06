@@ -186,6 +186,11 @@ void bmp_idle_copy(int direction, int fullsize)
 
 #ifdef FEATURE_VRAM_RGBA
 
+/* Boot-time tracing helpers (see init.c); declared here because the guard in
+ * refresh_yuv_from_rgb() below needs them before bmp_init's own copies. */
+extern void boot_log(const char *msg);
+extern void boot_log_hex(const char *label, unsigned int v);
+
 // XimrExe is used to trigger refreshing the OSD after the RGBA buffer
 // has been updated.  Should probably take a XimrContext *,
 // but this struct is not yet determined for 200D
@@ -193,6 +198,24 @@ extern int XimrExe(void *);
 extern struct semaphore *winsys_sem;
 void refresh_yuv_from_rgb(void)
 {
+#ifdef CONFIG_VRAM_REFRESH_SKIP
+    /* 5DS bring-up: every address on this path is still the 5D4's.
+     *   rgb_vram_info   - Canon global, read to get ->bitmap_data
+     *   XIMR_CONTEXT    - 0x4d1fc, taken from 0xfe444ff0 on a 5D4
+     *   XimrExe         - 0xFE1FD630, a 5D4 address
+     * The first refresh after ml_started writes BMP_VRAM_SIZE (518400)
+     * pixels through that pointer, which is where the boot dies with Err 70
+     * and no assert log.  Stop before touching any of it, and clear the
+     * request so redraw_task does not spin on it. */
+    static int said;
+    if (!said)
+    {
+        said = 1;
+        boot_log("0B refresh SKIPPED (5D4 addresses)");
+    }
+    ml_refresh_display_needed = 0;
+    return;
+#endif
     // get our indexed buffer, convert into our real rgb buffer
     uint8_t *b = bmp_vram_indexed;
     uint32_t *rgb_data = NULL;
@@ -1470,14 +1493,65 @@ void bmp_zoom(uint8_t* dst, uint8_t* src, int x0, int y0, int denx, int deny)
 
 void *bmp_lock = NULL;
 
+/* diagnostics from init.c */
+extern void boot_log(const char *msg);
+extern void boot_log_hex(const char *label, unsigned int v);
 
 static void bmp_init(void* unused)
 {
+    /* Probe the low-RAM area the SysIF veneer table jumps into.  0x2A44 is
+     * where CreateRecursiveLock's kernel opcode-8 dispatch lands; reading it
+     * tells us whether that code is really mapped in before we commit. */
+    boot_log_hex("07a  wr@2A44", *(volatile unsigned int *)0x2A44);
+    boot_log_hex("07a2 wr@2A48", *(volatile unsigned int *)0x2A48);
+
+#ifdef CONFIG_BMP_LOCK_NOP
+    /* CreateRecursiveLock(NULL) faults: the KerRLock wrapper at 0xFE7A9250
+     * dispatches opcode 8 through the ROM table at 0xFE7AF368.  Skip it and
+     * keep bmp_lock NULL; BMP_LOCK is compiled out for the same reason. */
+    boot_log("07b1 lock skipped");
+    /* bmp_lock stays NULL here, so the ASSERT below must be skipped too -
+     * it would either spin forever or jump into the assert handler. */
+#else
+    boot_log("07b1 CreateRecursiveLock");
     bmp_lock = CreateRecursiveLock(NULL);
+    boot_log("07b2 lock ok");
     ASSERT(bmp_lock)
+#endif
+    boot_log("07b3 bvram_mirror_init");
     bvram_mirror_init();
+    boot_log("07b4 mirror ok");
 #ifdef FEATURE_VRAM_RGBA
-    bmp_vram_indexed = malloc(BMP_VRAM_SIZE);
+    boot_log_hex("07b5 BMP_VRAM_SIZE", (unsigned int) BMP_VRAM_SIZE);
+
+    /* Where the 518 KB VRAM mirror comes from.
+     *
+     * Not from malloc(): the DryOS pool on this body is only ~800 KB in total
+     * (0xC3210 with 0x1A408 already used at this point) and mem.c's malloc
+     * entry reserves 384 KB of it, so choose_allocator() rejects the request
+     * there and moves down the table - into allocator entries whose Canon
+     * calls are stubs copied from 5D4 and are wrong here:
+     *
+     *   GetMemoryInformation (0xFE3F4130) - called with two int* arguments,
+     *     but the kernel routine behind it pushes r0..r3 and keeps all four,
+     *     so r2/r3 (stack garbage) get used as pointers.  Faults on the spot:
+     *     the boot log stopped right here, before 07d1 could be written.
+     *   GetSizeOfMaxRegion (0xFE3F4138) - not a veneer at all: "bx pc ; nop ;
+     *     b 0xFE73F858", and that target is a 64-bit divide helper.
+     *
+     * _AllocateMemory is different: 0xFE3F4510 is a normal "e51ff004 +
+     * opcode 0x10EB" entry and its pool is a separate, much larger one, so
+     * take the buffer straight from there.  No free-space query, no search
+     * through the table, nothing that can jump into unverified code. */
+    {
+        extern void *_AllocateMemory(size_t size);
+
+        boot_log("07c1 Amem request");
+        void *am = _AllocateMemory(BMP_VRAM_SIZE);
+        boot_log_hex("07d4 Amem buf", (unsigned int) am);
+        bmp_vram_indexed = am;
+    }
+    boot_log_hex("07b6 indexed buf", (unsigned int) bmp_vram_indexed);
     // initialise to transparent, this allows us to draw over
     // existing screen, rather than replace it, due to checks
     // in refresh_yuv_from_rgb()
@@ -1487,7 +1561,9 @@ static void bmp_init(void* unused)
         ASSERT(1);
 #endif
 
+    boot_log("07b7 _update_vram_params");
     _update_vram_params();
+    boot_log("07b8 vram params ok");
 }
 
 INIT_FUNC("bmp_init", bmp_init);

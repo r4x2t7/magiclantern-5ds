@@ -171,6 +171,50 @@ static void blink(int n)
     }
 }
 
+/* Progress marker for port bring-up.
+ *
+ * Flashes the card LED n times and then RETURNS, so it can be dropped between
+ * any two steps of cstart().  Count the flashes after a hang and you know
+ * exactly which step did not complete.  Cheap, needs no UART, and works before
+ * Canon's display code is up.  Remove once the port boots.
+ *
+ * Timing matters: busy_wait(1) is 100000 iterations of a volatile increment,
+ * roughly 3-4 ms on this core, so the old busy_wait(4) gave a ~12 ms on /
+ * ~12 ms off blink - a 40 Hz flicker that just looks like a dim steady red.
+ * These values give roughly 50 ms on, 35 ms off and a ~300 ms gap after the
+ * group, so the count is unambiguous even at arm's length.  If this core runs
+ * much slower than that before the caches are on, everything just stretches
+ * proportionally and stays countable.
+ */
+#define LED_ON_TICKS   15
+#define LED_OFF_TICKS  10
+#define LED_GAP_TICKS  90
+
+/* The loader path is proven on hardware: 1..5 were all observed, including the
+ * dual-DIGIC handshake, so these marks are now OFF.
+ *
+ * They have to stay off: the blob's own marker vocabulary restarts at 1
+ * (boot_led.h) and the two binaries share one LED.  If the loader ever needs
+ * re-diagnosing, set this to 1 and renumber the blob's marks to avoid the
+ * clash. */
+#define LOADER_LED_MARKS 0
+
+static void led_mark(int n)
+{
+    #if LOADER_LED_MARKS && defined(CARD_LED_ADDRESS) && defined(LEDON) && defined(LEDOFF)
+    for (int i = 0; i < n; i++)
+    {
+        MEM(CARD_LED_ADDRESS) = LEDON;
+        busy_wait(LED_ON_TICKS);
+        MEM(CARD_LED_ADDRESS) = LEDOFF;
+        busy_wait(LED_OFF_TICKS);
+    }
+    busy_wait(LED_GAP_TICKS);
+    #else
+    (void)n;
+    #endif
+}
+
 static void fail()
 {
     disp_init();
@@ -252,10 +296,41 @@ static void memset32(uint32_t * buf, uint32_t val, size_t size)
 }
 
 #ifdef CONFIG_DUAL_DIGIC
-static void set_S_TX_DATA(int value)
+/* Tell the second DIGIC to get ready for the reboot.
+ *
+ * This is a faithful copy of Canon's own routine, and the addresses are now
+ * VERIFIED against the 5DS 1.1.4 ROM rather than inherited from the 7D2 port.
+ * The function lives at 0xFE029110 and is plain ARM (the main firmware body is
+ * ARM, not Thumb - which is why searching the dump for the bare constants
+ * 0xD0034020 / 0xD0034014 found nothing; they are only ever reached as
+ * base+offset off 0xD0034000):
+ *
+ *     0xFE029110  push {r4, lr}
+ *     0xFE029114  ldr  r3, [pc, #0x18c]   ; r3 = 0xD0034000
+ *     0xFE029118  ldr  r2, [r3, #0x20]    ; MEM(0xD0034020)
+ *     0xFE02911C  tst  r2, #0x10
+ *     0xFE029120  beq  0xFE029118         ; spin while bit 0x10 is clear
+ *     0xFE029124  str  r0, [r3, #0x14]    ; MEM(0xD0034014) = value
+ *
+ * So the handshake address and bit are correct for this body.  What is NOT
+ * proven is that cstart() may call it at this point in the boot sequence:
+ * in Canon's flow it is reached from a command dispatcher (the "case 0x78" the
+ * 7D2 comment refers to), i.e. only after the other DIGIC has spoken.  Calling
+ * it unconditionally can therefore block until the other side shows up.
+ *
+ * Keep the bound anyway - an unbounded spin here is indistinguishable from a
+ * dead camera and burns the one boot test the user gets - but report the
+ * timeout distinctly so the flash count tells us which happened.
+ */
+static int set_S_TX_DATA(int value)
 {
-    while (!(MEM(0xD0034020) & 0x10));
+    int timeout = 2000000;
+    while (!(MEM(0xD0034020) & 0x10))
+    {
+        if (--timeout == 0) return 0;   /* other DIGIC never signalled */
+    }
     MEM(0xD0034014) = value;
+    return 1;
 }
 #endif
 
@@ -282,6 +357,8 @@ cstart( void )
         MEM(CARD_LED_ADDRESS) = LEDON;
     #endif
 
+    led_mark(1);    /* 1 flash: autoexec loaded, checksum + signature OK */
+
     blob_memcpy(
         (void*) RESTARTSTART,
         &blob_start,
@@ -289,6 +366,8 @@ cstart( void )
     );
     
     sync_caches();
+
+    led_mark(2);    /* 2 flashes: ML relocated to RESTARTSTART */
 
     #ifdef CONFIG_MARK_UNUSED_MEMORY_AT_STARTUP
       #if defined(CONFIG_DIGIC_8X)
@@ -313,7 +392,10 @@ cstart( void )
       #if defined(CONFIG_DIGIC_VI) // 5DS, 5DSR, 7D2 do this.
                                    // See 7D2 1.1.2 fe024ae0, the large switch statement,
                                    // case 0x78, calls fe028f7c
-        set_S_TX_DATA(0x20040);
+        if (set_S_TX_DATA(0x20040))
+            led_mark(3);    /* 3 flashes: second-DIGIC handshake OK */
+        else
+            led_mark(9);    /* 9 flashes: handshake TIMED OUT, 0xD0034020 is wrong for 5DS */
       #endif
     #endif
     #ifdef CONFIG_DIGIC_VI
@@ -324,6 +406,7 @@ cstart( void )
         MEM(0xD20B027C) = 0xC0003;
       #else
         MEM(0xD20C0084) = 0;
+        led_mark(4);    /* 4 flashes: DIGIC VI MMIO poke done */
       #endif
     #endif
     #ifdef CONFIG_850D
@@ -375,8 +458,13 @@ cstart( void )
        (usually by resizing some memory allocation pool and choosing RESTARTSTART in the newly created space).
     */
     qprint("[boot] copy_and_restart "); qprintn(RESTARTSTART); qprint("\n");
+    led_mark(5);    /* 5 flashes: about to hand control back to Canon firmware */
     void __attribute__((long_call)) (*copy_and_restart)() = (void*) RESTARTSTART;
     copy_and_restart();
+
+    /* If we ever get here, copy_and_restart() returned instead of taking over
+     * the camera - a distinct failure from hanging inside it. */
+    led_mark(6);
 
     // Unreachable
     while(1)

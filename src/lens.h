@@ -101,7 +101,12 @@ extern struct lens_info lens_info;
 #define DOF_DIFFRACTION_LIMIT_REACHED 1
 
 #if defined(CONFIG_6D) || defined(CONFIG_5D3_123) || defined(CONFIG_100D) || defined(CONFIG_750D) \
-    || defined(CONFIG_80D) || defined(CONFIG_7D2) || defined(CONFIG_70D) || defined(CONFIG_5D4)
+    || defined(CONFIG_80D) || defined(CONFIG_7D2) || defined(CONFIG_70D) || defined(CONFIG_5D4) \
+    || defined(CONFIG_5DS)
+/* 5DS belongs to the DIGIC 6 generation together with 5D4/80D/7D2, and it
+ * sends the 64-byte form of this property: the generic 58-byte layout below
+ * made PropMgr trip "len <= sizeof(struct prop_lv_lens)" in lens.c:1902 on
+ * the first boot that reached the property handlers (ASSERT00.LOG). */
 struct prop_lv_lens
 {
         uint32_t                lens_rotation; // Identical Doesn't Change

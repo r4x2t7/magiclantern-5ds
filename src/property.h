@@ -418,6 +418,13 @@
 #define PROP_MLU 0x80000047 // SJE FIXME check this is really the same as 6d and 5d3
 #endif
 
+#ifdef CONFIG_5DS
+// Same DIGIC 6 generation as 5D4, same CFn/MLU property block. Unverified on
+// the actual camera - if MLU reads back as garbage in the menu, this is the ID
+// to check first.
+#define PROP_MLU 0x80000047
+#endif
+
 /** Job progress
  * 0xB == capture end?
  * 0xA == start face catch pass?

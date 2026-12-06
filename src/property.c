@@ -58,6 +58,37 @@ global_property_handler(
     if (property == 0x80010001) return (void*)_prop_cleanup(global_token, property);
 #endif
 
+    /* Bring-up trace (2026-12-06).
+     *
+     * This function is the only place where our code runs inside a Canon task
+     * (PropMgr).  Everything else of ours lives on our own tasks, and those
+     * stayed alive for 85 s while the body still reported Err 70 - so the
+     * failure is plausibly here: if a handler below faults, PropMgr dies,
+     * Canon reports Err 70, and the rest of the system (including the card
+     * log) carries on and looks perfectly healthy.
+     *
+     * Each distinct property is named once, before its handler runs, so the
+     * last "0P prop" line on the card is the property that killed PropMgr.
+     * Logging only on change keeps this to a few dozen lines instead of one
+     * per notification - writing the card on every prop would stall Canon. */
+    {
+        extern void boot_log_hex(const char *label, unsigned int v);
+        static uint32_t last_prop = 0xFFFFFFFF;
+        if (property != last_prop)
+        {
+            last_prop = property;
+            boot_log_hex("0P prop", property);
+            boot_log_hex("0P len ", len);
+        }
+
+        /* Proof of life for PropMgr itself: fires only every 512 notifications,
+         * so if the "0H alive" ticks keep coming while these stop, PropMgr is
+         * gone and the property above is the one that took it down. */
+        static uint32_t prop_calls;
+        if (((++prop_calls) & 0x1FF) == 0)
+            boot_log_hex("0P calls", prop_calls);
+    }
+
     for (int entry = 0; entry < actual_num_handlers; entry++)
     {
         struct prop_handler *handler = &property_handlers[entry];

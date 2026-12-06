@@ -195,26 +195,26 @@ static MENU_UPDATE_FUNC(card_test_update)
 }
 #endif
 
+/* defined in init.c; safe to call from here (plain FIO, no heap) */
+extern void boot_log(const char *msg);
+
 static void startup_warning(char* msg)
 {
-    /* note: this function is called before load_fonts, so in order to print something, we need to load them */
-    _load_fonts();
-    
-    if (!DISPLAY_IS_ON)
-    {
-        /* force playback mode if we start with display off */
-        SetGUIRequestMode(1);
-        msleep(1000);
-    }
-    
-    bmp_printf(FONT_LARGE, 0, 0, msg);
-    redraw_after(5000);
+    /* 5DS: this runs before load_fonts / VRAM init, so the original body
+     * (_load_fonts + SetGUIRequestMode + msleep + bmp_printf) is a guaranteed
+     * crash: FONT_LARGE has no glyph data yet and bmp_vram_info is not set up.
+     * Log to the card instead and carry on. */
+    boot_log("W startup_warning: ML dir missing");
+    (void) msg;
 }
 
 void _find_ml_card()
 {
+    boot_log("03a probing A:/ML");
     int ml_cf = is_dir("A:/ML");
+    boot_log("03b probing B:/ML");
     int ml_sd = is_dir("B:/ML");
+    boot_log(ml_sd ? "03c B:/ML found" : "03c B:/ML absent");
 
     if (ml_cf && ml_sd)
     {
@@ -244,6 +244,8 @@ void _find_ml_card()
     {
         startup_warning("Could not find ML files.");
     }
+
+    boot_log(ML_CARD ? "03d ML_CARD ok" : "03d ML_CARD is NULL");
 }
 
 PROP_HANDLER(PROP_CARD_SELECT)

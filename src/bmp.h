@@ -460,7 +460,13 @@ uint8_t bmp_getpixel(int x, int y);
 
 extern void* bmp_lock;
 
+#ifdef CONFIG_BMP_LOCK_NOP
+/* Port bring-up: RecursiveLock is unavailable, and handing bmp_lock == NULL to
+ * AcquireRecursiveLock would trip its own "invalid handle" assert path. */
+#define BMP_LOCK(x) { x; }
+#else
 #define BMP_LOCK(x) { AcquireRecursiveLock(bmp_lock, 0); x; ReleaseRecursiveLock(bmp_lock);}
+#endif
 
 void bmp_flip(uint8_t* dst, uint8_t* src, int voffset);
 void bmp_flip_ex(uint8_t* dst, uint8_t* src, uint8_t* mirror, int voffset);

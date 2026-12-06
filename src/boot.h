@@ -31,8 +31,23 @@ void WEAK_FUNC(ret_0) info_led_blink(int times, int delay_on, int delay_off);
 extern uint32_t _bss_start[], _bss_end[];
 extern uint32_t _text_start[], _text_end[];
 
+/* Optional hooks for LED-based bring-up.  Boot methods that have no LED code
+ * (every finished port) expand these to nothing. */
+#ifndef BOOT_LED_ALIVE_HOOK
+#define BOOT_LED_ALIVE_HOOK() do {} while (0)
+#endif
+/* Fires when Canon's init_task returns, i.e. DryOS finished its own bring-up. */
+#ifndef BOOT_LED_INIT_TASK_DONE_HOOK
+#define BOOT_LED_INIT_TASK_DONE_HOOK() do {} while (0)
+#endif
+
 static int my_init_task(int a, int b, int c, int d)
 {
+    /* First line of the function on purpose: on a port without a console this
+     * is the only proof that DryOS actually started the task we handed to
+     * create_init_task - i.e. that the whole loader chain succeeded. */
+    BOOT_LED_ALIVE_HOOK();
+
 #ifdef ARMLIB_OVERFLOWING_BUFFER
     // An overflow in Canon code may write a zero right in the middle of ML code
     uint32_t * backup_address = 0;
@@ -87,6 +102,10 @@ static int my_init_task(int a, int b, int c, int d)
     // memory check OK, call Canon's init_task
     qprintf("[BOOT] starting init_task %X...\n", &init_task_func);
     int ans = init_task_func(a,b,c,d);
+
+    /* 10: Canon's own init_task came back.  On every port this happens once
+     * DryOS has created its tasks, and the screen is usually alive by then. */
+    BOOT_LED_INIT_TASK_DONE_HOOK();
 
 
 #ifdef ARMLIB_OVERFLOWING_BUFFER

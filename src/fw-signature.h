@@ -20,6 +20,10 @@
 //#define SIG_5D4_112  0xf3316d96 // from FE0A0000
 #define SIG_5D4_133  0x40b85a84 // from FE0A0000
 #define SIG_5DS_111  0x6f867e6a // from FE0A0000
+// 5DS firmware 1.1.4.  Computed as compute_signature((uint32_t*)0xFE0A0000,
+// 0x10000) over the ROM1.BIN dump (MD5 ad7e3503d50d2a29e9fa055bb9eabc98),
+// i.e. the sum of 0x10000 little-endian u32 words starting at offset 0xA0000.
+#define SIG_5DS_114  0x3cd7c83b // from FE0A0000
 #define SIG_5DSR_112 0xc60c4679 // from FE0A0000
 //#define SIG_600D_101 0x290106d8 // from FF010000 // firmwares are identical
 #define SIG_600D_102 0x27fc03de // from FF010000

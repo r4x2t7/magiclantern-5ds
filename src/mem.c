@@ -74,6 +74,10 @@ void  __priv_shoot_free(void *ptr)         { _shoot_free(ptr);               }
 
 static struct semaphore *mem_sem = NULL;
 
+/* diagnostics from init.c */
+extern void boot_log(const char *msg);
+extern void boot_log_hex(const char *label, unsigned int v);
+
 struct mem_allocator
 {
     const char name[16];                    /* malloc, AllocateMemory, shoot_malloc, task_mem... */
@@ -106,24 +110,85 @@ extern int GetSizeOfMaxRegion(int *max_region);
 
 int GetFreeMemForAllocateMemory()
 {
+#ifdef CONFIG_MEMINFO_STUBS_UNVERIFIED
+    /* Do not call GetMemoryInformation here - see the block comment above
+     * GetMaxRegionForAllocateMemory().  "No room" makes the allocator search
+     * skip this pool, and any request that nothing can serve then returns
+     * NULL, which the callers handle, instead of faulting. */
+    return 0;
+#else
     int total, free;
     GetMemoryInformation(&total, &free);
     return free;
+#endif
 }
 
 static int GetMaxRegionForAllocateMemory()
 {
+#ifdef CONFIG_MEMINFO_STUBS_UNVERIFIED
+    /* Both Canon entries that describe this pool are wrong on the 5DS, and
+     * both are inherited from the 5D4 stub table:
+     *
+     *   GetMemoryInformation (0xFE3F4130) - declared here as int(int*,int*),
+     *     but the kernel routine behind it pushes r0..r3 and keeps all four
+     *     (mov r9,r0 / r6,r1 / r7,r2 / r8,r3), so the r2/r3 we never set are
+     *     used as pointers.  It faults immediately: bmp_init's 518 KB VRAM
+     *     buffer reached this call and the boot log stopped mid-stage.
+     *
+     *   GetSizeOfMaxRegion (0xFE3F4138) - not a veneer at all.  "bx pc ; nop ;
+     *     b 0xFE73F858", and 0xFE73F858 is a 64-bit divide helper (176-byte
+     *     frame, compares high words after "bic #0x80000000").
+     *
+     * Neither can be called safely, so report 0 and let the search skip this
+     * pool.  The pool itself is reachable: bmp_init takes its buffer straight
+     * from _AllocateMemory (0xFE3F4510, a normal veneer), and that call works. */
+    return 0;
+#else
     int size;
     int err = GetSizeOfMaxRegion(&size);
     if (err)
         return 0;
     return size;
+#endif
 }
 
 int GetFreeMemForMalloc()
 {
     struct malloc_status *m_status = (struct malloc_status *)MALLOC_STRUCT_ADDR;
     return m_status->total_size_external - m_status->used_size;
+}
+
+/* Largest contiguous block the DryOS malloc pool can hand out.
+ *
+ * This is not cosmetic.  choose_allocator() below falls back to free_space / 4
+ * when an allocator does not implement get_max_region, so on this body 691 KB
+ * of free memory reads as a 172 KB ceiling.  A 518 KB request therefore fails
+ * the preferred pass on the malloc pool and the search moves on to
+ * AllocateMemory / shoot_malloc / srm_malloc - whose free-space stubs are
+ * unverified on 5DS - and the boot dies with Err 70 at the first large
+ * allocation (bmp_init's BMP_VRAM_SIZE buffer).  Small requests never hit this
+ * because they match malloc on the first pass.
+ *
+ * The free list is a chain of {size, next} words.  Walk it, keep the biggest
+ * block, and stop at anything that is not a plausible RAM pointer. */
+static int GetMaxRegionForMalloc()
+{
+    unsigned int h = *(volatile unsigned int *) (MALLOC_STRUCT_ADDR + 0x0C);
+    int best = 0;
+
+    for (int i = 0; i < 256 && h; i++)
+    {
+        if (h < 0x1000 || h >= 0x400000)
+            break;
+        unsigned int sz = *(volatile unsigned int *) h;
+        unsigned int nx = *(volatile unsigned int *) (h + 4);
+        if ((int) sz > best)
+            best = (int) sz;
+        if (nx == h)
+            break;
+        h = nx;
+    }
+    return best;
 }
 
 // This is for tracking allocs from malloc_aligned(),
@@ -225,6 +290,7 @@ static struct mem_allocator allocators[] = {
         .malloc = _malloc,
         .free = _free,
         .get_free_space = GetFreeMemForMalloc,
+        .get_max_region = GetMaxRegionForMalloc,
         .preferred_min_alloc_size = 0,
         .preferred_max_alloc_size = 512 * 1024,
         .preferred_free_space = 384 * 1024,
@@ -929,6 +995,11 @@ static int choose_allocator(int size, unsigned int flags)
 /* returns 0 if it couldn't allocate */
 void* __mem_malloc(size_t size, unsigned int flags, const char *file, unsigned int line)
 {
+    /* NOTE: do not add boot_log() traces in here.  boot_log() writes to the
+     * card through FIO, and FIO allocates - that re-enters this function on
+     * the way to take_semaphore() and faults (observed: menu_init's 44-byte
+     * allocation died only once tracing was added, while the same call had
+     * been passing before).  Probe from the caller instead. */
 #if defined(CONFIG_INSTALLER)
     // This would normally get created in init.c, my_big_init_task(),
     // but installer.c doesn't use init.c.  If we don't create it,
@@ -1085,11 +1156,15 @@ void _mem_init()
     if (mem_sem == NULL)
         mem_sem = create_named_semaphore("mem_sem", SEM_CREATE_UNLOCKED);
 
+    boot_log_hex("02a mem_sem handle", (unsigned int) mem_sem);
+
     for (int a = 0; a < COUNT(allocators); a++)
     {
         if (allocators[a].init)
         {
+            boot_log_hex("02b allocator init", (unsigned int) a);
             allocators[a].init();
+            boot_log("02c init ok");
         }
     }
 }

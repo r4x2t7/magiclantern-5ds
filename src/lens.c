@@ -1899,10 +1899,28 @@ static struct prop_lv_lens lv_lens_raw;
 
 PROP_HANDLER( PROP_LV_LENS )
 {
-    ASSERT(len <= sizeof(struct prop_lv_lens));
-    memcpy(&lv_lens_raw, buf, sizeof(struct prop_lv_lens));
+    /* This assert is what produced ASSERT00.LOG and Err 70 on the first boot
+     * that reached the property handlers: the 5DS delivers more than the
+     * 58-byte generic layout declared for it, so PropMgr died here.  lens.h
+     * now gives 5DS the 64-byte DIGIC 6 layout, but the exact length has not
+     * been confirmed on hardware yet - so record it once and clamp the copy
+     * instead of asserting.  Fields past the delivered length keep their
+     * previous value (lv_lens_raw is static and zero-initialised), which
+     * degrades the lens readout instead of killing the task. */
+    static unsigned int logged_len;
+    static int have_len;
+    if (!have_len || len != logged_len)
+    {
+        extern void boot_log_hex(const char *label, unsigned int v);
+        logged_len = len;
+        have_len = 1;
+        boot_log_hex("0A lv_lens len", len);
+    }
 
-    const struct prop_lv_lens * const lv_lens = (void*) buf;
+    unsigned int n = len < sizeof(lv_lens_raw) ? len : sizeof(lv_lens_raw);
+    memcpy(&lv_lens_raw, buf, n);
+
+    const struct prop_lv_lens * const lv_lens = &lv_lens_raw;
     lens_info.focal_len     = bswap16( lv_lens->focal_len );
     lens_info.focus_dist    = bswap16( lv_lens->focus_dist );
     lens_info.focus_pos     = (int16_t) bswap16( lv_lens->focus_pos );

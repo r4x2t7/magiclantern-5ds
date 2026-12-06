@@ -40,6 +40,11 @@
 #include "ml-cbr.h"
 #include "backtrace.h"
 
+/* Card-LED bring-up probes.  NOTE: boot_led.h currently hardcodes the 5DS
+ * lamp register (0xD20B089C); the marks below are porting scaffolding for
+ * that camera only and must be removed or parameterised before upstreaming. */
+#include "boot_led.h"
+
 extern int uart_printf(const char * fmt, ...);
 
 extern void platform_post_init();
@@ -159,6 +164,9 @@ my_task_dispatch_hook(
     }
 }
 
+/* card log, defined further down; used by call_init_funcs() above it */
+void boot_log(const char *msg);
+
 /** Call all of the init functions  */
 static void
 call_init_funcs()
@@ -173,6 +181,9 @@ call_init_funcs()
         init_func->entry = PIC_RESOLVE(init_func->entry);
         init_func->name = PIC_RESOLVE(init_func->name);
 #endif
+        /* Name first, "07ok" after it returns.  A name without a following
+         * 07ok means that init func (or the DebugMsg below) is the crasher. */
+        boot_log(init_func->name);
         DebugMsg( DM_MAGIC, 3,
             "Calling init_func %s (%x)",
             init_func->name,
@@ -180,6 +191,7 @@ call_init_funcs()
         );
         thunk entry = (thunk) init_func->entry;
         entry();
+        boot_log("07ok");
     }
 }
 
@@ -405,20 +417,260 @@ static void led_fade(int arg1, void * on)
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * BOOTLOG.TXT - ground truth on the card.
+ *
+ * The card lamp has taken this port as far as it can.  It is the same lamp
+ * Canon drives for card access AND for its own error indication, so a count of
+ * blinks now costs more than it explains ("one long blink, then a couple of
+ * very fast ones, then Err 70" cannot be resolved into a line of code).
+ *
+ * A file does not have that problem: it is written by us, it carries text, and
+ * it survives whatever kills the boot.  The whole log is kept in RAM and
+ * rewritten in full at every stage, so the last complete write always reflects
+ * the last stage reached - no append semantics, no buffering, nothing left in
+ * a flushed-out cache when the camera dies.
+ *
+ * Written to the card root rather than ML/ because this card has no ML
+ * directory yet, and FIO_CreateFile cannot create a missing parent.
+ * ------------------------------------------------------------------------- */
+#define BOOT_LOG_CAP 8192
+
+/* Filled in by boot-d678.c from Canon's cstart struct, long before FIO exists.
+ * Reported from the card log so we can see how many task slots DryOS actually
+ * has - the 17 tasks ML adds get IDs 106..119 and then 2, 5, 19, which reads
+ * like a table already at its ceiling. */
+uint32_t ml_dryos_task_max;
+uint32_t ml_dryos_prio_max;
+uint32_t ml_dryos_user_len;
+uint32_t ml_dryos_objs_start;
+uint32_t ml_dryos_objs_end;
+
+static char boot_log_buf[BOOT_LOG_CAP];
+static int  boot_log_len;
+
+/* Write the accumulated log to one file.  Separate name from the caller so the
+ * same bytes can be mirrored - the card turned up completely empty once, which
+ * could mean either "the write never happened" or "this file's directory entry
+ * was lost", and two names tell those apart. */
+static void boot_log_flush_to(const char *name)
+{
+    FILE *f = FIO_CreateFile(name);
+    if (!f) return;
+    FIO_WriteFile(f, boot_log_buf, boot_log_len);
+    FIO_CloseFile(f);
+}
+
+/* Non-static: fio-ml.c uses it to report card probing results. */
+void boot_log(const char *msg)
+{
+    /* Guard against re-entry: the write path goes through FIO, which may in
+     * turn allocate, and some of our probes run close to malloc.
+     *
+     * The flag is taken BEFORE anything else touches the buffer.  It used to
+     * be tested here and set only much further down, just before the memcpy,
+     * with strlen and the buffer-shift in between.  While the boot was single
+     * threaded that window never mattered.  Once our tasks started running it
+     * did: a preemption inside the window let a second task past the test, and
+     * both appended at the same index.  That is why the card log filled up
+     * with orphan half-lines ("0T end:" with no name behind it) and why 16 of
+     * the 17 task names never appeared at all. */
+    static volatile int in_log;
+    int n;
+
+    if (in_log)
+    {
+        /* Someone else is inside the write.  Dropping the line is what ate
+         * the task trace, so wait instead.  The spin is bounded: if the owner
+         * never releases, it died inside FIO - which is itself the crash being
+         * hunted - and a silent logger is the worst possible outcome, so take
+         * the buffer over rather than lose the rest of the boot. */
+        for (volatile int spin = 0; spin < 20000000 && in_log; spin++)
+            ;
+    }
+    in_log = 1;
+    n = strlen(msg);
+
+    /* The last line is the one that matters: it names the stage the boot died
+     * in.  The old code simply returned once the 1 KB buffer was full, which
+     * made a later crash read as "the log stops at bmp_init" when in fact
+     * everything after it was being thrown away.  When the buffer fills now,
+     * the older half is discarded and logging continues. */
+    if (boot_log_len + n + 2 > BOOT_LOG_CAP)
+    {
+        int keep = BOOT_LOG_CAP / 2;
+        int drop = boot_log_len - keep;
+        if (drop > 0)
+        {
+            for (int i = 0; i < keep; i++)
+                boot_log_buf[i] = boot_log_buf[i + drop];
+            boot_log_len = keep;
+        }
+        if (boot_log_len + n + 2 > BOOT_LOG_CAP)
+        {
+            in_log = 0;     /* early return must release the flag */
+            return;
+        }
+    }
+
+    memcpy(boot_log_buf + boot_log_len, msg, n);
+    boot_log_len += n;
+    boot_log_buf[boot_log_len++] = '\n';
+
+    /* The card root has two FAT directory entries that both claim the name
+     * BOOTLOG.TXT: a delete only unlinks the first, and reads can land on the
+     * stale one, which made earlier runs look like they had produced nothing.
+     * ML/ has stayed clean throughout, so the log lives there now, single
+     * file, no mirrors. */
+    boot_log_flush_to("B2.TXT");      /* root - no subdirectory to resolve */
+    boot_log_flush_to("ML/B2.TXT");
+    boot_log_flush_to("ML/B3.TXT");   /* second name, same dir - cheap insurance */
+    in_log = 0;
+}
+
+/* Same as boot_log, but appends a 32-bit value in hex: "label=0x1234ABCD".
+ * Used to inspect allocator return values during the port. */
+void boot_log_hex(const char *label, unsigned int v)
+{
+    static const char hx[] = "0123456789ABCDEF";
+    char tmp[72];
+    int i = 0;
+
+    while (*label && i < 56)
+        tmp[i++] = *label++;
+    tmp[i++] = '=';
+    tmp[i++] = '0';
+    tmp[i++] = 'x';
+    for (int s = 28; s >= 0; s -= 4)
+        tmp[i++] = hx[(v >> s) & 0xF];
+    tmp[i] = '\0';
+
+    boot_log(tmp);
+}
+
+/* Bring-up A/B helper: which ML tasks are allowed to exist right now.
+ * Temporary - the goal is to confirm or rule out task-table exhaustion. */
+static int ml_task_wanted(const char *name)
+{
+#ifdef CONFIG_BRINGUP_SKIP_ALL_TASKS
+    /* BISECT STEP 1 (2026-12-06).  Together with CONFIG_BRINGUP_SKIP_ALL_INITS
+     * this reduces ML to the boot layer only: memory steal, task_dispatch_hook,
+     * relocation, then a parked task that does nothing but write the log.
+     * Nothing of ours runs concurrently with Canon and nothing of ours touches
+     * a Canon structure.  If the body still reports Err 70 in this state, the
+     * fault cannot be in any module or task and has to be in the boot layer
+     * (or in the body itself). */
+    (void) name;
+    return 0;
+#else
+    static const char *keep[] = { "console_task", "module_task", "debug_task" };
+
+    for (unsigned k = 0; k < sizeof(keep) / sizeof(*keep); k++)
+    {
+        const char *a = name;
+        const char *b = keep[k];
+        while (*a && *a == *b) { a++; b++; }
+        if (!*a && !*b) return 1;
+    }
+    return 0;
+#endif
+}
+
+/* Two-part line in a single call: "prefix:name".
+ *
+ * Composing the line before handing it over matters because each boot_log is
+ * one atomic append-and-rewrite.  Logging the prefix and the name as two calls
+ * let a crash - or another task - land between them, and the card ended up
+ * holding lines like "0T end:" with nothing after them.  One call, one line. */
+void boot_log_pair(const char *prefix, const char *suffix)
+{
+    char tmp[96];
+    int i = 0;
+
+    while (*prefix && i < 48)
+        tmp[i++] = *prefix++;
+    while (*suffix && i < 94)
+        tmp[i++] = *suffix++;
+    tmp[i] = '\0';
+
+    boot_log(tmp);
+}
+
+/* Bring-up instrumentation (2026-12-06).
+ *
+ * After "09 ml tasks created - my_big_init_task complete" the camera still
+ * reports Err 70, but no ASSERT00.LOG appears - so whatever dies is not an
+ * assert, it is a hard fault that never reaches the assert handler.  The one
+ * thing that starts happening at exactly that moment is our own tasks, so
+ * wrap each entry: the card log then names every task as it starts and as it
+ * finishes, and the last "start" without a matching "end" is where the body
+ * died.  Passes `task` (a .tasks entry, part of ML's image) as the argument,
+ * and calls the real entry with the real argument.
+ *
+ * Temporary - remove once the boot is clean.
+ */
+static void ml_traced_task_entry(void *arg)
+{
+    struct task_create *task = (struct task_create *) arg;
+    boot_log_pair("0T start:", task->name);
+    task->entry(task->arg);
+    boot_log_pair("0T end:", task->name);
+}
+
 /* This runs ML initialization routines and starts user tasks.
  * Unlike init_task, from here we can do file I/O and others.
  */
 static void my_big_init_task()
 {
+    /* Every stage below costs exactly one long blink, counted from the moment
+     * the lamp first lights up.  The whole proven prelude is silent, so stage 1
+     * is simply the first blink after power-on.
+     *
+     * The opening three stages used to be one ("memory pool and card"), which
+     * made the region opaque exactly where the boot now dies: a report of
+     * "one long blink, then a couple of very fast ones, then Err 70" cannot be
+     * resolved into a single line of code.  Splitting them costs two extra
+     * blinks and turns one unknown into three. */
+
+    boot_log("01 dryos handed control to ml_init");
+    boot_log_hex("0D prio_max", ml_dryos_prio_max);
+    boot_log_hex("0D task_max", ml_dryos_task_max);
+    boot_log_hex("0D user_len", ml_dryos_user_len);
+    boot_log_hex("0D objs_start", ml_dryos_objs_start);
+    boot_log_hex("0D objs_end", ml_dryos_objs_end);
+    boot_log_hex("0D sizeof task", (unsigned int) sizeof(struct task));
+    boot_led_tick();        /* 1: DryOS handed control to ML's init task */
     _mem_init();
+    boot_log("02 _mem_init ok");
+    boot_led_tick();        /* 2: ML's heap and pools are ready */
+
+    boot_log("02b before _find_ml_card");
     _find_ml_card();
+    boot_log("03 _find_ml_card ok");
+    boot_led_tick();        /* 3: ML directory found on the card */
 
-    /* should we require SET for loading ML, or not? */
-    extern int _set_at_startup;
-    _set_at_startup = config_flag_file_setting_load("ML/SETTINGS/REQUIRE.SET");
+    /* The REQUIRE.SET probe has been REMOVED.  The "hold SET to skip ML"
+     * branch that consumed it is disabled below, so the value was unused - and
+     * FIO_GetFileSize() was the only card access sitting between the last
+     * verified stage and the first failure.  If Err 70 disappears with this in
+     * place, the crash was that read; if it stays, the fault is further on. */
+    extern int _set_at_startup;     /* lives in config.c; left at its default */
+    (void) _set_at_startup;
 
-    // at this point, gui_main_task should be started and should be able to tell whether SET was pressed at startup
-    if (magic_off_request != _set_at_startup)
+    /* PORTING SWITCH - the "hold SET to skip ML" convenience is disabled on
+     * this body, because it can fire spuriously and kill the boot.
+     *
+     * The check reads a startup property through gui-common.c's event handler,
+     * and both that handler and the property itself are unverified here.  A
+     * spurious trigger makes ML call _disable_ml_startup(), set magic_off and
+     * leave through the branch below - which ends with SetHPTimerAfterNow(1000,
+     * led_fade, ...), a 62.5 Hz PWM fade that reads as "a couple of very fast
+     * blinks" on the card lamp.  That is exactly what a field report described
+     * right after stage 1, so the branch is neutralised until the handler is
+     * verified.  Skipping ML during porting buys nothing anyway.
+     *
+     * To restore the feature, delete the `0 &&`. */
+    if (0 && magic_off_request != _set_at_startup)
     {
         /* should we bypass loading ML? */
         /* (pressing SET after this point will be ignored) */
@@ -451,6 +703,8 @@ static void my_big_init_task()
 #endif
 
     _load_fonts();
+    boot_log("04 _load_fonts ok");
+    boot_led_tick();        /* 4: fonts loaded */
 
     // SJE not sure on best place to do this.  Before HELLO_WORLD is nice
     // if possible, needs to be after DryOS inits task scheduler.  I assume
@@ -460,6 +714,8 @@ static void my_big_init_task()
     // very early and never removed (the "idle" task).  TaskId is index
     // into the array, so we can find first item knowing any other.
     first_task = current_task->self - ((current_task->taskId & 0xffff) - 1);
+    boot_log("05 current_task ok");
+    boot_led_tick();        /* 5: current_task readable - struct layout matches */
 
 #ifdef CONFIG_HELLO_WORLD
     hello_world();
@@ -475,12 +731,44 @@ static void my_big_init_task()
     uart_printf("hello from ML, before early tasks");
 #endif
 
-    call("DisablePowerSave");
+    /* call("DisablePowerSave") is SKIPPED for now: call() is stubbed at
+     * 0xFE465806, marked "UNVERIFIED - mid-function" in stubs.S, so invoking
+     * it jumps into the middle of unrelated code.  It only stops the body from
+     * entering powersave while ML works, so it is not needed to boot.  Restore
+     * once a verified stub for the real function is located. */
+    boot_log("05a DisablePowerSave skipped");
     _ml_cbr_init();
+    boot_log("05c _ml_cbr_init ok");
     menu_init();
+    boot_log("05d menu_init ok");
     debug_init();
+    boot_log("06 early inits ok");
+    boot_led_tick();        /* 6: DisablePowerSave + cbr + menu + debug inits ran */
+
+#ifdef CONFIG_BRINGUP_SKIP_ALL_INITS
+    /* BISECT STEP 1 (2026-12-06).
+     *
+     * Every module init reported "07ok", the card log ran for 30 s, and the
+     * body still showed Err 70 about 8 s in.  "returned without crashing" is
+     * not the same as "left Canon alone": an init can quietly write into a
+     * structure Canon reads later and only then does the body notice.
+     *
+     * So this build skips the entire module-init chain - no bmp_init, no
+     * property registration, no lens, no zebra, no patch layer - and keeps
+     * everything else byte-for-byte identical (boot layer, memory steal,
+     * task_dispatch_hook, ML's own tasks, ml_started).
+     *
+     *   no Err 70  -> the fault is inside one of the module inits; bisect them
+     *   still 70   -> the fault is in the boot layer or in the body itself,
+     *                 and no amount of module work will help
+     */
+    boot_log("07Z ALL INIT FUNCS SKIPPED (bisect step 1)");
+#else
     call_init_funcs(); // among other things, this initialises modules
     msleep(200); // leave some time for property handlers to run
+#endif
+    boot_log("07 call_init_funcs ok");
+    boot_led_tick();        /* 7: init funcs (modules) done */
 
 #ifdef CONFIG_XF605
     uart_printf("hello from ML, after early tasks");
@@ -494,6 +782,8 @@ static void my_big_init_task()
 
     /* Read ML config. if feature disabled, nothing happens */
     config_load();
+    boot_log("08 config_load ok");
+    boot_led_tick();        /* 8: config read from card */
     
     debug_init_stuff();
 
@@ -516,22 +806,65 @@ static void my_big_init_task()
         task->entry = PIC_RESOLVE(task->entry);
         task->arg = PIC_RESOLVE(task->arg);
 #endif
-        task_create(
+        /* A/B test (2026-12-06): create only three of the seventeen tasks.
+         *
+         * The IDs handed back are the clue: fourteen came out sequential
+         * (106..119) and the last three got 2, 5 and 19 - low numbers that can
+         * only mean slots freed by Canon's own finished boot tasks.  A table
+         * that hands out recycled low slots is full.  ML upstream has the same
+         * warning for other bodies: "additional ML tasks can cause asserts",
+         * which on this body shows up as Err 70 some 8 s into the boot.
+         *
+         * Three tasks are enough for ML to run; if Err 70 disappears, the task
+         * table is the cause and the fix is to enlarge it (CONFIG_INCREASE_
+         * MAX_TASKS) rather than to travel without our tasks. */
+        if (!ml_task_wanted(task->name))
+            continue;
+
+        boot_log_pair("0TC name:", task->name);
+        uint32_t tr = task_create(
             task->name,
             task->priority,
             task->stack_size,
-            task->entry,
-            task->arg
+            ml_traced_task_entry,
+            task
         );
+        boot_log_hex("0TR id", (unsigned int) tr);
+
         ml_tasks++;
     }
+    boot_log_hex("0U ml_tasks", (unsigned int) ml_tasks);
     
     msleep(500);
 #ifdef CONFIG_XF605
     uart_printf("hello from ML, after late tasks");
 #endif
 
+    boot_log("09 ml tasks created - my_big_init_task complete");
+    boot_led_tick();        /* 9: ML tasks created - my_big_init_task complete */
     ml_started = 1;
+
+    /* Park immediately, with a very slow heartbeat.
+     *
+     * The last three boots all ended the log on the final heartbeat, which
+     * looked like "the body dies when this loop ends".  That reading was an
+     * artefact: the loop was simply the last thing that wrote to the card, so
+     * of course the log ended there.  This version parks at once and then ticks
+     * every 5 s, so the log no longer marks the loop's end - if the body dies
+     * at a fixed moment after boot, the tick count now says exactly when.
+     *
+     * Parking also removes the task-exit path from the picture: Canon's own
+     * tasks never return either. */
+    /* The first write after "09" is deliberately delayed: the previous build
+     * died in the microseconds between one heartbeat's flush and the next
+     * line's flush, so an immediate write here would hide the answer again.
+     * Sleeping first means a log that stops at "09" says "died within 5 s, on
+     * its own", while any "0H alive" line says "survived the park". */
+    for (int tick = 0; ; tick++)
+    {
+        msleep(5000);
+        boot_log_hex("0H alive", (unsigned int) tick);
+    }
 }
 
 /** Blocks execution until config is read */
@@ -631,27 +964,83 @@ void boot_pre_init_task()
     if (mmu_init() < 0)
         DryosDebugMsg(0, 15, "ERROR doing mmu_init()");
     #endif
+
+    /* 7: everything before the scheduler hook is done - the named semaphore
+     * and, where enabled, the MMU remap.  A hang here points at
+     * create_named_semaphore or mmu_init. */
+    boot_led_mark_fast(7);
+
     // Install our task creation hooks
     qprint("[BOOT] installing task dispatch hook at "); qprintn((int)&task_dispatch_hook); qprint("\n");
     DryosDebugMsg(0, 15, "replacing task_dispatch_hook");
-    task_dispatch_hook = my_task_dispatch_hook;
+    /* ===== TEMPORARY 5DS BRING-UP SWITCH (2026-12-06) =====
+     * Field log: markers 1..9 all fire, then the camera dies with a black
+     * screen at exactly the point DryOS starts switching tasks.  Two suspects
+     * fit that timing, and both are removed by skipping this store:
+     *   1. task_dispatch_hook's address (0x46EC) came from disassembling the
+     *      scheduler, so it may not be the real global - in which case this
+     *      store silently corrupts unrelated low SRAM;
+     *   2. my_task_dispatch_hook() dereferences next_task->context / ->name /
+     *      ->entry, i.e. it assumes a specific struct task layout.  If 5DS's
+     *      layout differs by even one field, the first context switch jumps
+     *      through a garbage pc.
+     * With the hook disabled the camera should at least reach Canon's normal
+     * screen.  If it does, re-enable it afterwards and fix the layout. */
+    // task_dispatch_hook = my_task_dispatch_hook;
+
+    /* 8: reached the point where the dispatch hook would be installed.  (The
+     * store itself is disabled for this experiment - see above.)  Keeping the
+     * marker here means the numbering stays comparable between builds. */
+    boot_led_mark_fast(8);
+
     #ifdef CONFIG_TSKMON
-    tskmon_init();
+    /* Disabled together with the hook above: tskmon walks the same struct
+     * task fields, so it carries the same layout risk. */
+    // tskmon_init();
     #endif
+
+    /* 9: boot_pre_init_task finished; Canon's init_task is next. */
+    boot_led_mark_fast(9);
 #endif
 }
 
 /* called right after Canon's init_task, while their initialization continues in background */
 void boot_post_init_task(void)
 {
+    boot_log("P0 post_init entered");
 #if defined(CONFIG_PLATFORM_POST_INIT)
     platform_post_init();
 #endif
-#if defined(CONFIG_CRASH_LOG)
+    boot_log("P1 platform_post_init ok");
+#if defined(CONFIG_CRASH_LOG) && !defined(CONFIG_5DS_114)
     // decompile TH_assert to find out the location
     old_assert_handler = (void*)MEM(DRYOS_ASSERT_HANDLER);
     *(void**)(DRYOS_ASSERT_HANDLER) = (void*)my_assert_handler;
 #endif // (CONFIG_CRASH_LOG)
+    /* ===== DISABLED FOR 5DS BRING-UP (2026-12-06) =====
+     * DRYOS_ASSERT_HANDLER is 0x4ab0, copied verbatim from the 5D4.133
+     * skeleton - the value is model specific and every other port has a
+     * completely different one (7D2 0x28d50, 80D 0x5c0c, 77D 0x4000).  The
+     * store above therefore almost certainly writes my_assert_handler into
+     * four bytes of unrelated low SRAM, i.e. corrupts a DryOS structure on
+     * every boot.
+     *
+     * Field log that made this the prime suspect: the boot now completes
+     * (three pulses, then the screen lights up) but the camera immediately
+     * shows "Err 70".  Err70 is Canon's assert path, so a corrupted assert
+     * related global fits the symptom exactly.
+     *
+     * Nothing is lost by disabling it: my_assert_handler only records a crash
+     * log we cannot read yet, and the hook was never firing anyway (we see
+     * Canon's dialog, not ML's).  Re-enable once the real global is found -
+     * look for the code that loads a low-SRAM pointer, tests it and jumps
+     * through it, the same shape as task_dispatch_hook.
+     */
+
+    /* 11: Canon's init_task returned and platform_post_init() (plus the crash
+     * log hook) survived.  A hang before this marker means one of the
+     * platform stubs called from platform_post_init is wrong. */
+    boot_led_mark_fast(11);
 
     DebugMsg( DM_MAGIC, 3, "Magic Lantern %s (%s)",
         build_version,
@@ -692,25 +1081,91 @@ void boot_post_init_task(void)
     task_create_ex(NULL, 0x10, 0x200, cpu1_ready, NULL, 1);
 #endif
 
+    /* 12: still alive after the DebugMsg/version block, i.e. we are about to
+     * enter the VRAM waits.  A hang between 11 and 12 would point at the
+     * debug formatter rather than at the frame buffer. */
+    boot_led_mark_fast(12);
+
     #ifdef FEATURE_VRAM_RGBA
-    while (!rgb_vram_preinit())
-        msleep(100);
+    /* Everything that used to be one silent loop is now split so that a single
+     * boot answers all of these separately:
+     *   does rgb_vram_preinit() fault?  does it ever return non-NULL?
+     *   does the frame buffer appear?  is the delay primitive usable at all?
+     *
+     * The polling waits use boot_busy_ms() instead of msleep(): msleep's stub
+     * resolves to 0x8000AC44, which lands in the middle of a table rather than
+     * in kernel code, so it is a suspect.  A busy wait needs no stub. */
+    boot_led_mark_fast(13);              /* entering the VRAM section */
+
+    uint8_t *vram = rgb_vram_preinit();
+    boot_led_mark_fast(14);              /* returned without faulting */
+
+    if (vram)
+    {
+        boot_led_mark_fast(15);          /* Canon's GUI layer was already there */
+    }
+    else
+    {
+        /* Give the GUI layer at most ~3 s to appear.  The upstream code waits
+         * forever, which is fine on a working port and useless on a fresh
+         * one: it converts "VRAM never showed up" into "nothing happens". */
+        for (int i = 0; i < 4 && !vram; i++)
+        {
+            boot_busy_ms(150);
+            vram = rgb_vram_preinit();
+        }
+
+        /* 16: gave up waiting - the layer never appeared.  Carrying on with a
+         * NULL vram is normally fatal for drawing, but it keeps the boot going
+         * far enough to see whether the rest of the chain is sound. */
+        boot_led_mark_fast(16);
+    }
     #endif
 
-    // wait for firmware to initialize
-    while (!bmp_vram_raw())
-        msleep(100);
-    
-    // wait for overriden gui_main_task (but use a timeout so it doesn't break if you disable that for debugging)
-    for (int i = 0; i < 50; i++)
+    // wait for firmware to initialize (bounded for the same reason as above)
+    for (int i = 0; i < 10 && !bmp_vram_raw(); i++)
+        boot_busy_ms(150);
+
+    /* 17: bmp_vram_raw() answered.  The screen should be alive at this point;
+     * if 17 shows but the LCD stays dark, the fault is in the display driver,
+     * not in our boot chain. */
+    boot_led_mark_fast(17);
+
+    /* Standalone test of the delay primitive, deliberately placed AFTER the
+     * VRAM work so that a broken msleep can no longer hide that result.
+     * 19 = about to call it, 20 = it came back. */
+    boot_led_mark_fast(19);
+    msleep(100);
+    boot_led_mark_fast(20);
+
+    /* 21: reached the GUI wait.  On the previous build the camera rebooted
+     * between 20 and 21, and the only code there was a loop of msleep(50)
+     * calls - so msleep() survives exactly one call and dies on the second.
+     * The loop below therefore uses the stub-free busy wait, which tells us
+     * whether the rest of the boot is sound independent of the delay
+     * primitive.  Already observed on hardware, so this marker is fast now:
+     * the only SLOW blinks in the whole boot are the ML-stage ticks below. */
+    boot_led_mark_fast(21);
+
+    for (int i = 0; i < 20; i++)
     {
         if (ml_gui_initialized)
             break;
-        msleep(50);
+        boot_busy_ms(50);
     }
-    msleep(50);
 
+    /* 22: the wait finished (either the flag was already set or the 2.5 s
+     * timeout expired - the difference is not important yet). */
+    boot_led_mark_fast(22);
+
+    boot_log("P2 creating ml_init task");
     task_create("ml_init", 0x1e, 0x4000, my_big_init_task, 0 );
+    boot_log("P3 ml_init task created");
+
+    /* 23: ML's own init task exists.  Everything past this point happens in
+     * ml_init, so a hang here means the camera is up as far as ML's boot
+     * sequence goes and the failure has moved into my_big_init_task. */
+    boot_led_mark_fast(23);
 
     return;
 }

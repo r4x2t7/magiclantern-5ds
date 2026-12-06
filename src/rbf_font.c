@@ -39,16 +39,30 @@ bfnt_font* BFNT_FONT;
 
 //-------------------------------------------------------------------
 
+/* diagnostics from init.c */
+extern void boot_log(const char *msg);
+extern void boot_log_hex(const char *label, unsigned int v);
+/* bypass ML's allocator wrapper for the bisect */
+extern void *_malloc(size_t size);
+extern int GetFreeMemForMalloc(void);
+
 static font *new_font() {
     // allocate font from cached memory
-    font *f = malloc(sizeof(font));
+    boot_log_hex("04c0 malloc pool free", (unsigned int) GetFreeMemForMalloc());
+    boot_log_hex("04c1 sizeof(font)", (unsigned int) sizeof(font));
+    boot_log("04c6 raw _malloc start");
+    font *f = (font *) _malloc(sizeof(font));
+    boot_log_hex("04c2 _malloc ret", (unsigned int) f);
     if (f) {
+        boot_log("04c3 memset start");
         memset(f,0,sizeof(font));      // wipe memory
+        boot_log("04c4 memset ok");
         // return address in cached memory
         return f;
     }
 
     // memory not allocated ! should probably do something else in this case ?
+    boot_log("04c5 malloc NULL");
     return 0;
 }
 
@@ -633,6 +647,9 @@ static int bfnt_load_from_card()
 }
 #endif
 
+/* defined in init.c - lets us pin down which font step kills the boot */
+extern void boot_log(const char *msg);
+
 /* must be called before menu_init, otherwise it can't measure strings */
 void _load_fonts()
 {
@@ -646,7 +663,9 @@ void _load_fonts()
 
     #ifdef CONFIG_NO_BFNT
     //Try to load BFNT from card on newer generations
+    boot_log("04a bfnt_load_from_card start");
     bfnt_status = bfnt_load_from_card();
+    boot_log(bfnt_status == 0 ? "04b bfnt_from_card ok" : "04b bfnt_from_card fail");
     if ( bfnt_status == 0) {
         DryosDebugMsg(0, 15, "bfnt read OK: %08x %s",  BFNT_FONT, BFNT_FONT->name);
         DryosDebugMsg(0, 15, "hdr %08x char %08x", BFNT_FONT->charmap_offset, BFNT_FONT->charmap_size);
@@ -668,21 +687,29 @@ void _load_fonts()
     #endif
 
     /* fake font for Canon BFNT font backend, with the same metrics */
+    boot_log("04c new_font start");
     font *canon_font = new_font();
+    boot_log("04d new_font ok");
     canon_font->hdr.height = 40;
     for (int i = 0; i < 256; i++)
         canon_font->wTable[i] = bfnt_char_get_width(i);
+    boot_log("04e width table ok");
 
     /* Try to load some RBF fonts */
     font_by_name("term12", COLOR_BLACK, COLOR_WHITE);
+    boot_log("04f term12 ok");
     font_by_name("term20", COLOR_BLACK, COLOR_WHITE);
+    boot_log("04g term20 ok");
     #ifdef CONFIG_LOW_RESOLUTION_DISPLAY
     font_by_name("arghlf22", COLOR_BLACK, COLOR_WHITE);
     #else
     font_by_name("argnor23", COLOR_BLACK, COLOR_WHITE);
     #endif
+    boot_log("04h argnor23 ok");
     font_by_name("argnor28", COLOR_BLACK, COLOR_WHITE);
+    boot_log("04i argnor28 ok");
     font_by_name("argnor32", COLOR_BLACK, COLOR_WHITE);
+    boot_log("04j argnor32 ok");
 
     if (bfnt_status == 0) {
         /* use BFNT font as fallback */

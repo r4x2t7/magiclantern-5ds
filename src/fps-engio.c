@@ -261,6 +261,9 @@ static void fps_read_current_timer_values();
 #elif defined(CONFIG_7D2)
     #define TG_FREQ_BASE 32000000 //copy from 5D4 - probably wrong, see forums
     #define FPS_TIMER_A_MIN (fps_timer_a_orig)
+#elif defined(CONFIG_5DS) || defined(CONFIG_5DSR)
+    #define TG_FREQ_BASE 32000000 //5DS/5DSR are DIGIC6 Dual like 5D4; unverified
+    #define FPS_TIMER_A_MIN (fps_timer_a_orig)
 #elif defined(CONFIG_EOSM)
     #define TG_FREQ_BASE 32000000
     #define FPS_TIMER_A_MIN (ZOOM ? 716 : MV1080CROP ? 532 : 520)
