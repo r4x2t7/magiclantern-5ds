@@ -354,7 +354,11 @@
  *     shutter 0x4E - no change needed there.
  * =========================================================================== */
 /* #define CONFIG_BRINGUP_PROP_WRITE */
-/* #define CONFIG_BRINGUP_LV_OVERLAYS */
+/* Step 69: released - the LV frame pointer is confirmed on hardware
+ * (0x7F424000/0x7F81E800 double buffering) and the real 1080p geometry is
+ * now fed into vram_lv by the probe, so zebra/peak/waveform can finally draw
+ * into the OSD layer. */
+#define CONFIG_BRINGUP_LV_OVERLAYS
 
 /* Step 66 also settles the LiveView frame pointer, and that one is a
  * correction rather than an addition: 0xA4BC is the firmware's "DispVCtrl"

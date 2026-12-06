@@ -1223,9 +1223,9 @@ static int mp_probe[4][3];
  * samples across rows and the score explodes.  The six scores go to the log,
  * so the choice can be checked after the fact even if the histogram looks odd.
  */
-#define LVP_CANDS 6
+#define LVP_CANDS 7
 
-static const int lvp_cand_pitch[LVP_CANDS] = { 1440, 1472, 1920, 2560, 2880, 3840 };
+static const int lvp_cand_pitch[LVP_CANDS] = { 1440, 1472, 1920, 2048, 2560, 2880, 3840 };
 
 static uint32_t lvp_type;     /* DispVCtrl +0x0C: which output is active */
 static uint32_t lvp_ptr;      /* +0x78: the image being displayed */
@@ -1254,25 +1254,49 @@ static int lvp_plausible(uint32_t v)
 
 /* Lower score is better.  A real image changes little from one line to the
  * next; sampling the same picture at the wrong stride jumps between distant
- * rows and the differences grow.  Sixteen samples a line, forty-eight lines,
- * left edge only - enough to separate the candidates, cheap enough to run
- * once, and it touches at most 33 * 3840 bytes. */
+ * rows and the differences grow.  Step 69: the first version sampled only the
+ * leftmost 32 bytes, which is a uniform border on most lenses and could not
+ * separate the candidates - that is why the histogram had shape but was off.
+ * This one spreads 16 samples across the whole line and over 48 lines. */
 static int lvp_row_score(uint32_t addr, int pitch)
 {
     const uint8_t *y = (const uint8_t *) addr;
     int s = 0;
 
-    for (int r = 0; r < 32; r++)
+    for (int r = 0; r < 48; r++)
     {
         const uint8_t *a = y + r * pitch;
         const uint8_t *b = a + pitch;
         for (int c = 0; c < 16; c++)
         {
-            int d = (int) b[c * 2] - (int) a[c * 2];
+            int off = ((c + 1) * pitch) / 17;   /* spread across the line */
+            int d = (int) b[off] - (int) a[off];
             s += (d < 0) ? -d : d;
         }
     }
     return s;
+}
+
+/* Step 69: publish the measured geometry to the official overlay pipeline.
+ * The default vram_lv for a body with no table entry is 720x480 / pitch 1440
+ * (vram.c's generic branch), which is nothing like this 1080p frame.  zebra,
+ * focus peaking, histogram, waveform and vectorscope all read vram_lv.pitch,
+ * so leaving it at 1440 is exactly why every overlay would land in the wrong
+ * place even with a correct frame pointer.  Called both when the measurement
+ * completes and at the end of _update_vram_params(), so a later Canon screen
+ * change that refills vram_lv cannot silently take it back. */
+extern struct vram_info vram_lv;
+int lvp_geometry_ready(void)
+{
+    return lvp_state == 1 && lvp_pitch > 0 && lvp_lines > 0;
+}
+
+void lvp_apply_vram(void)
+{
+    if (!lvp_geometry_ready()) return;
+    vram_lv.pitch  = lvp_pitch;
+    vram_lv.width  = lvp_pitch / 2;      /* YUYV: 2 bytes per pixel */
+    vram_lv.height = lvp_lines;
 }
 
 static void lvp_step(void)
@@ -1320,7 +1344,7 @@ static void lvp_step(void)
 
     /* The whole frame is written by Canon's own core, so the lines we are
      * about to read may be stale in ours. */
-    dcache_inval_range((void *) lvp_ptr, 33 * 3840);
+    dcache_inval_range((void *) lvp_ptr, 49 * 3840);
 
     int best = -1, bi = 0;
     for (int i = 0; i < LVP_CANDS; i++)
@@ -1329,9 +1353,53 @@ static void lvp_step(void)
         if (best < 0 || lvp_score[i] < best) { best = lvp_score[i]; bi = i; }
     }
 
-    lvp_pitch = lvp_cand_pitch[bi];
-    lvp_lines = (lvp_pitch >= 3840) ? 1080 : 480;
+    /* Step 69: the row-difference score is only a cross-check.  The reliable
+     * measurement is the distance between the two display buffers: on a
+     * double-buffered body the two pointers in DispVCtrl (+0x78 / +0x70 or
+     * +0x74) are exactly one frame apart.  Hardware gave 0x7F424000 and
+     * 0x7F81E800 -> 0x3FA800 = 4171776 = 2048 * 2037, and 3840 * 1080 plus a
+     * 0x6000 guard band.  Of all the candidates only 3840 yields a standard
+     * video height (1086 ~ 1080); every other pitch gives a nonsensical row
+     * count.  Prefer that. */
+    uint32_t gap = 0;
+    if (lvp_other && lvp_ptr > lvp_other) gap = lvp_ptr - lvp_other;
+    else if (lvp_ptr && lvp_other > lvp_ptr) gap = lvp_other - lvp_ptr;
+    if (!gap && lvp_dma && lvp_ptr > lvp_dma) gap = lvp_ptr - lvp_dma;
+    else if (!gap && lvp_dma && lvp_dma > lvp_ptr) gap = lvp_dma - lvp_ptr;
+
+    int gap_pitch = 0, gap_lines = 0;
+    if (gap >= 0x100000 && gap <= 0x800000)
+    {
+        static const int standard_lines[] = { 480, 576, 680, 1080 };
+        for (int i = 0; i < LVP_CANDS; i++)
+        {
+            int p = lvp_cand_pitch[i];
+            int rows = (int)(gap / (uint32_t)p);
+            for (unsigned k = 0; k < sizeof(standard_lines)/sizeof(standard_lines[0]); k++)
+            {
+                /* within 1% of a standard video height */
+                int sl = standard_lines[k];
+                if (rows >= sl * 99 / 100 && rows <= sl * 101 / 100)
+                {
+                    /* first candidate whose frame lands on a standard height */
+                    if (!gap_pitch) { gap_pitch = p; gap_lines = sl; }
+                }
+            }
+        }
+    }
+
+    if (gap_pitch)
+    {
+        lvp_pitch = gap_pitch;
+        lvp_lines = gap_lines;
+    }
+    else
+    {
+        lvp_pitch = lvp_cand_pitch[bi];
+        lvp_lines = (lvp_pitch >= 3840) ? 1080 : 480;
+    }
     lvp_state = 1;
+    lvp_apply_vram();            /* feed the official overlay pipeline */
 
     boot_log_hex("LV ptr   ", lvp_ptr);
     boot_log_hex("LV type  ", lvp_type);

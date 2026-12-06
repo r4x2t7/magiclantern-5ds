@@ -516,7 +516,17 @@ void _update_vram_params()
 //~ #endif
 
     vram_update_luts();
-    
+
+    #ifdef CONFIG_BRINGUP_LV_OVERLAYS
+    /* Step 69: this body has no entry in _update_vram_params(), so it falls
+     * through to the generic 720x480 / pitch 1440 default.  The LV probe
+     * measured the real 1080p geometry from the frame buffer itself; lay it
+     * back on top after every refresh so zebra/peak/waveform land correctly.
+     * No-op until the measurement completes. */
+    extern void lvp_apply_vram(void);
+    lvp_apply_vram();
+    #endif
+
     #ifdef CONFIG_RAW_LIVEVIEW
     raw_set_dirty();
     #endif
