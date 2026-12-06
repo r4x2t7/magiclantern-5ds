@@ -86,8 +86,46 @@
 #define YUV422_LV_BUFFER_3 0x5FC0B800 // IMG_VRAM3?
 #define YUV422_LV_PITCH    1024
 
-#define YUV422_LV_BUFFER_DISPLAY_ADDR 0x0 // it expects this to be pointer to address
-#define YUV422_HD_BUFFER_DMA_ADDR 0x0 // it expects this to be shamem_read(some_DMA_ADDR)
+/* ===========================================================================
+ * THE LIVEVIEW FRAME POINTER - found in the 5DS ROM on 2026-12-06 (step 66)
+ * ===========================================================================
+ *
+ * 0xA4BC is the firmware's own display control block: the ROM's symbol table
+ * at 0xFE530224 stores {0xA4BC, 0xFE9FE1D8, "DispVCtrl"} right next to the
+ * service names "Disp_VramCtrl_CtrlSrv" and "Disp_VramCtrl_StateChange", and
+ * the literal 0xA4BC occurs exactly three times in the whole 32 MB image.
+ *
+ * Two getters in that module read it, at 0xFE52FE00 and 0xFE52FE32:
+ *
+ *     ldr  r1, [pc] -> 0xA4BC      ; DispVCtrl
+ *     ldr  r1, [r1]                ; -> the control block
+ *     ldr  r0, [r1, #12]           ; which output is active (0 / 1 / 2)
+ *     ...
+ *     movs r0, #0x51               ; DryosDebugMsg level
+ *     adr  r2, "CurrentImgAddr"    ; <- the ROM names the field for us
+ *     ldr  r3, [r1, #0x78]         ; display 1
+ *     ldr  r3, [r1, #0x70]         ; display 2
+ *     blx  DryosDebugMsg
+ *
+ * and the second getter uses +0x74 / +0x6c for the same two displays, which is
+ * the pair the display engine is writing into while the first pair is on the
+ * panel.  The 7D2 port defines the same macro against the same +0x78 offset
+ * ("see func using CurrentImgAddr string"), so this is the code base's own
+ * layout, not a guess.
+ *
+ * What this replaces: the step 65 build hunted for the pointer by copying
+ * 128 KB of low SRAM three times and looking for a word that flipped between
+ * two 2 KB aligned addresses.  That works only if the pointer moves during the
+ * two samples, and it can also match something that is not a frame.  The
+ * firmware names the answer itself, so the scan is gone.
+ *
+ * The three fixed buffer addresses above stay for the code paths that compare
+ * against them, but on DIGIC 6 get_yuv422buffer() takes the CONFIG_DIGIC_678X
+ * branch and never looks at them.
+ */
+#define DISP_VRAM_STRUCT_PTR ((unsigned int *)(*(int *)0xA4BC))
+#define YUV422_LV_BUFFER_DISPLAY_ADDR (*(DISP_VRAM_STRUCT_PTR + (0x78 / 4))) // "CurrentImgAddr", display 1
+#define YUV422_HD_BUFFER_DMA_ADDR     (*(DISP_VRAM_STRUCT_PTR + (0x74 / 4))) // display 1, being written
 
 #define DISPLAY_IS_ON (*(int *)0x58f4)
 #define HALFSHUTTER_PRESSED (*(int *)0x58d8)

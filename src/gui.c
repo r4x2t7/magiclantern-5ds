@@ -133,8 +133,85 @@ extern struct gui_main_struct gui_main_struct;
 
 extern void boot_log(const char *msg);
 extern void boot_log_hex(const char *label, unsigned int v);
+#include "ml-hooks.h"
 
 static void (*gmt_orig_0)(void *);
+static void *gmt_funcs[GMT_NFUNCS];   /* what the loop dispatches through */
+static void *gmt_orig[GMT_NFUNCS];    /* Canon's own pointers, untouched */
+
+/* Step 66: every dispatch slot, not just the button one.
+ *
+ * The table gui_main_task copies out of 0xFE743808 has seven entries and ML
+ * only ever wrapped entry 0, so everything else - GUI mode requests, terminate
+ * requests, the refresh notifications - went straight to Canon and was
+ * invisible.  Those are exactly the events that say whether SetGUIRequestMode
+ * (which menu_open() uses) arrives at all on this body, and whether Canon's
+ * own menu is being entered behind ours.
+ *
+ * So slots 1..6 are wrapped too: count, keep the last payload, forward.  No
+ * event is consumed, so behaviour is unchanged - the only difference is that
+ * the card log can now say "type 3 arrived 12 times" instead of nothing.
+ * Memory only; the dump is written by ML's own task (bringup_gui_event_dump).
+ */
+static volatile unsigned int gmt_evt_n[GMT_NFUNCS];
+static volatile unsigned int gmt_evt_last[GMT_NFUNCS][4];
+
+static void gmt_hook_other(void *ev)
+{
+    struct event *e = (struct event *) ev;
+
+    if (!e) return;
+
+    int i = e->type;
+    if (i <= 0 || i >= GMT_NFUNCS) return;
+
+    gmt_evt_n[i]++;
+    gmt_evt_last[i][0] = (unsigned int) e->param;
+    gmt_evt_last[i][1] = (unsigned int) e->arg;
+    gmt_evt_last[i][2] = (unsigned int) e->obj;
+    gmt_evt_last[i][3] = (unsigned int) e->type;
+    ml_hook_hit(HK_GUI_EVT);
+
+    /* Canon's own handler, not the table the loop dispatches through: that one
+     * holds this wrapper, and calling it would recurse until the stack ends. */
+    void (*f)(void *) = gmt_orig[i];
+    if (f) f(ev);
+}
+
+int bringup_gui_event_dump(void)
+{
+    static unsigned int seen[GMT_NFUNCS][4];
+    static unsigned int seen_n[GMT_NFUNCS];
+    int changed = 0;
+
+    for (int i = 1; i < GMT_NFUNCS; i++)
+    {
+        if (gmt_evt_n[i] != seen_n[i] ||
+            gmt_evt_last[i][0] != seen[i][0] ||
+            gmt_evt_last[i][1] != seen[i][1])
+            changed = 1;
+    }
+    if (!changed) return 0;
+
+    for (int i = 1; i < GMT_NFUNCS; i++)
+    {
+        static const char *labels[GMT_NFUNCS] =
+            { "H ge0 n", "H ge1 n", "H ge2 n", "H ge3 n",
+              "H ge4 n", "H ge5 n", "H ge6 n" };
+        static const char *plabels[GMT_NFUNCS] =
+            { "H ge0 p", "H ge1 p", "H ge2 p", "H ge3 p",
+              "H ge4 p", "H ge5 p", "H ge6 p" };
+
+        seen_n[i] = gmt_evt_n[i];
+        seen[i][0] = gmt_evt_last[i][0];
+        seen[i][1] = gmt_evt_last[i][1];
+
+        if (!gmt_evt_n[i]) continue;
+        boot_log_hex(labels[i], gmt_evt_n[i]);
+        boot_log_hex(plabels[i], gmt_evt_last[i][0]);
+    }
+    return 1;
+}
 
 static void gmt_hook_0(void *ev)
 {
@@ -142,6 +219,8 @@ static void gmt_hook_0(void *ev)
 
     if (e && e->type == 0)
     {
+        ml_hook_hit(HK_GUI_KEY);
+
 #ifdef CONFIG_BRINGUP_MENU_DEMO
         extern int bringup_menu_demo_key(unsigned int);
         extern void bringup_menu_key_note(unsigned int);
@@ -163,16 +242,21 @@ static void gmt_hook_0(void *ev)
 void ml_gui_main_task()
 {
     struct event * event = NULL;
-    void* funcs[GMT_NFUNCS];
 
-    memcpy(funcs, (void*)GMT_FUNCTABLE, 4*GMT_NFUNCS);
+    memcpy(gmt_orig, (void*)GMT_FUNCTABLE, 4*GMT_NFUNCS);
+    memcpy(gmt_funcs, gmt_orig, 4*GMT_NFUNCS);
 
-    boot_log_hex("G gmt0   ", (unsigned int) funcs[0]);
-    boot_log_hex("G gmt6   ", (unsigned int) funcs[6]);
+    boot_log_hex("G gmt0   ", (unsigned int) gmt_funcs[0]);
+    boot_log_hex("G gmt6   ", (unsigned int) gmt_funcs[6]);
     boot_log_hex("G queue  ", (unsigned int) gui_main_struct.msg_queue);
 
-    gmt_orig_0 = (void (*)(void *)) funcs[0];
-    funcs[0] = (void *) gmt_hook_0;
+    gmt_orig_0 = (void (*)(void *)) gmt_orig[0];
+    gmt_funcs[0] = (void *) gmt_hook_0;
+
+    /* Step 66: slots 1..6 get the observer wrapper.  Entry 0 keeps the menu
+     * hook above, which forwards too. */
+    for (int i = 1; i < GMT_NFUNCS; i++)
+        gmt_funcs[i] = (void *) gmt_hook_other;
 
     gui_init_end(); // no params?
 
@@ -191,7 +275,7 @@ void ml_gui_main_task()
             continue;
         }
 
-        void(*f)(struct event *) = funcs[index];
+        void(*f)(struct event *) = gmt_funcs[index];
         if (f != NULL)
             f(event);
     }

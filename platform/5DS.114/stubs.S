@@ -421,6 +421,29 @@ DATA_PTR(   0x13448,  sd_device)            // own ROM, confirmed
 // pointer shared by one module has.
 DATA_PTR(    0xFF30,  LiveViewApp_dialog)   // own ROM, confirmed
 
+/** Display VRAM control block - the LiveView frame pointer lives here **/
+// Found 2026-12-06 (step 66) from the ROM's own symbol table at 0xFE530224:
+//
+//     0xFE530224: 0x0000A4BC   ; the global
+//     0xFE530228: 0xFE9FE1D8   ; its description
+//     0xFE530230: "DispVCtrl"
+//     0xFE53023C: "Disp_VramCtrl_CtrlSrv"
+//     0xFE530254: "Disp_VramCtrl_StateChange"
+//
+// and from the two getters that read it:
+//
+//     0xFE52FE00  ldr r1,[pc]->0xA4BC ; ldr r1,[r1] ; ldr r0,[r1,#12]
+//                 ; adr r2,"CurrentImgAddr" ; ldr r4,[r1,#0x78] (or #0x70)
+//     0xFE52FE32  same, but +0x74 / +0x6c
+//
+// so +0x78 / +0x70 are the two displayed image addresses and +0x74 / +0x6c the
+// two being written.  Same offsets as the 7D2 port, which is the same code base.
+//
+// RISK: LOW - read only, and a zero block simply reads as "no frame".
+DATA_PTR(    0xA4BC,  disp_vram_ctrl)      // own ROM, confirmed ("DispVCtrl")
+THUMB_FN(0xFE52FE00,  get_current_img_addr)     // own ROM, "CurrentImgAddr"
+THUMB_FN(0xFE52FE32,  get_current_dma_img_addr) // own ROM, +0x74 / +0x6c pair
+
 /** Dialog handlers **/
 // Only compared against the handler pointer stored in gui_task_list, never
 // called directly by ML.  A wrong value therefore just makes ML's mode test

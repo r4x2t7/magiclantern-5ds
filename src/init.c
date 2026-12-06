@@ -39,6 +39,7 @@
 #include "boot-hack.h"
 #include "ml-cbr.h"
 #include "backtrace.h"
+#include "ml-hooks.h"
 
 /* Card-LED bring-up probes.  NOTE: boot_led.h currently hardcodes the 5DS
  * lamp register (0xD20B089C); the marks below are porting scaffolding for
@@ -80,27 +81,207 @@ struct task *first_task = 0; // first item in the array of task structs
  * address. */
 static struct task *tdh_last_task;
 
-/* Step 62: what the hook saw, kept in plain memory only.
+/* Step 66: the hook layer.
  *
- * boot_log() rewrites B2.TXT every 250 ms once its gate opens, and this hook
- * runs inside the scheduler.  A blocking card transaction from there is one of
- * the two plausible causes of the hang that got the hook switched off in the
- * first place, so the hook records into these arrays and nothing else, and
- * tdh_dump() writes them out later from ML's own task. */
-#define TDH_MAX 32
+ * The port has exactly one working seam - the scheduler - and until now it
+ * used it for one thing: replacing the GUI task.  Everything else that has to
+ * happen "when Canon does something" was guessed instead of observed.  Three
+ * jobs are added here, all of them memory-only because this function runs
+ * inside the scheduler and must never block:
+ *
+ *   census   every distinct task Canon (or ML) starts, with its entry point,
+ *            task id, priority and its own name string.  This is what names
+ *            LiveView's task, the EDMAC helpers, the JPEG writers - the things
+ *            a hook would otherwise have to be written against a guessed
+ *            address for.  Reading t->name is a string copy into our own RAM.
+ *
+ *   hooks    a table of named replacements, applied by task *name* rather than
+ *            by address.  The address spelling is the thing that has bitten
+ *            this port twice (0xFE12B1F0 vs 0xFE12B1F1), and a name cannot
+ *            drift.  The GUI entry is the fallback for exactly that case; any
+ *            further hook is one line in ml_named_hooks[].
+ *
+ *   counters one word per hook so the card log says which seam actually fired.
+ *            "registered and matched nothing" is the failure this port kept
+ *            hitting, and a zero counter is a direct observation of it.
+ *
+ * The dump is written by ML's own task (tdh_dump), never from here: boot_log()
+ * touches the card and a blocking SD transaction in the scheduler is one of
+ * the two ways this hook hung the body before.
+ */
+#define TDH_MAX   48
+#define TDH_NAME  20
+
+struct tdh_task
+{
+    uint32_t entry;
+    uint32_t id;
+    uint32_t prio;
+    char     name[TDH_NAME];
+};
+
 void boot_log_hex(const char *label, unsigned int v);
-static volatile uint32_t tdh_entries[TDH_MAX];
-static volatile int tdh_n;
-static volatile int tdh_matches;
-static volatile int tdh_replaced;
+void boot_log(const char *msg);
+void boot_log_pair(const char *prefix, const char *suffix);
+
+static volatile struct tdh_task tdh_tasks[TDH_MAX];
+static volatile int tdh_tasks_n;
+static volatile uint32_t tdh_switches;
+
+/* One counter per hook.  The labels are what appears in the card log. */
+static volatile uint32_t ml_hook_count[HK_N];
+static const char * const ml_hook_label[HK_N] =
+{
+    "H switch", "H newtask", "H ovr", "H named",
+    "H gui", "H key", "H prop", "H lv",
+};
+
+void ml_hook_hit(int id)
+{
+    if (id >= 0 && id < HK_N) ml_hook_count[id]++;
+}
+
+unsigned int ml_hook_get(int id)
+{
+    return (id >= 0 && id < HK_N) ? ml_hook_count[id] : 0;
+}
+
+int ml_hook_task_count(void) { return tdh_tasks_n; }
+uint32_t ml_hook_task_switches(void) { return tdh_switches; }
+
+const char *ml_hook_task_name(int i)
+{
+    if (i < 0 || i >= tdh_tasks_n) return "?";
+    return (const char *) (uintptr_t) tdh_tasks[i].name;
+}
+
+uint32_t ml_hook_task_entry(int i)
+{
+    return (i >= 0 && i < tdh_tasks_n) ? tdh_tasks[i].entry : 0;
+}
+
+static int tdh_str_plausible(const char *s)
+{
+    uint32_t v = (uint32_t) s;
+    if (v >= 0x00001000u && v < 0x60000000u) return 1;   /* RAM / stolen mem */
+    if (v >= 0xFE000000u && v < 0xFF000000u) return 1;   /* ROM strings */
+    return 0;
+}
+
+static void tdh_copy_name(volatile char *dst, const char *src)
+{
+    int i = 0;
+
+    if (tdh_str_plausible(src))
+    {
+        while (i < TDH_NAME - 1 && src[i])
+        {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    else
+    {
+        dst[i++] = '?';
+    }
+    dst[i] = '\0';
+}
+
+/* Step 66: hooks keyed by task name.  Compared after the address table has
+ * had its chance, so an entry here only ever acts as a fallback. */
+struct ml_named_hook
+{
+    const char *name;
+    thunk       replacement;
+};
+
+extern void ml_gui_main_task(void);
+
+static const struct ml_named_hook ml_named_hooks[] =
+{
+    /* The one override ML cannot do without: without it MENU opens Canon's
+     * menu and every press goes to Canon.  Guarded by the address table
+     * already, and this is what saves the port if the Thumb bit ever differs
+     * again. */
+    { "GuiMainTask", (thunk) ml_gui_main_task },
+};
+
+/* Add the task if its entry point is new.  Called on task switches only, i.e.
+ * a few hundred times a second at most, and the loop is over at most 48
+ * entries compared as 32-bit words. */
+static void tdh_census(struct task *t)
+{
+    uint32_t entry = (uint32_t) t->entry;
+
+    for (int i = 0; i < tdh_tasks_n; i++)
+        if (tdh_tasks[i].entry == entry) return;
+
+    /* A task whose entry this port has already replaced comes back with our
+     * own address in that field, so it would be counted a second time under a
+     * different key.  Nothing to learn from that row. */
+    for (unsigned k = 0; k < sizeof(ml_named_hooks) / sizeof(*ml_named_hooks); k++)
+        if (entry == (uint32_t) ml_named_hooks[k].replacement) return;
+
+    if (tdh_tasks_n >= TDH_MAX) return;
+
+    int i = tdh_tasks_n;
+    tdh_tasks[i].entry = entry;
+    tdh_tasks[i].id    = t->taskId;
+    tdh_tasks[i].prio  = t->run_prio;
+    tdh_copy_name(tdh_tasks[i].name, t->name);
+    tdh_tasks_n = i + 1;
+    ml_hook_hit(HK_NEWTASK);
+}
+
+static int tdh_name_is(const char *a, const char *b)
+{
+    if (!tdh_str_plausible(a) || !b) return 0;
+    while (*a && *a == *b) { a++; b++; }
+    return (*a == '\0' && *b == '\0');
+}
 
 static void tdh_dump(void)
 {
-    boot_log_hex("K seen  ", (unsigned int) tdh_n);
-    boot_log_hex("K match ", (unsigned int) tdh_matches);
-    boot_log_hex("K repl  ", (unsigned int) tdh_replaced);
-    for (int i = 0; i < tdh_n && i < TDH_MAX; i++)
-        boot_log_hex("K entry", (unsigned int) tdh_entries[i]);
+    boot_log_hex("K seen  ", tdh_switches);
+    boot_log_hex("K tasks ", (unsigned int) tdh_tasks_n);
+
+    for (int i = 0; i < tdh_tasks_n && i < TDH_MAX; i++)
+    {
+        char tmp[64];
+        int n = 0;
+        static const char hx[] = "0123456789ABCDEF";
+
+        tmp[n++] = 'K'; tmp[n++] = ' '; tmp[n++] = 't'; tmp[n++] = ' ';
+        for (int k = 0; k < TDH_NAME - 1 && tdh_tasks[i].name[k]; k++)
+            tmp[n++] = tdh_tasks[i].name[k];
+        tmp[n++] = ' ';
+        tmp[n++] = 'i'; tmp[n++] = 'd'; tmp[n++] = ' ';
+        for (int s = 28; s >= 0; s -= 4) tmp[n++] = hx[(tdh_tasks[i].id >> s) & 0xF];
+        tmp[n++] = ' ';
+        for (int s = 28; s >= 0; s -= 4) tmp[n++] = hx[(tdh_tasks[i].entry >> s) & 0xF];
+        tmp[n] = '\0';
+        boot_log(tmp);
+    }
+}
+
+/* Called from the parked init task: write the counter block when it moved. */
+void bringup_hooks_dump(void)
+{
+    static uint32_t seen[HK_N];
+    int changed = 0;
+
+    for (int i = 0; i < HK_N; i++)
+    {
+        if (ml_hook_count[i] != seen[i])
+        {
+            seen[i] = ml_hook_count[i];
+            changed = 1;
+        }
+    }
+    if (!changed) return;
+
+    for (int i = 0; i < HK_N; i++)
+        boot_log_hex(ml_hook_label[i], ml_hook_count[i]);
 }
 
 
@@ -146,6 +327,17 @@ my_task_dispatch_hook(
     tskmon_task_dispatch(next_task);
 #endif
 
+    /* Step 66: the census runs before any of the gates below, because its
+     * whole point is to see the tasks the gates deliberately ignore.  Two
+     * compares per switch, and a table walk only when a new task appears. */
+    ml_hook_hit(HK_SWITCH);
+
+    if (next_task != tdh_last_task)
+    {
+        tdh_last_task = next_task;
+        tdh_census(next_task);
+    }
+
     /* Step 62: no context is read here any more.
      *
      * The only thing context was needed for was context->pc, and that gate is
@@ -188,19 +380,8 @@ my_task_dispatch_hook(
      * The gate is not needed for correctness.  A task's entry point is only
      * read when the task begins, so replacing it while the task is already
      * running is harmless and idempotent - it takes effect on a restart, which
-     * is exactly when it should.  Comparing against the previous task answers
-     * "a different task is being dispatched" without an address we do not have,
-     * and keeps the cost to one pointer compare per switch. */
-    if (next_task == tdh_last_task)
-        return;
-    tdh_last_task = next_task;
-
+     * is exactly when it should. */
     thunk entry = (thunk) next_task->entry;
-
-    /* Memory only - see tdh_dump().  The GUI task's own entry shows up here if
-     * it is ever dispatched, which is the single fact this trace exists for. */
-    if (tdh_n < TDH_MAX)
-        tdh_entries[tdh_n++] = (uint32_t) entry;
 
     /* Step 62: no qprintf either.  This runs on every context switch and the
      * old version printed a line per switch on the UART. */
@@ -228,10 +409,23 @@ my_task_dispatch_hook(
         if( (orig_code & ~(uintptr_t)1) != (new_code & ~(uintptr_t)1) )
             continue;
 
-        tdh_matches++;
         next_task->entry = mapping->replacement;
-        tdh_replaced++;
-        break;
+        ml_hook_hit(HK_OVERRIDE);
+        return;
+    }
+
+    /* Step 66: the address table found nothing, so ask the task's own name.
+     * Same comparison rule as above - the entry point identifies the task, and
+     * a name cannot pick up a stray Thumb bit.  Only a handful of names are in
+     * this table, so the cost of the string compare is bounded. */
+    for (unsigned k = 0; k < sizeof(ml_named_hooks) / sizeof(*ml_named_hooks); k++)
+    {
+        if (!tdh_name_is(next_task->name, ml_named_hooks[k].name))
+            continue;
+
+        next_task->entry = ml_named_hooks[k].replacement;
+        ml_hook_hit(HK_NAMED);
+        return;
     }
 }
 
@@ -1076,19 +1270,22 @@ static void my_big_init_task()
          * budget before anyone has pressed a key. */
         ml_alive_ticks = tick;
 
-        /* Step 62: write out what the dispatch hook collected, from this task
-         * rather than from the scheduler.  Only when it changed, so a quiet
-         * body does not spend the log on repeats. */
+        /* Step 62/66: write out what the dispatch hook collected, from this
+         * task rather than from the scheduler.  Only when it changed, so a
+         * quiet body does not spend the log on repeats. */
         if (tick >= 2 && (tick & 1) == 0)
         {
-            static int last_n = -1, last_m = -1, last_r = -1;
-            if (tdh_n != last_n || tdh_matches != last_m || tdh_replaced != last_r)
+            static int last_tasks = -1;
+            if (tdh_tasks_n != last_tasks)
             {
-                last_n = tdh_n;
-                last_m = tdh_matches;
-                last_r = tdh_replaced;
+                last_tasks = tdh_tasks_n;
                 tdh_dump();
             }
+            bringup_hooks_dump();
+            extern int bringup_gui_event_dump(void);
+            bringup_gui_event_dump();
+            extern int bringup_prop_dump(void);
+            bringup_prop_dump();
 
             /* Step 64: the button codes the GUI task saw, written from here for
              * the same reason - the hook itself must not touch the card. */

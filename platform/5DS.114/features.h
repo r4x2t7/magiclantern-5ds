@@ -300,6 +300,45 @@
  *   keepalive checks four background pixels and redraws the screen if they
  *   moved. */
 #define CONFIG_BRINGUP_MENU_DEMO
+
+/* Step 66 (2026-12-06, 21:40) - "the hooks, before the camera comes back".
+ *
+ * Three things were still being guessed rather than observed, and all three
+ * are answered by seams the port already owns:
+ *
+ *   the scheduler   task_dispatch_hook ran, but only ever looked for one
+ *                   address.  It now also keeps a census of every task it sees
+ *                   - entry, id, priority, and the task's own name string - so
+ *                   LiveView's task, the EDMAC helpers and the JPEG writers can
+ *                   be named instead of guessed.  The same hook applies
+ *                   replacements by *name* as a fallback to the address table,
+ *                   which is the failure mode this port has hit twice
+ *                   (0xFE12B1F0 vs 0xFE12B1F1).
+ *
+ *   the GUI task    only slot 0 of Canon's seven-entry dispatch table was
+ *                   wrapped, so every non-button event vanished.  Slots 1..6
+ *                   are now counted and their last payload kept; this is what
+ *                   will show whether SetGUIRequestMode - the call menu_open()
+ *                   relies on - actually reaches this body.
+ *
+ *   PropMgr         a RAM ring of the last 32 distinct (property, value) pairs,
+ *                   which is how the open question "does PROP_GUI_STATE move
+ *                   on this body" gets answered without writing a 16 KB log
+ *                   every second and rotating the evidence out of it.
+ *
+ * Everything here is memory-only and runs inside Canon's own tasks: no card
+ * I/O, no allocation, no locks.  The card log is written by ML's parked init
+ * task once every ten seconds. */
+#define CONFIG_BRINGUP_PROP_WATCH
+
+/* Step 66 also settles the LiveView frame pointer, and that one is a
+ * correction rather than an addition: 0xA4BC is the firmware's "DispVCtrl"
+ * block (the ROM's own symbol table says so), and +0x78 is the address the
+ * getter next to the string "CurrentImgAddr" reports.  The step 65 build
+ * hunted for that word by copying 128 KB of SRAM three times; the address was
+ * in the ROM all along.  consts.h now defines the two macros against it, and
+ * bmp.c scores six candidate line lengths against the picture instead of
+ * trusting the 1080p guess that the buffer spacing implies. */
 /* Step 44 result: the scan found exactly ONE 960x540 MARV - the very one we
  * already write (0x034C6100 / bitmap 0x032CBD00) - painted it solid red, and
  * the screen did not change at all.  So there is no "other buffer" to find:

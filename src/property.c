@@ -19,6 +19,7 @@
 #include "dryos.h"
 #include "property.h"
 #include "bmp.h"
+#include "ml-hooks.h"
 
 #ifdef CONFIG_DIGIC_678X
 #include "property_whitelist.h"
@@ -28,6 +29,93 @@ extern struct prop_handler _prop_handlers_start[];
 extern struct prop_handler _prop_handlers_end[];
 
 static void * global_token = NULL;
+
+/* ===== step 66: the property tap =========================================
+ *
+ * Every notification Canon issues passes through global_property_handler
+ * below before it reaches any handler of ours, so this is where a record can
+ * be kept without registering a second slave.  The point is not to implement
+ * anything - it is to answer the questions that have been open for several
+ * steps with a measurement instead of a guess:
+ *
+ *   - does PROP_GUI_STATE actually move on this body, or does it stay 0
+ *     (which is what the erase-key guard in bmp.c depends on)?
+ *   - what does Canon announce around a button press, not only at boot?
+ *
+ * A ring of the last PW_N distinct (property, value) pairs is cheap, survives
+ * the boot flood (which earlier rotated a 16 KB card log out from under the
+ * measurement), and can be dumped on demand.  Like every other hook here it
+ * writes memory only: this runs inside PropMgr, and a card transaction from
+ * there is what once stalled the body.
+ */
+#ifdef CONFIG_BRINGUP_PROP_WATCH
+#define PW_N 32
+
+struct pw_entry
+{
+    uint32_t prop;
+    uint32_t value;
+    uint32_t seq;
+};
+
+static volatile struct pw_entry pw[PW_N];
+static volatile int pw_head;
+static volatile int pw_n;
+static volatile uint32_t pw_total;
+
+void bringup_prop_note(uint32_t property, const void *buf, unsigned len)
+{
+    uint32_t v = 0;
+
+    if (buf)
+    {
+        if (len >= 4)      memcpy(&v, buf, 4);
+        else if (len >= 2) { uint16_t h = 0; memcpy(&h, buf, 2); v = h; }
+        else if (len >= 1) v = *(const uint8_t *) buf;
+    }
+
+    int last = (pw_head + PW_N - 1) % PW_N;
+    if (pw_n > 0 && pw[last].prop == property && pw[last].value == v)
+        return;
+
+    pw[pw_head].prop  = property;
+    pw[pw_head].value = v;
+    pw[pw_head].seq   = ++pw_total;
+    pw_head = (pw_head + 1) % PW_N;
+    if (pw_n < PW_N) pw_n++;
+    ml_hook_hit(HK_PROP);
+}
+
+int bringup_prop_dump(void)
+{
+    extern void boot_log_hex(const char *label, unsigned int v);
+    static uint32_t seen;
+    if (pw_n == 0 || pw_total == seen) return 0;
+    seen = pw_total;
+
+    boot_log_hex("H prop n", (unsigned int) pw_n);
+
+    int first = (pw_head + PW_N - pw_n) % PW_N;
+    for (int i = 0; i < pw_n; i++)
+    {
+        static char lbl[20];
+        static const char hx[] = "0123456789ABCDEF";
+        int e = (first + i) % PW_N;
+        uint32_t p = pw[e].prop;
+
+        /* "H p 8002 0000" - split at the same place the property names use,
+         * so 0x80020000 reads as 8002 0000 and not as one long number. */
+        lbl[0] = 'H'; lbl[1] = ' '; lbl[2] = 'p'; lbl[3] = ' ';
+        for (int k = 0; k < 4; k++) lbl[4 + k] = hx[(p >> (28 - k * 4)) & 0xF];
+        lbl[8] = ' ';
+        for (int k = 0; k < 4; k++) lbl[9 + k] = hx[(p >> (12 - k * 4)) & 0xF];
+        lbl[13] = '\0';
+
+        boot_log_hex(lbl, pw[e].value);
+    }
+    return 1;
+}
+#endif
 
 /* we are building a list of property handlers that can be updated and re-registered */
 static int actual_num_handlers = 0;
@@ -96,6 +184,12 @@ global_property_handler(
      * log is a 16 KB ring - the last read of it was almost entirely
      * "0P prop=0x80020000" with the boot half already rotated out.  Which is
      * why the line that mattered ("T saw", "K entry") could never be seen. */
+#endif
+
+#ifdef CONFIG_BRINGUP_PROP_WATCH
+    /* Step 66: keep the last PW_N changes in a RAM ring instead.  Same
+     * question, no card traffic, and it survives the boot flood. */
+    bringup_prop_note(property, buf, len);
 #endif
 
     for (int entry = 0; entry < actual_num_handlers; entry++)
