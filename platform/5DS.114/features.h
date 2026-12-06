@@ -186,8 +186,13 @@
  * holding the camera reads the number back.  That is a direct measurement
  * instead of an inference, and "I pressed it and the counter did not move" is
  * a definite answer too.
+ *
+ * The job is done and the reading is in the notes (MENU 06, INFO 07, Q 1D,
+ * SET 04/05), so the box is off from step 56: it had no close path by design,
+ * which made every press look like "the panel will not go away", and its text
+ * sat on top of whatever Canon was showing underneath.
  */
-#define CONFIG_BRINGUP_KEY_SHOW
+/* #define CONFIG_BRINGUP_KEY_SHOW */
 
 /* Step 55 (2026-12-06, 19:20) - the first interactive panel.
  *
@@ -200,7 +205,29 @@
  * from a saved copy - the same primitive the toast used.  Nothing is taken from
  * Canon: the ring is sampled, not consumed, so Canon still reacts to the same
  * presses and its own menu can open behind ours.  Interception is a later step;
- * this one proves the loop key -> draw -> present -> erase. */
+ * this one proves the loop key -> draw -> present -> erase.
+ *
+ * Step 56 (2026-12-06, 19:35) - why that panel never appeared, and what changed.
+ *
+ *   "P5 no backup buffer" in the card log.  600x200x4 is 480 KB and this body's
+ *   DryOS malloc pool is ~800 KB in total with 384 KB promised elsewhere, so
+ *   the allocation failed and mp_save() returned 0 before anything was drawn.
+ *   What was on the screen was the step 53 key echo box: permanent by design,
+ *   so Q could not remove it, and sitting right on top of Canon's menu text.
+ *
+ *   The backup now comes from _AllocateMemory(), the larger pool the VRAM
+ *   mirror uses, and asks for the whole screen first (960x540, 2 MB).  A menu
+ *   is a screen, not a card: painting all of it and giving it back on close is
+ *   what stops two UIs from being readable on top of each other.
+ *
+ *   Also fixed: closing restored the pixels but left the glyphs in the indexed
+ *   buffer, which refresh_yuv_from_rgb() converts on every call - so the menu
+ *   text was written straight back.  Closing clears that region first now.
+ *
+ *   And Canon repainting its own menu overwrites our pixels in the surface we
+ *   hold, so re-presenting cannot bring them back; while the menu is open the
+ *   keepalive checks four background pixels and redraws the screen if they
+ *   moved. */
 #define CONFIG_BRINGUP_MENU_DEMO
 /* Step 44 result: the scan found exactly ONE 960x540 MARV - the very one we
  * already write (0x034C6100 / bitmap 0x032CBD00) - painted it solid red, and

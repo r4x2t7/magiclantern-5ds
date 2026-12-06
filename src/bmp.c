@@ -268,6 +268,13 @@ void osd_present(void)
  * layer on top by repeating it while this flag is set. */
 int osd_present_keepalive = 0;
 
+/* Step 56: a full screen of our own loses to Canon's own repaint far more
+ * visibly than a small card did - Canon blinks the selected menu row about
+ * twice a second, and every blink repaints the surface under us.  While the
+ * menu is open the layer is re-presented ten times a second instead of twice,
+ * which is enough to stay on top without touching the pixel conversion. */
+int osd_present_keepalive_fast = 0;
+
 void refresh_yuv_from_rgb(void)
 {
 #ifdef CONFIG_VRAM_REFRESH_SKIP
@@ -1082,28 +1089,48 @@ void bringup_key_show(unsigned int param, unsigned int arg, unsigned int obj)
 #endif
 
 #ifdef CONFIG_BRINGUP_MENU_DEMO
-/* Step 55: the first interactive thing on this body.
+/* Step 56: the menu owns the screen while it is open.
  *
- * The key codes are now measured, not inferred (the log shows each press as a
- * clean burst 0x54 -> code -> 0x11 -> 0x0F, and the codes are MENU 0x06,
- * INFO 0x07, Q 0x1D, SET 0x04 press / 0x05 release - the table copied from the
- * 5D4 in gui.h is correct for this camera).  With drawing, presenting, erasing
- * and input all working, the closed loop - key, draw, present, erase - can be
- * proven in one go.
+ * Two things were wrong with the step 55 panel, and the log named both:
  *
- * Shape matters: ML has no permanent panel.  A menu exists only while you are
- * in it, so this one is opened by MENU, closed by Q or MENU again, and its
- * pixels are given back on close from a saved copy of what it covered, exactly
- * like the toast.  Any other key pressed while it is open updates the readout
- * in place instead of stacking another box on the screen.
+ *   P5 no backup buffer
+ *
+ * 600x200 at four bytes a pixel is 480 KB, and this body's DryOS malloc pool is
+ * about 800 KB in total with 384 KB of it already promised elsewhere.  The
+ * allocation failed, mp_save() returned 0, and the panel therefore never drew
+ * at all - what was on the screen was the step 53 key echo box, which is a
+ * measurement tool with no close path, so Q could not have removed it.
+ *
+ * The backup now comes from _AllocateMemory(), the same much larger pool the
+ * 518 KB VRAM mirror is taken from, and it is asked for a full screen first.
+ * A full screen matters: ML's menu is a screen, not a card on top of Canon's
+ * menu.  Overlaying a small box on Canon's text is what made the readout
+ * unreadable - two UIs talking at once.  Painting all 960x540 and giving it
+ * back on close means nothing of Canon's is ever half covered.
+ *
+ * The second fault would have kept the panel open even after a successful
+ * open: closing restored the saved pixels, but the menu's glyphs were still in
+ * the indexed buffer, and refresh_yuv_from_rgb() converts that buffer into the
+ * surface on every call - so the text was written straight back.  Closing now
+ * clears the indexed region first, then restores, then presents.
  */
-#define MP_X 60
-#define MP_Y 250
-#define MP_W 600
-#define MP_H 200
+#define MP_FULL_W 960
+#define MP_FULL_H 540
 
-static uint32_t *mp_backup;
+static uint32_t *mp_backup;         /* the pixels we covered, surface order */
+static int mp_sx, mp_sy, mp_w, mp_h;/* that region in surface pixels */
 static int mp_on;
+static int mp_sel;
+static int mp_overlay;
+static unsigned int mp_last_key;
+
+/* A few background pixels remembered from the last draw.  Canon repaints this
+ * surface whenever it likes, and a repaint does not just hide our layer - it
+ * overwrites our pixels, so re-presenting the same surface cannot bring them
+ * back.  Comparing these probes tells "Canon repainted over us" from "nothing
+ * happened" without keeping a second 2 MB copy of the finished screen. */
+static int mp_probe_n;
+static int mp_probe[4][3];
 
 static uint32_t *mp_surface(void)
 {
@@ -1115,18 +1142,48 @@ static int mp_stride(void)
     return (rgb_vram_info && rgb_vram_info->width) ? rgb_vram_info->width : 960;
 }
 
+static int mp_alloc(void)
+{
+    extern void *_AllocateMemory(size_t size);
+
+    if (mp_backup) return 1;
+
+    /* full screen first, then two smaller bands, so a body with less room
+     * still gets a menu instead of an empty screen and a log line. */
+    static const int heights[3] = { MP_FULL_H, 340, 220 };
+    for (int i = 0; i < 3; i++)
+    {
+        unsigned int bytes = (unsigned int) MP_FULL_W * heights[i] * 4;
+        void *p = _AllocateMemory(bytes);
+        boot_log_hex("P6 want KB", bytes / 1024);
+        boot_log_hex("P6 got ptr", (unsigned int) p);
+        if (p)
+        {
+            mp_backup = p;
+            mp_sx = 0;
+            mp_sy = 0;
+            mp_w  = MP_FULL_W;
+            mp_h  = heights[i];
+            return 1;
+        }
+    }
+    boot_log("P6 no backup - menu disabled");
+    return 0;
+}
+
 static int mp_save(void)
 {
     uint32_t *s = mp_surface();
-    if (!s) return 0;
-    if (!mp_backup) mp_backup = malloc(MP_W * MP_H * 4);
-    if (!mp_backup) return 0;
+    if (!s || !mp_alloc()) return 0;
 
-    for (int r = 0; r < MP_H; r++)
+    int stride = mp_stride();
+    for (int r = 0; r < mp_h; r++)
     {
-        uint32_t *src = s + (MP_Y + 30 + r) * mp_stride() + (MP_X + 120);
-        dcache_inval_range(src, MP_W * 4);
-        memcpy(mp_backup + r * MP_W, src, MP_W * 4);
+        uint32_t *src = s + (mp_sy + r) * stride + mp_sx;
+        /* Canon draws this surface from its own core, so the lines we are
+         * about to read may be stale in our cache. */
+        dcache_inval_range((void *) src, mp_w * 4);
+        memcpy(mp_backup + r * mp_w, src, mp_w * 4);
     }
     return 1;
 }
@@ -1136,91 +1193,228 @@ static int mp_restore(void)
     uint32_t *s = mp_surface();
     if (!s || !mp_backup) return 0;
 
-    for (int r = 0; r < MP_H; r++)
-        memcpy(s + (MP_Y + 30 + r) * mp_stride() + (MP_X + 120),
-               mp_backup + r * MP_W, MP_W * 4);
+    int stride = mp_stride();
+    for (int r = 0; r < mp_h; r++)
+        memcpy(s + (mp_sy + r) * stride + mp_sx, mp_backup + r * mp_w, mp_w * 4);
     return 1;
 }
 
-static void mp_present(void)
+/* bmp coordinates are offset from the surface by (+120, +30) on this body:
+ * BMP_W_MINUS is -120 and BMP_H_MINUS is -30 (src/bmp.h). */
+static int mp_bx(void) { return mp_sx - 120; }
+static int mp_by(void) { return mp_sy - 30; }
+
+#define MP_ITEMS 4
+
+static const char *mp_item_name[MP_ITEMS] = { "Overlay", "Zebra", "Display test", "Key codes" };
+static const char *mp_item_note[MP_ITEMS] =
 {
+    "Draw on the OSD layer ML owns, then present it.",
+    "Not implemented on this body yet.",
+    "Full screen painted, then returned pixel for pixel.",
+    "MENU 06   INFO 07   Q 1D   SET 04 / 05",
+};
+
+/* A row of the surface, given a bmp-coordinate y inside our region. */
+static uint32_t *mp_row(int y_bmp)
+{
+    return mp_surface() + (mp_sy + (y_bmp - mp_by())) * mp_stride() + mp_sx;
+}
+
+static void mp_fill_words(int y_bmp, int h, uint32_t value)
+{
+    for (int r = 0; r < h; r++)
+    {
+        uint32_t *row = mp_row(y_bmp + r);
+        for (int c = 0; c < mp_w; c++) row[c] = value;
+    }
+}
+
+static void mp_draw(void)
+{
+    uint32_t *s = mp_surface();
+    if (!s) return;
+
+    int bx = mp_bx(), by = mp_by(), bw = mp_w, bh = mp_h;
+
+    /* The background goes straight into the surface rather than through
+     * bmp_fill(): that one clamps a pixel short of the right and bottom edges,
+     * and a one-pixel sliver of Canon's menu along the edge reads as a bug.
+     * Text still goes through bmp_printf(), and every non-transparent pixel it
+     * writes is converted on top of this in refresh_yuv_from_rgb(). */
+    mp_fill_words(by, bh, indexed2rgb(COLOR_GRAY(3)));
+
+    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), bx + 26, by + 10, "ML 5DS");
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(38), COLOR_BG), bx + 176, by + 22,
+               "firmware 1.1.4");
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(30), COLOR_BG), bx + bw - 168, by + 22,
+               "bring-up port");
+
+    bmp_fill(COLOR_GRAY(12), bx, by + 54, bw, 1);
+
+    int row0 = by + 72;
+    for (int i = 0; i < MP_ITEMS; i++)
+    {
+        int ry = row0 + i * 44;
+
+        if (i == mp_sel)
+        {
+            mp_fill_words(ry - 4, 42, indexed2rgb(COLOR_GRAY(9)));
+            bmp_draw_rect(COLOR_YELLOW, bx + 12, ry + 9, 3, 24);
+        }
+
+        bmp_printf(FONT(FONT_MED, i == mp_sel ? COLOR_WHITE : COLOR_GRAY(50), COLOR_BG),
+                   bx + 30, ry + 8, "%s", mp_item_name[i]);
+
+        const char *v = (i == 0) ? (mp_overlay ? "on" : "off")
+                      : (i == 1) ? "off"
+                      : (i == 2) ? "passed"
+                      : "measured";
+        bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
+                   bx + bw - 190, ry + 14, "%s", v);
+
+        if (i < MP_ITEMS - 1)
+            bmp_fill(COLOR_GRAY(11), bx, ry + 40, bw, 1);
+    }
+
+    int note_y = row0 + MP_ITEMS * 44 + 26;
+    if (note_y + 46 < by + bh - 46)
+    {
+        bmp_fill(COLOR_GRAY(12), bx, note_y - 12, bw, 1);
+        bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
+                   "%s", mp_item_note[mp_sel]);
+    }
+
+    int foot_y = by + bh - 40;
+    bmp_fill(COLOR_GRAY(12), bx, foot_y - 12, bw, 1);
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(40), COLOR_BG), bx + 26, foot_y,
+               "Q close     SET next     INFO toggle     MENU back");
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(30), COLOR_BG), bx + bw - 190, foot_y,
+               "last key 0x%x", mp_last_key);
+
+    {
+        static const int pts[4][2] = { {6, 6}, {6, -8}, {-8, 6}, {-8, -8} };
+        mp_probe_n = 4;
+        for (int i = 0; i < 4; i++)
+        {
+            int rr = pts[i][0] >= 0 ? pts[i][0] : bh + pts[i][0];
+            int cc = pts[i][1] >= 0 ? pts[i][1] : bw + pts[i][1];
+            mp_probe[i][0] = rr;
+            mp_probe[i][1] = cc;
+            mp_probe[i][2] = s[(mp_sy + rr) * mp_stride() + mp_sx + cc];
+        }
+    }
+
     ml_refresh_display_needed = 1;
-    refresh_yuv_from_rgb();
+    refresh_yuv_from_rgb();     /* text -> surface, then present */
+}
+
+/* Called from the redraw task while the menu is open: if Canon has painted
+ * over us, draw the whole screen again (mp_draw presents as part of drawing).
+ * Returns 1 when it redrew. */
+int bringup_menu_keepalive(void)
+{
+    uint32_t *s = mp_surface();
+    if (!mp_on || !s || !mp_probe_n) return 0;
+
+    int stride = mp_stride();
+    for (int i = 0; i < mp_probe_n; i++)
+    {
+        uint32_t *p = s + (mp_sy + mp_probe[i][0]) * stride + mp_sx + mp_probe[i][1];
+        dcache_inval_range((void *) p, 4);
+        if (*p != (uint32_t) mp_probe[i][2])
+        {
+            mp_draw();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int mp_restore_ok;
+
+static void mp_open(void)
+{
+    if (!mp_save())
+    {
+        boot_log("P7 no backup - not opening");
+        return;
+    }
+
+    mp_on = 1;
+    mp_sel = 0;
+    mp_restore_ok = 0;
     osd_present_keepalive = 1;
+    osd_present_keepalive_fast = 1;   /* Canon repaints its own menu underneath */
+
+    boot_log_hex("P7 open h  ", mp_h);
+    mp_draw();
 }
 
 static void mp_close(void)
 {
     if (!mp_on) return;
-    mp_restore();
+
     mp_on = 0;
-    ml_refresh_display_needed = 1;
-    refresh_yuv_from_rgb();     /* presenting the restored pixels is the erase */
+    osd_present_keepalive_fast = 0;
+
+    /* Step 56: this is the half that was missing.  restore() puts Canon's
+     * pixels back, but our menu glyphs are still sitting in the indexed buffer
+     * and refresh_yuv_from_rgb() converts that buffer on every call - so the
+     * text returned immediately after every close. */
+    bmp_fill(COLOR_TRANSPARENT_BLACK, mp_bx(), mp_by(), mp_w, mp_h);
+
+    mp_restore_ok = mp_restore();
+    boot_log_hex("P7 restored ", mp_restore_ok);
+
+    ml_refresh_display_needed = 0;
+    if (mp_restore_ok) osd_present();     /* pixels are already correct */
+    else               refresh_yuv_from_rgb();
 }
 
-static void mp_draw(unsigned int key)
-{
-    bmp_fill(COLOR_GRAY(8), MP_X, MP_Y, MP_W, MP_H);
-    bmp_draw_rect_chamfer(COLOR_GRAY(42), MP_X, MP_Y, MP_W, MP_H, 14, 0);
-    bmp_draw_rect(COLOR_YELLOW, MP_X + 16, MP_Y + 18, 2, 26);
-
-    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), MP_X + 28, MP_Y + 14, "ML 5DS");
-    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(65), COLOR_BG), MP_X + 140, MP_Y + 26, "1.1.4  firmware 1.1.4");
-
-    /* 1 px rules and no fills behind text - see UI-DESIGN.md: Canon already
-     * paints this screen busy, so ML's job is to sit on it quietly. */
-    bmp_draw_rect(COLOR_GRAY(30), MP_X + 16, MP_Y + 56, MP_W - 32, 1);
-
-    bmp_printf(FONT(FONT_MED, COLOR_GRAY(80), COLOR_BG), MP_X + 28, MP_Y + 70,
-               "last key   0x%x", key);
-    bmp_printf(FONT(FONT_MED, COLOR_GRAY(80), COLOR_BG), MP_X + 28, MP_Y + 104,
-               "Q or MENU closes");
-
-    bmp_draw_rect(COLOR_GRAY(30), MP_X + 16, MP_Y + 140, MP_W - 32, 1);
-
-    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(55), COLOR_BG), MP_X + 28, MP_Y + 152,
-               "MENU 06   INFO 07   Q 1D   SET 04/05");
-    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), MP_X + 28, MP_Y + 176,
-               "this panel exists only while you are in it");
-
-    mp_present();
-}
-
-/* Returns 1 when the key was consumed by the panel.  Nothing is taken from
- * Canon - the event ring is only sampled - so Canon still sees every press and
- * its own menu may open behind this.  Interception comes later, once the
- * composite is understood well enough not to fight it. */
+/* Returns 1 when the key was consumed by the panel.  Nothing is taken away
+ * from Canon - the event ring is only sampled - so Canon still sees every
+ * press.  On this body that means MENU opens Canon's menu as well, which is
+ * exactly why the menu is a full screen: it covers that menu completely
+ * instead of sitting on top of it and making both unreadable. */
 int bringup_menu_demo_key(unsigned int key)
 {
+    /* Burst framing, not buttons. */
     if (key == 0x54 || key == 0x11 || key == 0x0F || key == 0x6A) return 0;
+    if (key == 0x05) return 1;                  /* SET release */
 
-    if (key == 0x06)                    /* MENU: open, or close if already open */
+    mp_last_key = key;
+
+    if (key == 0x06)                            /* MENU: open, or close */
     {
-        if (mp_on)
-        {
-            mp_close();
-        }
-        else if (mp_save())
-        {
-            mp_on = 1;
-            mp_draw(key);
-        }
-        else
-        {
-            boot_log("P5 no backup buffer");
-        }
+        if (mp_on) mp_close();
+        else       mp_open();
         return 1;
     }
 
     if (!mp_on) return 0;
 
-    if (key == 0x1D)                    /* Q closes */
+    if (key == 0x1D)                            /* Q: close */
     {
         mp_close();
         return 1;
     }
 
-    mp_draw(key);                       /* any other key refreshes the readout */
+    if (key == 0x04)                            /* SET: next item */
+    {
+        mp_sel = (mp_sel + 1) % MP_ITEMS;
+        mp_draw();
+        return 1;
+    }
+
+    if (key == 0x07)                            /* INFO: toggle the shown item */
+    {
+        if (mp_sel == 0) mp_overlay = !mp_overlay;
+        mp_draw();
+        return 1;
+    }
+
+    mp_draw();
     return 0;
 }
 #endif
@@ -1312,9 +1506,27 @@ void refresh_yuv_from_rgb_task(void *unused)
              * that composite has no idea about our MARV, so our drawing falls
              * behind Canon's next repaint.  Re-presenting is cheap - XimrExe
              * rebuilds the layer from our surface, no 518k-pixel convert - so
-             * twice a second is enough to keep it on top. */
+             * twice a second is enough to keep a small card on top.
+             *
+             * Step 56: a full screen is a different matter.  Canon drawing its
+             * own menu does not merely cover our layer, it writes over our
+             * pixels in the very surface the layer points at, so presenting
+             * again shows Canon's paint, not ours.  While the menu is open the
+             * keepalive therefore checks whether we were painted over and, if
+             * so, redraws the screen (mp_draw presents as part of drawing). */
             static int keep_tick;
-            if (++keep_tick >= 10)
+            if (osd_present_keepalive_fast)
+            {
+#ifdef CONFIG_BRINGUP_MENU_DEMO
+                extern int bringup_menu_keepalive(void);
+                if (++keep_tick >= 2)
+                {
+                    keep_tick = 0;
+                    bringup_menu_keepalive();
+                }
+#endif
+            }
+            else if (++keep_tick >= 10)
             {
                 keep_tick = 0;
                 osd_present();

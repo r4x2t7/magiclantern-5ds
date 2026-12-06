@@ -319,6 +319,56 @@ The table had been copied from the 5D4 and was assumed; it is now measured. The
 consume it*: Canon's own handler still receives every event, which is why the
 verification build could watch keys while Canon's menus kept working.
 
+### 3.6 A menu is a screen, not a card: three faults behind "it never opened"
+
+The first interactive build produced a screen that looked like a panel but was
+in fact the step 53 key echo box, and the card log said why before any guessing
+was needed:
+
+    P5 no backup buffer
+
+**The buffer.** 600x200 at four bytes a pixel is 480 KB. The DryOS `malloc`
+pool on this body is about 800 KB in total, with 384 KB of it promised to
+mem.c's own allocator entry, so `malloc` refused; `mp_save()` returned 0 and
+nothing was drawn. The backup now comes from `_AllocateMemory()` — the same
+pool the 518 KB VRAM mirror is taken from, which is the one allocator on this
+body that demonstrably hands out megabytes — and asks for the whole screen
+first (960x540 = 2 MB), falling back to 340 and then 220 rows and logging what
+it got.
+
+**The size.** A 600x200 card on top of Canon's menu means two interfaces talk
+at once and neither is readable, which is exactly what the photograph showed.
+A menu in ML is a screen: it is painted over all 960x540 and given back on
+close. Since the surface is one shared MARV, "given back" has to be literal —
+every pixel of it is saved before the first stroke.
+
+**The erase.** Closing restored the saved pixels, but the menu's glyphs were
+still in the indexed buffer, and `refresh_yuv_from_rgb()` converts that buffer
+into the surface on every call. The text therefore came back immediately after
+every close. Closing now clears the indexed region first, then restores, then
+presents: the indexed buffer is ML's intentions, the copy is Canon's pixels,
+and both have to be reset for the screen to be Canon's again.
+
+**Repaint vs. re-present.** Step 47 assumed the keepalive could hold a layer on
+top by presenting it again. That holds for a small card, and it does not hold
+for a full screen: when Canon draws its own menu it does not merely cover our
+layer, it writes over the very pixels our layer points at, so presenting again
+shows Canon's paint. While the menu is open the keepalive therefore compares
+four background pixels against what the last draw left there, and redraws the
+whole screen when they moved. Ten checks a second, redraw only when needed.
+
+**Colours written two ways.** The background goes into the surface directly
+(`bmp_fill()` clamps one pixel short of the right and bottom edges, and a 1 px
+sliver of Canon's menu along the edge reads as a bug), while text still goes
+through `bmp_printf()` into the indexed buffer and is converted on top. The
+conversion skips transparent pixels, so the two do not fight: the direct fill
+is the floor, the glyphs are laid over it.
+
+**Canon still receives MENU**, because the ring is sampled and not consumed, so
+its own menu opens underneath. That is why the ML screen has to be opaque — and
+it is also the argument for interception later: ML cannot claim a key it does
+not take.
+
 ---
 
 ## 4. Open items
