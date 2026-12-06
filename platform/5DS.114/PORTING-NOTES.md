@@ -586,3 +586,83 @@ two-character tags followed by a payload:
 | `0P` / `0Q` | property notification / handler entry+exit trace |
 | `0H alive` | heartbeat, every 5 s |
 | `P5` / `P6` | display probe / draw test |
+
+## 8. Step 67 - hooks for the next porting wave (camera on charge)
+
+Commit `92bee4d`. Four hook families prepared, all behind the rule "default
+build behaves exactly like the last verified one". The two switches are OFF.
+
+### 8.1 `prop_request_change` - the exposure-control address, found
+
+`CONFIG_PROP_REQUEST_CHANGE` was undefined because its stub was unknown. It is
+now a real address and always present in `stubs.S`:
+
+    THUMB_FN(0xFE465CE2, _prop_request_change)
+
+Evidence, all from the ROM's own text:
+- `0xFE465D12` does `adr r0, 0xFE465F80 @ "pRequestChange"` then calls the
+  DryosDebugMsg assert helper `0xFE54D084`. That code sits in the entry at
+  `0xFE465CE2`, in the same PropertyMgr module as `prop_register_slave`
+  (`0xFE465C12`) and `_prop_cleanup` (`0xFE4661F4`).
+- The signature matches ML's `prop_request_change(property, value, len)`:
+  r0=id, r1=value pointer, r2=len; it allocates len+12, stores r0/r2 in the
+  header with `strd r7,r5,[r4,#4]`, memcpy()s the value in, and posts via
+  `0xFE465A94`.
+- No direct BL caller exists: Canon dispatches it through a function table.
+  The assertion string plus the signature make the address unambiguous.
+
+Enabling it is a two-switch affair. The stub is always linked; the family of
+features that *call* it (`all_features.h`, `shoot.c`, `focus.c`, ...) is only
+compiled when `CONFIG_BRINGUP_PROP_WRITE` is defined, which in turn defines
+`CONFIG_PROP_REQUEST_CHANGE`. Default: neither defined, no property is written.
+
+### 8.2 LV overlays - code present, gate was the task whitelist
+
+`zebra.o`, `histogram.o`, `falsecolor.o`, `vectorscope.o` are all in the
+firmware (cropmarks is included by `zebra.c`, waveform lives there too). What
+kept them dark was never missing code: it was the LV frame pointer (now
+`DispVCtrl+0x78`, step 66) and `livev_hiprio_task` / `livev_loprio_task` not
+being in `ml_task_wanted()`'s `keep[]`.
+
+`get_yuv422buffer()` takes the `CONFIG_DIGIC_678X` branch and returns
+`CACHEABLE(YUV422_LV_BUFFER_DISPLAY_ADDR)` directly, which step 66 wired to
+`*(DISP_VRAM_STRUCT_PTR + 0x78/4)`. So the pointer chain is complete.
+
+`CONFIG_BRINGUP_LV_OVERLAYS` releases the two tasks into `keep[]`. Off by
+default; confirm the pointer on hardware first (menu item 3, LV frame).
+
+### 8.3 Scene predicates, live on the Hooks menu page
+
+Page 5 (Hooks) prints a fifth line:
+
+    state <gui_state>  guimode <CURRENT_GUI_MODE>  disp <DISPLAY_IS_ON>  lv <lv>
+
+The erase-key trigger opens the menu only when `gui_state == GUISTATE_IDLE`.
+If this value never leaves 0 on the body, the guard has to be rebuilt on
+`DISPLAY_IS_ON` / `lv`. All four are read-only and already used elsewhere in
+`bmp.c`, so nothing new is touched.
+
+### 8.4 Button / shutter events - already sufficient
+
+`bringup_menu_key_note()` (step 64) records every GUI button into `pkb_codes[]`
+and dumps it from ML's parked task. Half-shutter is `BGMT_PRESS_HALFSHUTTER =
+0x4e` on this body (same as 5D4/5D3) and is not filtered out, so it is already
+captured. No hook was needed here.
+
+### 8.5 Build verification
+
+All three configurations compile clean with XOR=0:
+- default (both switches off): 293312 B
+- `CONFIG_BRINGUP_PROP_WRITE`: 294080 B
+- `CONFIG_BRINGUP_LV_OVERLAYS`: 293312 B (whitelist is a runtime gate)
+
+MD5 is not stable across rebuilds - the firmware embeds a build timestamp -
+so the check is local-vs-card after deployment, never across builds.
+
+### 8.6 What is deliberately NOT done
+
+- **EDMAC / RAW / MLV / dual ISO / audio**: on every DIGIC 6 reference port
+  (5D4.133, 7D2.112) the EDMAC stubs are commented out / `0x????????`. There
+  is no address to add; this remains the last, hardest block.
+- **No exposure value is changed by this build.** `prop_request_change` is a
+  stub until a switch is explicitly defined and code calls it.
