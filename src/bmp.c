@@ -1166,6 +1166,241 @@ static unsigned int mp_last_key;
 static int mp_probe_n;
 static int mp_probe[4][3];
 
+/* ===== step 65: which buffer is the LiveView frame? ======================
+ *
+ * Every overlay in this tree that needs image pixels - zebra, focus peaking,
+ * histogram, waveform, vectorscope, spotmeter, false colour, magic zoom - came
+ * with the fork and none of it has ever worked, because
+ * YUV422_LV_BUFFER_DISPLAY_ADDR is the literal 0 left behind with the 5D4
+ * numbers: get_yuv422buffer() returns NULL, so there is nothing to read.  The
+ * three fixed buffer addresses in consts.h are guesses of the same vintage.
+ *
+ * The address is not a constant.  DIGIC 6 double-buffers LiveView and keeps
+ * the address of the frame being scanned out in one RAM word, moving it about
+ * thirty times a second.  That word can be named without knowing any address
+ * in advance: copy the low SRAM, copy it again 100 ms later, keep the words
+ * that moved from one 2 KB aligned DRAM address to another, and 100 ms after
+ * that keep the ones that moved back.  Two values alternating is what double
+ * buffering looks like; almost nothing else in that region does it.
+ *
+ * Only reads, and only of memory this port already walks (0x4B80, 0x1C7F0).
+ * Nothing is written to the buffer: a wrong guess must not be able to corrupt
+ * whatever it points at, so the first use of the found pointer is a histogram,
+ * which only reads.
+ */
+#define LVP_WORDS   0x8000u   /* 128 KB of low SRAM, counted in words */
+#define LVP_MAX     24
+
+struct lvp_cand
+{
+    uint32_t addr;            /* where the pointer itself lives */
+    uint32_t a, b;            /* the two buffers it alternates between */
+};
+
+static uint32_t *lvp_snap_a, *lvp_snap_b;
+static struct lvp_cand lvp_c[LVP_MAX];
+static int lvp_n;
+static int lvp_state;         /* 0 idle, 1 between copies, 2 confirm, 3 tracking, 9 gave up */
+static int lvp_wait;
+static int lvp_cooldown;
+static uint32_t lvp_addr;     /* address of the RAM word that holds the pointer */
+static uint32_t lvp_ptr;      /* the buffer currently displayed */
+static uint32_t lvp_size;     /* bytes between the two buffers */
+static int lvp_pitch;         /* bytes per line, from the gap */
+static int lvp_lines;         /* lines per frame, from the gap */
+static int lvp_flips;
+static uint32_t lvp_last;
+
+static int lvp_plausible(uint32_t v)
+{
+    /* A LV frame buffer is large and aligned; the two candidates in consts.h
+     * (0x5F422800, 0x5F817000) are 2 KB aligned, so require that much. */
+    if (v < 0x02000000u || v >= 0x60000000u) return 0;
+    return (v & 0x7FFu) == 0;
+}
+
+static void lvp_step(void)
+{
+    if (!lv)
+    {
+        /* Sampling outside LiveView finds nothing and costs a 128 KB sweep. */
+        return;
+    }
+
+    if (lvp_state == 0)
+    {
+        if (lvp_cooldown) { lvp_cooldown--; return; }
+
+        if (!lvp_snap_a)
+        {
+            extern void *_AllocateMemory(size_t size);
+            lvp_snap_a = _AllocateMemory(LVP_WORDS * 4);
+            lvp_snap_b = _AllocateMemory(LVP_WORDS * 4);
+            if (!lvp_snap_a || !lvp_snap_b)
+            {
+                boot_log("LVsnap no memory");
+                lvp_state = 9;
+                return;
+            }
+            boot_log_hex("LVsnap A  ", (unsigned int) lvp_snap_a);
+        }
+
+        for (uint32_t i = 0; i < LVP_WORDS; i++)
+            lvp_snap_a[i] = *(volatile uint32_t *)(i * 4);
+
+        lvp_wait = 2;         /* about 100 ms at this task's 50 ms tick */
+        lvp_state = 1;
+        return;
+    }
+
+    if (lvp_wait) { lvp_wait--; return; }
+
+    if (lvp_state == 1)
+    {
+        for (uint32_t i = 0; i < LVP_WORDS; i++)
+            lvp_snap_b[i] = *(volatile uint32_t *)(i * 4);
+
+        lvp_n = 0;
+        for (uint32_t i = 0; i < LVP_WORDS; i++)
+        {
+            uint32_t a = lvp_snap_a[i], b = lvp_snap_b[i];
+            if (a == b) continue;
+            if (!lvp_plausible(a) || !lvp_plausible(b)) continue;
+            if (lvp_n >= LVP_MAX) break;
+            lvp_c[lvp_n].addr = i * 4;
+            lvp_c[lvp_n].a = a;
+            lvp_c[lvp_n].b = b;
+            lvp_n++;
+        }
+
+        boot_log_hex("LV moved  ", (unsigned int) lvp_n);
+
+        {
+            extern void _FreeMemory(void *ptr);
+            _FreeMemory(lvp_snap_a);
+            _FreeMemory(lvp_snap_b);
+            lvp_snap_a = lvp_snap_b = NULL;
+        }
+
+        lvp_wait = 2;
+        lvp_state = 2;
+        return;
+    }
+
+    if (lvp_state == 2)
+    {
+        int found = 0;
+
+        for (int k = 0; k < lvp_n; k++)
+        {
+            uint32_t now = *(volatile uint32_t *) lvp_c[k].addr;
+            if (now != lvp_c[k].a) continue;      /* did not move back */
+
+            uint32_t a = lvp_c[k].a, b = lvp_c[k].b;
+            uint32_t d = (a > b) ? (a - b) : (b - a);
+
+            boot_log_hex("LVcand at ", lvp_c[k].addr);
+            boot_log_hex("LVcand buf", a);
+            boot_log_hex("LVcand gap", d);
+
+            /* The gap between two frames is pitch * lines, and the three
+             * buffer addresses inherited from the 5D4 (0x5F422800, 0x5F817000,
+             * 0x5FC0B800) are exactly 0x3F4800 apart - which is 3840 * 1080,
+             * i.e. one 1920x1080 YUV422 frame.  So the likely geometry here is
+             * 1080p, not the 720x480 the old YUV422_LV_PITCH=1024 assumes.
+             * Accept either, and record which one the gap implies. */
+            int pitch = 0, lines = 0;
+
+            if ((d % 3840u) == 0)
+            {
+                pitch = 3840;
+                lines = (int)(d / 3840u);
+            }
+            else if ((d % 1024u) == 0)
+            {
+                pitch = 1024;
+                lines = (int)(d / 1024u);
+            }
+
+            if (!found && pitch && lines >= 240 && lines <= 1200)
+            {
+                found = 1;
+                lvp_addr  = lvp_c[k].addr;
+                lvp_ptr   = a;
+                lvp_size  = d;
+                lvp_pitch = pitch;
+                lvp_lines = lines;
+                lvp_flips = 0;
+                lvp_last  = a;
+                boot_log_hex("LVchose at", lvp_addr);
+                boot_log_hex("LVchose gap", d);
+                boot_log_hex("LVchose wh", (uint32_t)((pitch / 2) << 16) | (uint32_t) lines);
+            }
+        }
+
+        if (found) lvp_state = 3;
+        else
+        {
+            /* Nothing alternated: try once more in about two seconds. */
+            lvp_state = 0;
+            lvp_cooldown = 40;
+        }
+        return;
+    }
+
+    if (lvp_state == 3)
+    {
+        uint32_t now = *(volatile uint32_t *) lvp_addr;
+        if (now != lvp_last)
+        {
+            lvp_last = now;
+            lvp_flips++;
+            if (lvp_plausible(now)) lvp_ptr = now;
+        }
+    }
+}
+
+/* A histogram of what the sensor sees, drawn from the frame the probe found.
+ * This is deliberately the first consumer of the pointer: it only reads, so a
+ * wrong address costs a nonsense picture instead of a corrupted buffer. */
+static void lvp_draw_hist(int x, int y, int w, int h)
+{
+    if (!lvp_ptr || !lvp_pitch || !lvp_lines) return;
+
+    const int pitch = lvp_pitch;
+    const int lines = lvp_lines;
+    const int cols  = pitch / 2;                /* YUYV: one sample per 2 bytes */
+
+    dcache_inval_range((void *) lvp_ptr, (unsigned int) lines * (unsigned int) pitch);
+
+    int bins[32];
+    for (int i = 0; i < 32; i++) bins[i] = 0;
+
+    int dr = lines / 24; if (dr < 1) dr = 1;
+    int dc = cols  / 24; if (dc < 1) dc = 1;
+    const uint8_t *y8 = (const uint8_t *) lvp_ptr;
+    for (int r = 0; r < lines; r += dr)
+        for (int c = 0; c < cols; c += dc)
+            bins[y8[r * pitch + c * 2] >> 3]++;
+
+    int mx = 1;
+    for (int i = 0; i < 32; i++) if (bins[i] > mx) mx = bins[i];
+
+    bmp_fill(COLOR_GRAY(8), x, y, w, h + 14);
+
+    for (int i = 0; i < 32; i++)
+    {
+        int bw = (w - 4) / 32;
+        int bh = bins[i] * h / mx;
+        if (bh < 1) bh = 0;
+        bmp_fill(i < 4 ? COLOR_GRAY(22) : COLOR_GRAY(55),
+                 x + 2 + i * bw, y + 12 + h - bh, bw - 1, bh);
+    }
+
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(40), COLOR_BG), x + 6, y + 1,
+               "LV luma  %dx%d  pitch %d", cols, lines, pitch);
+}
+
 static uint32_t *mp_surface(void)
 {
     return rgb_vram_info ? (uint32_t *) rgb_vram_info->bitmap_data : NULL;
@@ -1308,11 +1543,11 @@ static int mp_by(void) { return mp_sy - 30; }
 
 #define MP_ITEMS 4
 
-static const char *mp_item_name[MP_ITEMS] = { "Overlay", "Zebra", "Display test", "Key codes" };
+static const char *mp_item_name[MP_ITEMS] = { "Overlay", "Zebra", "LV frame", "Key codes" };
 static const char *mp_item_note[MP_ITEMS] =
 {
     "Draw on the OSD layer ML owns, then present it.",
-    "Not implemented on this body yet.",
+    "Needs the LiveView frame - see item 3.",
     "Full screen painted, then returned pixel for pixel.",
     "MENU 06   INFO 07   Q 1D   SET 04 / 05",
 };
@@ -1380,11 +1615,15 @@ static void mp_draw(void)
                    bx + 30, ry + 8, mp_item_name[i]);
 
         const char *v = (i == 0) ? (mp_overlay ? "on" : "off")
-                      : (i == 1) ? "off"
-                      : (i == 2) ? "passed"
+                      : (i == 1) ? (lvp_ptr ? "ready" : "no frame")
+                      : (i == 2) ? (lvp_ptr ? "found" : (lvp_state ? "scan" : "none"))
                       : "measured";
-        bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
-                   bx + bw - 150, ry + 14, v);
+        if (i == 2 && lvp_ptr)
+            bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
+                       bx + bw - 190, ry + 14, "%x", (unsigned int) lvp_ptr);
+        else
+            bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
+                       bx + bw - 150, ry + 14, v);
 
         if (i < MP_ITEMS - 1)
             bmp_fill(COLOR_GRAY(11), bx, ry + 40, bw, 1);
@@ -1394,8 +1633,26 @@ static void mp_draw(void)
     if (note_y + 46 < by + bh - 46)
     {
         bmp_fill(COLOR_GRAY(12), bx, note_y - 12, bw, 1);
-        bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
-                   mp_item_note[mp_sel]);
+
+        if (mp_sel == 2)
+        {
+            if (!lv)
+                bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
+                           "LiveView is off. Turn LV on, then reopen this menu.");
+            else if (!lvp_ptr)
+                bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
+                           "Scanning RAM for the buffer being displayed...");
+            else
+                bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
+                           "%d lines   pitch %d   flips %d",
+                           lvp_lines, lvp_pitch, lvp_flips);
+        }
+        else
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
+                       mp_item_note[mp_sel]);
+
+        if (mp_sel == 2 && lvp_ptr)
+            lvp_draw_hist(bx + 26, by + bh - 132, bw - 52, 56);
     }
 
     int foot_y = by + bh - 40;
@@ -1702,6 +1959,12 @@ void refresh_yuv_from_rgb_task(void *unused)
             bringup_gui_event_sniff();
         }
 #endif
+        /* Step 65: name the buffer LiveView is displaying.  Runs in this task
+         * because it is already allowed and already ticks at 20 Hz, which is
+         * fine for a three-sample sequence 100 ms apart. */
+        if (!ml_shutdown_requested && DISPLAY_IS_ON)
+            lvp_step();
+
         if (ml_refresh_display_needed && !ml_shutdown_requested && DISPLAY_IS_ON)
         {
             refresh_yuv_from_rgb();   /* step 47: draws and then presents */
