@@ -151,15 +151,36 @@ my_task_dispatch_hook(
 #if defined(POSITION_INDEPENDENT)
         mapping->replacement = PIC_RESOLVE(mapping->replacement);
 #endif
+        uintptr_t orig_code = (uintptr_t) mapping->orig;
+        uintptr_t new_code  = (uintptr_t) entry;
         thunk original_entry = mapping->orig;
-        if( original_entry != entry )
+        extern void boot_log_hex(const char *label, unsigned int v);
+
+        /* Step 59: a Thumb function has two representations, with and without
+         * the low bit, and the two sides here do not agree on which one to
+         * store: THUMB_FN() defines gui_main_task as 0xFE12B1F1, while the
+         * entry Canon writes into its task creator may be 0xFE12B1F0.  A
+         * strict comparison therefore never matches, which is why the GUI
+         * task has never actually been overridden on this body - every press
+         * went to Canon, and MENU opened Canon's menu underneath ours.
+         * Comparing the code addresses rather than the pointers matches
+         * either spelling and cannot match the wrong task, because the
+         * address is the identity. */
+        if( (orig_code & ~(uintptr_t)1) != (new_code & ~(uintptr_t)1) )
             continue;
+
+        if( (new_code & 0xFFFFF000u) == 0xFE12B000u )
+        {
+            boot_log_hex("T saw    ", (unsigned int) new_code);
+            boot_log_hex("T want   ", (unsigned int) orig_code);
+        }
 
 /* -- can't call debugmsg from this context */
         qprintf("[****] Replacing task %x with %x\n",
             original_entry,
             mapping->replacement
         );
+        boot_log_hex("T replace", (unsigned int) orig_code);
 
         next_task->entry = mapping->replacement;
         break;

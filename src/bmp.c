@@ -1278,6 +1278,17 @@ static void mp_draw(void)
 
     int bx = mp_bx(), by = mp_by(), bw = mp_w, bh = mp_h;
 
+    /* Step 59: clear our glyphs before painting new ones.
+     *
+     * refresh_yuv_from_rgb() converts the *indexed* buffer into the surface on
+     * every call and only skips pixels that are transparent, so a glyph left
+     * over from the previous frame is drawn again, on top of the new text.
+     * That is exactly what the photograph showed: the note line of the
+     * previous frame ("...pixel for pixel") sitting inside the note line of
+     * this one, which reads as text running off the screen.  The surface is
+     * repainted below anyway; this clears ML's intentions, not Canon's pixels. */
+    bmp_fill(COLOR_TRANSPARENT_BLACK, bx, by, bw, bh);
+
     /* The background goes straight into the surface rather than through
      * bmp_fill(): that one clamps a pixel short of the right and bottom edges,
      * and a one-pixel sliver of Canon's menu along the edge reads as a bug.
@@ -1305,14 +1316,14 @@ static void mp_draw(void)
         }
 
         bmp_printf(FONT(FONT_MED, i == mp_sel ? COLOR_WHITE : COLOR_GRAY(50), COLOR_BG),
-                   bx + 30, ry + 8, "%s", mp_item_name[i]);
+                   bx + 30, ry + 8, mp_item_name[i]);
 
         const char *v = (i == 0) ? (mp_overlay ? "on" : "off")
                       : (i == 1) ? "off"
                       : (i == 2) ? "passed"
                       : "measured";
         bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
-                   bx + bw - 190, ry + 14, "%s", v);
+                   bx + bw - 210, ry + 14, v);
 
         if (i < MP_ITEMS - 1)
             bmp_fill(COLOR_GRAY(11), bx, ry + 40, bw, 1);
@@ -1323,7 +1334,7 @@ static void mp_draw(void)
     {
         bmp_fill(COLOR_GRAY(12), bx, note_y - 12, bw, 1);
         bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
-                   "%s", mp_item_note[mp_sel]);
+                   mp_item_note[mp_sel]);
     }
 
     int foot_y = by + bh - 40;
@@ -1398,6 +1409,7 @@ static void mp_close(void)
 
     mp_on = 0;
     osd_present_keepalive_fast = 0;
+    osd_present_keepalive = 0;      /* nothing of ours is on screen any more */
 
     /* Step 56: this is the half that was missing.  restore() puts Canon's
      * pixels back, but our menu glyphs are still sitting in the indexed buffer
@@ -1422,7 +1434,11 @@ int bringup_menu_demo_key(unsigned int key)
 {
     /* Burst framing, not buttons. */
     if (key == 0x54 || key == 0x11 || key == 0x0F || key == 0x6A) return 0;
-    if (key == 0x05) return 1;                  /* SET release */
+
+    /* Step 59: only swallow the release when the press was swallowed too.
+     * Answering 1 here unconditionally left Canon believing SET was still
+     * held down whenever the menu was closed. */
+    if (key == 0x05) return mp_on;               /* SET release */
 
     mp_last_key = key;
 

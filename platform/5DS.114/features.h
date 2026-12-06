@@ -169,7 +169,29 @@
  * Two seconds of quiet opens a new "group", so presses can be told apart in a
  * log that carries no timestamps.
  */
-#define CONFIG_BRINGUP_GUI_EVENT_SNIFF
+#define CONFIG_BRINGUP_GUI_TASK_TAKEOVER
+
+/* Step 59 (2026-12-06, 20:05) - taking MENU away from Canon, for real.
+ *
+ * Watching the event ring could never work: the event reaches Canon first, so
+ * MENU opened Canon's menu under ours, SET changed a Canon setting, and the
+ * two interfaces fought over the same surface.
+ *
+ * The dispatch table was the missing piece.  gui_main_task (0xFE12B1F0) copies
+ * seven function pointers out of the literal at 0xFE12B5B8, which holds
+ * 0xFE743808; the inherited 5D4 value 0xfe850ba8 is ARM code on this ROM, which
+ * is why the override never survived contact before.  With the right table the
+ * ML task runs the same receive loop as the firmware and swaps entry 0 - the
+ * button handler - for a wrapper that asks ML first and forwards anything the
+ * menu does not claim.
+ *
+ * The task override itself also needed a fix: a Thumb function can be
+ * 0xFE12B1F0 or 0xFE12B1F1 and the two sides here stored different ones, so a
+ * strict comparison never matched and the GUI task had never been replaced at
+ * all.  Comparing code addresses matches either spelling.
+ *
+ * The ring sniffer is retired: the events now arrive through the queue the
+ * firmware itself uses. */
 
 /* Step 58: the per-event trace is off (the six lines per press rotated the log
  * ring and lost the half that mattered), and the first 0x100 bytes of

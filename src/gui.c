@@ -104,6 +104,94 @@ struct gui_main_struct {
 
 extern struct gui_main_struct gui_main_struct;
 
+#ifdef CONFIG_BRINGUP_GUI_TASK_TAKEOVER
+
+/* Step 59: the GUI task, actually taken over this time.
+ *
+ * Every previous step only *watched* Canon's event ring, so both interfaces
+ * reacted to one press: MENU opened Canon's menu underneath ours, SET changed
+ * a Canon setting, Q closed Canon's menu and ours fought over the same pixels.
+ * The two cannot be separated by watching - the event has to be taken.
+ *
+ * Taking it needs the dispatch table gui_main_task uses, and that was the
+ * missing piece: the value inherited from the 5D4 (0xfe850ba8) is ARM code on
+ * this ROM.  gui_main_task itself (0xFE12B1F0) loads its table from the
+ * literal at 0xFE12B5B8, which holds 0xFE743808 - seven pointers, all inside
+ * the same GUI module, the first of them the button handler that looks up
+ * event->param in a table.
+ *
+ * With the table in hand the takeover is small: copy it, swap entry 0 for a
+ * wrapper, and run the same receive loop the firmware runs.  The wrapper asks
+ * ML first and passes anything ML declines to the original handler, so the
+ * shutter, the dials and every key the menu does not claim behave exactly as
+ * before - which is the only way a key can be taken over without a camera
+ * that stops responding.
+ *
+ * ML's own handle_buttons()/handle_other_events() are deliberately not called:
+ * they carry a pile of 5D4 assumptions and this step only needs the menu.  The
+ * wrapper is the whole feature. */
+
+extern void boot_log(const char *msg);
+extern void boot_log_hex(const char *label, unsigned int v);
+
+static void (*gmt_orig_0)(void *);
+
+static void gmt_hook_0(void *ev)
+{
+    struct event *e = (struct event *) ev;
+
+    if (e && e->type == 0)
+    {
+#ifdef CONFIG_BRINGUP_MENU_DEMO
+        extern int bringup_menu_demo_key(unsigned int);
+        /* 1 means ML used it.  0 means nobody claimed it and Canon must. */
+        if (bringup_menu_demo_key(e->param))
+            return;
+#endif
+    }
+
+    if (gmt_orig_0) gmt_orig_0(ev);
+}
+
+void ml_gui_main_task()
+{
+    struct event * event = NULL;
+    void* funcs[GMT_NFUNCS];
+
+    memcpy(funcs, (void*)GMT_FUNCTABLE, 4*GMT_NFUNCS);
+
+    boot_log_hex("G gmt0   ", (unsigned int) funcs[0]);
+    boot_log_hex("G gmt6   ", (unsigned int) funcs[6]);
+    boot_log_hex("G queue  ", (unsigned int) gui_main_struct.msg_queue);
+
+    gmt_orig_0 = (void (*)(void *)) funcs[0];
+    funcs[0] = (void *) gmt_hook_0;
+
+    gui_init_end(); // no params?
+
+    while(1)
+    {
+        msg_queue_receive(gui_main_struct.msg_queue, &event, 0);
+        gui_main_struct.counter--;
+
+        if (event == NULL) {
+            continue;
+        }
+
+        int index = event->type;
+
+        if ((index >= GMT_NFUNCS) || (index < 0)) {
+            continue;
+        }
+
+        void(*f)(struct event *) = funcs[index];
+        if (f != NULL)
+            f(event);
+    }
+}
+
+#else
+
 void ml_gui_main_task()
 {
     struct event * event = NULL;
@@ -169,6 +257,8 @@ void ml_gui_main_task()
             f(event);
     }
 }
+
+#endif
 
 TASK_OVERRIDE( gui_main_task, ml_gui_main_task);
 

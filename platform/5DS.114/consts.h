@@ -54,7 +54,16 @@
 // I can't find any official data. Unofficial say 100k
 #define CANON_SHUTTER_RATING 100000
 
-#define GMT_FUNCTABLE 0xfe850ba8 // from gui_main_task
+/* Step 59: the 5D4 value (0xfe850ba8) is ARM code on this ROM, not a table.
+ * gui_main_task (0xFE12B1F0) loads its dispatch table from the literal
+ * 0xFE12B5B8, which holds 0xFE743808, and copies seven pointers out of it
+ * before it enters the receive loop:
+ *   [0] 0xFE12B53B  buttons (event->param looked up in a table)
+ *   [1] 0xFE12B801  [2] 0xFE12B867  [3] 0xFE12B89B
+ *   [4] 0xFE12B8ED  [5] 0xFE12B8F5  [6] 0xFE12B8FB
+ * All seven live in the same GUI module, which is what a dispatch table
+ * looks like. */
+#define GMT_FUNCTABLE 0xfe743808 // read from [0xFE12B5B8] by gui_main_task
 #define GMT_NFUNCS    0x7        // size of table above
 
 #define LVAE_STRUCT 0x385a8
