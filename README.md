@@ -1,26 +1,114 @@
-Magic Lantern
-=============
+# Magic Lantern for Canon EOS 5Ds — firmware 1.1.4
 
-Magic Lantern (ML) is a software enhancement that offers increased
-functionality to the excellent Canon DSLR cameras.
-  
-It's an open framework, licensed under GPL, for developing extensions to the
-official firmware.
+**English** | [简体中文](README.zh.md) | [Русский](README.ru.md)
 
-Magic Lantern is not a *hack*, or a modified firmware, **it is an
-independent program that runs alongside Canon's own software**. 
-Each time you start your camera, Magic Lantern is loaded from your memory
-card. Our only modification was to enable the ability to run software
-from the memory card.
+A Magic Lantern port for the **Canon EOS 5Ds** (dual DIGIC 6, firmware 1.1.4).
+This fork of [`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)
+contains the 5Ds platform directory (`platform/5DS.114`) plus the boot, GUI and
+display fixes needed to get ML running on that body.
 
-ML is being developed by photo and video enthusiasts, adding
-functionality such as: HDR images and video, timelapse, motion
-detection, focus assist tools, manual audio controls much more.
+> **Status (2026-12-06): the camera boots with ML loaded and ML stays alive.**
+> All 24 feature inits complete, the property system is registered and working,
+> three ML tasks run, and the body takes pictures, plays back and answers its
+> buttons exactly like stock firmware. **There is no ML menu yet** — the GUI,
+> menu and liveview tasks are still disabled — but the display layer has been
+> located on hardware and pixels written into it are visible on the rear screen,
+> so building the UI is now ordinary work rather than an address hunt.
 
-For more details on Magic Lantern please see [http://www.magiclantern.fm/](http://www.magiclantern.fm/)
+Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NOTES.md`](platform/5DS.114/PORTING-NOTES.md)**
 
-There is a sibling repo for our patched version of Qemu that adds support
-for emulating camera ROMs. This allows testing without access to a physical
-camera, and automating tests across a suite of cameras.  
-https://github.com/reticulatedpines/qemu-eos  
-https://github.com/reticulatedpines/qemu-eos/tree/qemu-eos-v4.2.1 (current ML team supported branch)
+---
+
+## What works / what does not
+
+| | |
+|---|---|
+| Boots with `autoexec.bin` on the card | yes |
+| All 24 feature inits (`module`, `fio-ml`, `exmem`, `lens`, `property`, …) | yes |
+| Canon property notifications (PropMgr callbacks) | yes, verified over 60 s |
+| ML tasks `console`, `module`, `debug` | yes |
+| Photo capture, playback, Canon buttons | yes |
+| Card log (`B2.TXT` in the card root) | yes, throttled to 1 write / 250 ms |
+| ML menu / overlays / liveview | not yet |
+| Diagnosis of liveview, zebra, focus peaking | not yet |
+| Large partitions / exFAT | not yet |
+
+## Three faults, three causes
+
+1. **Err 70 at boot** — `platform_post_init()` polled the GUI layer with a
+   hand-rolled CPU spin (`boot_busy_ms`). On this body the pointer is NULL for
+   the first milliseconds, so the loops ran their full ~4 s budget inside
+   Canon's init window and Canon's guard timer fired. The poll is gone; one
+   `msleep(100)` replaces it where the sleep itself needs testing.
+2. **Black screen** — the `PROP_LV_OUTPUT_TYPE` handler in `src/zebra.c` called
+   `redraw()`, i.e. injected a fake key into Canon's GUI queue through
+   `gui_main_struct` / `gui_task_list`. Both were 5D4 values that do not occur
+   anywhere in this ROM, so the first LV output property killed PropMgr.
+   Injection is disabled until the event code and the queue are validated.
+3. **Err 70, second form** — `module_load_task()` did file-size query, a
+   create+write+close and a directory scan at boot, all through ML's FIO hooks,
+   all before Canon had finished starting. **Rule for this port: no SD card I/O
+   during Canon's boot window.** Module scanning now waits 20 s.
+
+## Addresses verified on this body
+
+| Symbol | Address | Evidence |
+|---|---|---|
+| `gui_main_struct` | `0x4B80` | GUI main task `0xFE12B1F0` uses `[r4+0x30]` as `msg_queue`, `[r4+0x0C]` as `counter`; `GUI_Initialize` `0xFE12B2AC` stores `msg_queue_create("GuiMainQueue",0x400)` into `+0x30` |
+| `GUI_Control` | `0xFE12B396` | prints `"GUI_Control(...)"`, tail-calls `0xFE12B188` (event ring at `0x1C7F0`, post `[gui_main_struct+0x30]`) |
+| `_rgb_vram_info` | `0xDB5C` | base `0xDB54` occurs 8× in the ROM, all inside the screen module; runtime read gives a MARV with 960×540 |
+
+Runtime probe at t ≈ 25 s: `rgb_ptr 0x034C6100`, signature `"MARV"`,
+`bitmap_data 0x032CBD00`, 960×540, and `0x034C6100 - 0x032CBD00 = 960*540*4`,
+so the layer is a 960×540 RGBA8888 surface. Painting two raw blocks into it
+shows up on the rear screen and the narrower of the two is exactly the block
+that runs under `x = 120` — the `BMP_W_MINUS -120` / `BMP_H_MINUS -30` crop is
+correct, and **`XimrExe` is not needed for the OSD to update**.
+
+**Do not call** (5D4 leftovers, zero occurrences in this ROM): `gui_task_list
+0xFCFC`, `XIMR_CONTEXT 0x4d1fc`, `XimrExe 0xFE1FD630`, `dialog_redraw
+0xFE4C4C30`.
+
+## Build
+
+ARM toolchain + msys2 on Windows:
+
+```
+export PATH="/c/Users/jw/arm-toolchain/shim:/c/msys64/usr/bin:$PATH"
+cd platform/5DS.114
+make ARM_BINPATH=/c/Users/jw/arm-toolchain/bin build/autoexec.bin
+```
+
+Copy the result to the card root as `autoexec.bin`. Verify that the XOR of every
+byte is 0:
+
+```
+python -c "d=open('build/autoexec.bin','rb').read();x=0
+for b in d: x^=b
+print(len(d), hex(x))"
+```
+
+Bring-up switches (all documented with their evidence) live in
+`platform/5DS.114/features.h`; the summary table is in `PORTING-NOTES.md`.
+
+## Debugging on the card
+
+The build writes an in-RAM boot log and flushes it to `B2.TXT` in the card root
+at most once per 250 ms, starting right after `_mem_init`. Marker tags: `07ok` /
+`07skip` (feature init result), `0TC` / `0TR` (`task_create`), `0MM` (module
+load deferral), `0P` / `0Q` (property notification and handler trace), `0H
+alive` (heartbeat), `P4`/`P5`/`P6` (display probe and draw test).
+
+Note that `FIO_CreateFile()` on this port appends a directory entry instead of
+truncating, so the log code deletes the name in a loop before creating it.
+
+## Links
+
+* Upstream: [`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)
+* Magic Lantern: <https://www.magiclantern.fm/>
+* Original upstream README kept as [`README.upstream.md`](README.upstream.md)
+
+## Licence
+
+GPL, same as Magic Lantern. This is not a hacked firmware — ML is an independent
+program loaded from the card next to Canon's own software.
