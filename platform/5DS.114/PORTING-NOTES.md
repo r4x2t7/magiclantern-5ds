@@ -447,6 +447,11 @@ plain screen coordinate. Two consequences worth remembering:
   from 26 to ~576 and the right-hand "last key" label starts at `bw-190`, so on
   720 px those two overlapped and the foot line had to be shortened, not moved.
 
+**Verified on hardware**, 2026-12-06 20:44 (`screenshots/5ds-menu-first-working-2026-12-06.jpg`):
+the title row, all four items, the selection note and the foot line sit inside the
+panel with margins on every side, and the card log shows `P7 restored = 1` on each
+close — so Q returns Canon's pixels every time.
+
 ---
 
 ## 4. Open items

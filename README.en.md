@@ -7,16 +7,30 @@ This fork of [`reticulatedpines/magiclantern_simplified`](https://github.com/ret
 contains the 5Ds platform directory (`platform/5DS.114`) plus the boot, GUI and
 display fixes needed to get ML running on that body.
 
-> **Status (2026-12-06): the camera boots with ML loaded, ML stays alive, and ML
-> now draws text and a panel on the rear screen.**
+> **Status (2026-12-06): the body boots with ML loaded, ML stays alive, and ML's
+> own menu opens, responds and closes.**
 > All 24 feature inits complete, the property system is registered and working,
 > ML tasks run, and the body takes pictures, plays back and answers its buttons
 > exactly like stock firmware. The full drawing path — indexed buffer →
 > `indexed2rgb()` with alpha → Canon's 960×540 RGBA layer — has now been run on
 > hardware and the pixels appear over the live Canon UI, with no `XimrExe` call.
 > RBF font loading and `bmp_printf` text output are working too.
-> **Menu interaction is not there yet**, but display, fonts and layout have all
-> been verified on the body.
+> **MENU now opens only ML's menu, not Canon's as well**: the GUI main task is
+> replaced, and every event ML does not claim goes to Canon's original handler,
+> so the shutter and the dials behave exactly as before.
+
+![ML's first working interactive menu on the 5Ds rear screen](screenshots/5ds-menu-first-working-2026-12-06.jpg)
+
+*Step 63, 2026-12-06. The first genuinely interactive ML menu, filling the rear
+screen: a title row `ML 5DS` / `firmware 1.1.4` / `bring-up port`, four items
+`Overlay / Zebra / Display test / Key codes` with their values on the right, a
+2 px amber mark and a highlight on the selected row, a note line that follows the
+selection, and at the bottom `SET next   INFO toggle   Q close` with the raw key
+code of the last press at the right (`last key 0x4`). MENU opens it, SET moves,
+Q closes and puts Canon's pixels back one at a time.*
+
+Below is the step 40 HUD and read-only panel, which proved the drawing path
+itself:
 
 ![ML HUD and panel on the 5Ds rear screen](screenshots/5ds-hud-panel-2026-12-06.jpg)
 
@@ -48,11 +62,12 @@ Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NO
 | **HUD + panel layout (first UI)** | **yes, verified on the body** |
 | Photo capture, playback, Canon buttons | yes |
 | Card log (`B2.TXT` in the card root) | yes, throttled to 1 write / 250 ms |
-| Menu interaction (open, page, change values) | not yet — next step |
+| **ML menu: MENU opens / SET moves / INFO toggles / Q closes** | **yes, verified on the body** |
+| Keys claimed by ML do not reach Canon (shutter, dials unchanged) | yes |
 | Diagnosis of liveview, zebra, focus peaking | not yet |
 | Large partitions / exFAT | not yet |
 
-## Three faults, three causes
+## Four faults, four causes
 
 1. **Err 70 at boot** — `platform_post_init()` polled the GUI layer with a
    hand-rolled CPU spin (`boot_busy_ms`). On this body the pointer is NULL for
@@ -68,6 +83,22 @@ Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NO
    create+write+close and a directory scan at boot, all through ML's FIO hooks,
    all before Canon had finished starting. **Rule for this port: no SD card I/O
    during Canon's boot window.** Module scanning now waits 20 s.
+4. **The menu never appeared** — more than a dozen builds between a panel that
+   could be drawn and a menu that answered MENU, because **three duds sat on top
+   of each other** and each one hid the next: the task override table was
+   registered, but the line installing `task_dispatch_hook` was commented out;
+   once installed, the hook's own front gate compared `context->pc` against
+   `task_trampoline`, a 5D4 placeholder address that never matches; and the
+   evidence meant to expose all this (`T saw`) was rotated out of the 16 KB ring
+   by `property.c`'s tens-of-lines-per-second trace. Disassembling Canon's
+   scheduler at `0xFEE9E082` pinned both the address and the layout at once:
+   `ldr r3,[0x46EC]; cbz r3; … blx r3` shows the hook is NULL by default and its
+   arguments are `(context, prev, next)`, and the `add.w r0,r4,#0x50` right after
+   it shows `->context` is at `next+0x50`, i.e. `CONFIG_TASK_STRUCT_V2`. Once the
+   menu did appear there was a fourth trap inside it: only its bottom-right
+   corner was visible, because the layer is 960×540 but **the panel shows a
+   720×480 window of it** at offset (120,30) — `BMP_W_MINUS/BMP_H_MINUS` — while
+   the layout had been written for 960. See `PORTING-NOTES.md` 3.7.
 
 ## Addresses verified on this body
 
