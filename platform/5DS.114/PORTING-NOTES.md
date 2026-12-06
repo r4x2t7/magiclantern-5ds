@@ -198,6 +198,52 @@ Two smaller traps on the way, worth knowing:
   the body drew nothing at all. The bar now has its own switch
   (`CONFIG_BRINGUP_BAR_TEST`).
 
+### 3.3 Presenting is a separate call: `0xFE45CF58`
+
+For a while the port had a correct picture that nobody could see. A card drawn
+into the indexed buffer converted cleanly into `bitmap_data`, the RGBA words were
+still there ten seconds later, Canon never overwrote them — and the screen kept
+showing Canon. Sparse drawings from earlier steps *did* show up, which was the
+clue: those appeared only when Canon happened to redraw for its own reasons.
+
+Reading the screen module at `0xFE45Bxxx..0xFE45D5xx` gives the rule. The OSD
+present routine is a real function at **`0xFE45CF58`**, and it works on the
+globals at `0xDB54`:
+
+| Offset | Symbol | Meaning |
+|---|---|---|
+| +0x08 | `0xDB5C` | source MARV (the layer we paint) |
+| +0x0C | `0xDB60` | presented buffer A |
+| +0x10 | `0xDB64` | presented buffer B |
+| +0x14 | `0xDB68` | which buffer is current |
+| +0x1C | `0xDB70` | pending flag — the routine returns immediately when 0 |
+| +0x48 | `0xDB9C` | one-shot init marker |
+
+```c
+if (!g[7]) return;
+if (!g[0x12]) { /* init once */ g[0x12] = 1; }
+fe29adb6(GFX_CTX, g[5]);      // select the presented vram
+fe268b14(GFX_CTX);            // this body's XimrExe - it rebuilds our layer
+fe594a9e(g[5], 0);            // submit
+g[5] = (g[5] == g[3]) ? g[4] : g[3];   // swap the double buffer
+g[7] = 0;
+```
+
+So writing the surface is only half the job. `src/bmp.c` now has
+`osd_present()`, which cleans the surface out of the D-cache, raises `g[7]` and
+calls **`0xFE45CF59`** (the Thumb-bit form), and `refresh_yuv_from_rgb()` ends
+with it — every ML draw is presented.
+
+Confirmed on hardware: painting the whole surface red and calling the routine
+turned the screen red on the first attempt (step 46), then Canon recomposited its
+own UI a few seconds later, because its composite does not contain our MARV.
+`osd_present_keepalive` in `bmp.c` re-presents from `refresh_yuv_from_rgb_task`
+twice a second while set, which is the cheap way to stay on top: `XimrExe`
+rebuilds the layer from our surface, so no 518k-pixel convert is involved.
+
+The final design should not need the keepalive for long — presenting after every
+Canon-driven redraw (the property handler) is the correct trigger.
+
 ---
 
 ## 4. Open items

@@ -11,6 +11,9 @@
 #include "bmp.h"
 #include "lens.h"
 #include "ml-cbr.h"
+#include "cache-range.h"
+
+extern int _FIO_ReadFile(FILE* stream, void* ptr, size_t count);
 
 #ifndef CONFIG_MODULES_MODEL_SYM
 #error Not defined file name with symbols
@@ -60,7 +63,21 @@ static int module_load_symbols(TCCState *s, char *filename)
         printf("Error loading '%s': File does not exist\n", filename);
         return -1;
     }
-    buf = fio_malloc(size);
+    /* 5DS bring-up: fio_malloc() asks for MEM_DMA, and no allocator on this
+     * body can serve that yet - shoot_malloc, srm_malloc and AllocateMemory all
+     * advertise DMA but report a zero-sized pool because their queries are
+     * stubbed (CONFIG_MEMINFO_STUBS_UNVERIFIED in mem.c).  ML's own pool, the
+     * only one that answers, has no DMA entry at all.
+     *
+     * So the symbol table came back as
+     *
+     *     Error loading 'ML/MODULES/5DS_114.sym': File too large
+     *
+     * on the rear screen, which is a lie: the file is 30 KB and fio_malloc()
+     * simply returned NULL.  Allocate from the normal pool and read the file
+     * straight into it, maintaining the cache around the transfer because
+     * Canon's read is a DMA write into memory the CPU otherwise has cached. */
+    buf = malloc(size);
     if(!buf)
     {
         printf("Error loading '%s': File too large\n", filename);
@@ -71,10 +88,12 @@ static int module_load_symbols(TCCState *s, char *filename)
     if (!file)
     {
         printf("Error loading '%s': File does not exist\n", filename);
-        fio_free(buf);
+        free(buf);
         return -1;
     }
-    FIO_ReadFile(file, buf, size);
+    dcache_clean_inval_range(buf, size);
+    _FIO_ReadFile(file, buf, size);
+    dcache_clean_inval_range(buf, size);
     FIO_CloseFile(file);
 
     while(pos < size && buf[pos])
@@ -125,7 +144,7 @@ static int module_load_symbols(TCCState *s, char *filename)
         count++;
     }
     
-    fio_free(buf);
+    free(buf);
     return 0;
 }
 

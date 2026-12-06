@@ -186,6 +186,10 @@ void bmp_idle_copy(int direction, int fullsize)
 
 #ifdef FEATURE_VRAM_RGBA
 
+/* The present routine below hands bitmap_data to Canon's engine, which reads
+ * physical memory, so the surface has to be cleaned out of the D-cache. */
+#include "cache-range.h"
+
 /* Boot-time tracing helpers (see init.c); declared here because the guard in
  * refresh_yuv_from_rgb() below needs them before bmp_init's own copies. */
 extern void boot_log(const char *msg);
@@ -196,6 +200,72 @@ extern void boot_log_hex(const char *label, unsigned int v);
 // but this struct is not yet determined for 200D
 extern int XimrExe(void *);
 extern struct semaphore *winsys_sem;
+
+/* Step 47 (2026-12-06, 18:25) - "draw, then present".
+ *
+ * Step 46 painted the whole surface red, raised the pending flag and called
+ * 0xFE45CF58 by hand, and the screen turned red on the first try.  So writing
+ * pixels into bitmap_data is only half the job: the layer has to be handed to
+ * the display engine explicitly.
+ *
+ * The routine, read out of the ROM at 0xFE45CF58, is
+ *
+ *     if (!g[7]) return;                    g = 0xDB54, +0x1C = pending
+ *     if (!g[0x12]) { init once; g[0x12] = 1; }      +0x48 = init done
+ *     fe29adb6(GFX_CTX, g[5]);               select the presented vram
+ *     fe268b14(GFX_CTX);                     this body's XimrExe - it is what
+ *                                            composites our MARV layer
+ *     fe594a9e(g[5], 0);                     submit
+ *     g[5] = (g[5] == g[3]) ? g[4] : g[3];   swap the double buffer
+ *     g[7] = 0;
+ *
+ * So every caller owes the same three things: get the surface out of the
+ * D-cache (the engine reads physical memory, not our cache lines), raise
+ * g[7], and call the routine.  That is this function.  Presenting is now part
+ * of refresh_yuv_from_rgb(), i.e. of every draw ML makes, instead of a
+ * boot-time experiment - which is the whole rule the port was missing.
+ */
+void osd_present(void)
+{
+    extern struct MARV * _rgb_vram_info;
+    volatile unsigned int *g = (volatile unsigned int *) 0xDB54;
+    volatile struct MARV *m = _rgb_vram_info;
+
+    /* Canon repoints this global when it switches GUI layer, so read it live
+     * rather than trusting the copy in rgb_vram_info. */
+    if (!m || m->signature != 0x5652414D) return;
+
+    dcache_clean_inval_range((void *) m->bitmap_data, 960 * 540 * 4);
+
+    unsigned int pend = g[7];
+    unsigned int cur  = g[5];
+
+    g[7] = 1;
+
+    typedef void (*present_fn)(void);
+    ((present_fn) 0xFE45CF59)();          /* 0xFE45CF58 plus the Thumb bit */
+
+    /* This can run a few times a second, so the trace is short on purpose -
+     * it is there to prove the routine consumed the request (g[7] back to 0)
+     * and swapped the buffer (g[5] flips), not to narrate every frame. */
+    static int logged;
+    if (logged < 16)
+    {
+        logged++;
+        boot_log_hex("P3 pend was", pend);
+        boot_log_hex("P3 cur  was", cur);
+        boot_log_hex("P3 pend aft", g[7]);
+        boot_log_hex("P3 cur  aft", g[5]);
+    }
+}
+
+/* Step 47: Canon recomposes its own layers whenever it likes, and that
+ * composite does not contain our MARV - which is why the red from step 46 was
+ * gone a few seconds later.  Re-presenting is cheap (no 518k-pixel convert,
+ * just XimrExe + submit of a small layer), so the redraw task can hold the
+ * layer on top by repeating it while this flag is set. */
+int osd_present_keepalive = 0;
+
 void refresh_yuv_from_rgb(void)
 {
 #ifdef CONFIG_VRAM_REFRESH_SKIP
@@ -224,6 +294,30 @@ void refresh_yuv_from_rgb(void)
      * boot-time wait is needed at all. */
     if (rgb_vram_info == NULL)
         rgb_vram_preinit();
+
+    /* Step 44: follow Canon's choice of surface.
+     *
+     * rgb_vram_info was cached the first time it was non-NULL and never looked
+     * at again.  0xDB5C is a *pointer variable in Canon RAM*, and Canon reuses
+     * it for whatever GUI layer is current - opening a menu, changing display
+     * mode or coming out of liveview all repoint it.  A cached copy therefore
+     * turns into a write-only buffer nobody composites, which is exactly what
+     * the step 43 log showed: the copy landed (0xFFF0F0F0 -> 0xFF292929), the
+     * value was still there 10 s later, and the screen never changed.
+     *
+     * One pointer compare per refresh, and a log line when it moves. */
+    {
+        extern struct MARV * _rgb_vram_info;
+        struct MARV *cur = _rgb_vram_info;
+
+        if (cur != rgb_vram_info && cur != NULL && cur->signature == 0x5652414D)
+        {
+            rgb_vram_info = cur;
+            boot_log_hex("PR marv new", (unsigned int) cur);
+            boot_log_hex("PR   bmp   ", (unsigned int) cur->bitmap_data);
+            boot_log_hex("PR   wh    ", (cur->width << 16) | cur->height);
+        }
+    }
 
     // get our indexed buffer, convert into our real rgb buffer
     uint8_t *b = bmp_vram_indexed;
@@ -308,10 +402,18 @@ void refresh_yuv_from_rgb(void)
     give_semaphore(winsys_sem);
 #endif
 #endif
+
+    /* Step 47: everything above only writes RAM.  Hand the layer over, or the
+     * pixels stay invisible until Canon happens to present for reasons of its
+     * own - which is exactly what every test between steps 42 and 45 measured:
+     * copy landed, Canon kept it, screen unchanged. */
+#ifndef CONFIG_VRAM_REFRESH_NO_PRESENT
+    osd_present();
+#endif
+
     ml_refresh_display_needed = 0;
 }
 
-#ifdef CONFIG_BRINGUP_VRAM_REFRESH_TEST
 /* Step 35 (2026-12-06) - the end-to-end display test.
  *
  * Steps 33/34 settled the address and the compositor: _rgb_vram_info = 0xDB5C
@@ -340,9 +442,14 @@ void refresh_yuv_from_rgb(void)
  */
 void bringup_refresh_test(void)
 {
+    /* Resolving the MARV is common to every test below; the logs and the bar
+     * are what the switch controls. */
     uint8_t *marv = rgb_vram_preinit();
+#ifdef CONFIG_BRINGUP_VRAM_REFRESH_TEST
     boot_log_hex("P7 preinit ", (unsigned int) marv);
     boot_log_hex("P7 disp_on ", (unsigned int) DISPLAY_IS_ON);
+#endif
+    (void) marv;
 
     if (rgb_vram_info == NULL)
     {
@@ -377,81 +484,417 @@ void bringup_refresh_test(void)
     boot_log("P7 refresh done - bar should be on screen");
 #endif
 
-#ifdef CONFIG_BRINGUP_HUD_DEMO
-    /* Step 37: the first real UI, and the font test at the same time.
+#ifdef CONFIG_BRINGUP_UI_TOAST
+    /* Step 42: a toast, not a panel.
      *
-     * Step 36's text never appeared because ML/FONTS on the card was empty -
-     * this body is CONFIG_NO_BFNT, so _load_fonts() loads RBF files from the
-     * card and fails silently otherwise (P8 large font=0x00000000).  The
-     * fonts are now in ML/FONTS, so this build draws with them.
+     * Steps 40/41 drew an always-on panel, and the screenshots showed why that
+     * is the wrong shape for this body: in shooting mode Canon already uses
+     * every corner, so any permanent ML block sits on top of something (mode
+     * dial "P", AF mode, ISO, quality) and the result reads as a rendering bug
+     * rather than as an overlay.  ML itself does not do this either - its menu
+     * only exists while you are in it, and its messages are short-lived.
      *
-     * The layout is the design rule for the rest of the port:
+     * So the port gets the primitive ML actually needs:
      *
-     *   - no filled highlight bars, no boxes around single values;
-     *   - hierarchy comes from the palette's grey ramp (indexed2rgbLUT has
-     *     levels 38..79), not from colour;
-     *   - 1 px lines and chamfered corners (bmp_draw_rect_chamfer) instead of
-     *     the 2-3 px borders hand-drawn ML UIs use;
-     *   - numbers right-aligned in the mono font, labels left in the sans one;
-     *   - one amber 2 px mark for the selected row, nothing else coloured.
+     *   show a compact card in the middle of the frame  -> t = 20 s
+     *   wipe it back to transparent                     -> t = 25 s
      *
-     * The panel is 300x150 on a 720x480 visible area, i.e. about a fifth of the
-     * screen, and it sits low-left where Canon's shooting screen is empty.
-     * Values are placeholders: this is a layout test, not a data path. */
+     * The card proves text and layout; the wipe proves that ML can also *give
+     * the pixels back*, which nothing has tested yet and which every overlay
+     * depends on.  COLOR_TRANSPARENT_BLACK (index 3) maps to alpha 0, and the
+     * copy in refresh_yuv_from_rgb() leaves the destination alone for those
+     * pixels, so Canon's own drawing shows through again. */
     {
-        struct font *fmed = &font_dynamic[FONT_ID(FONT_MED)];
-        struct font *fsml = &font_dynamic[FONT_ID(FONT_SMALL)];
-        boot_log_hex("P9 med font", (unsigned int) fmed->bitmap);
-        boot_log_hex("P9 sml font", (unsigned int) fsml->bitmap);
+        struct font *flg = &font_dynamic[FONT_ID(FONT_LARGE)];
+        struct font *fmd = &font_dynamic[FONT_ID(FONT_MED)];
+        struct font *fsm = &font_dynamic[FONT_ID(FONT_SMALL)];
+        boot_log_hex("P9 med font", (unsigned int) fmd->bitmap);
 
-        if (!fmed->bitmap || !fsml->bitmap)
+        if (!flg->bitmap || !fmd->bitmap || !fsm->bitmap)
         {
             boot_log("P9 no font bitmap - ML/FONTS still empty");
         }
         else
         {
-            /* HUD: one line, right aligned, a single hairline under it. */
-            bmp_printf(FONT(FONT_MED, COLOR_GRAY(70), COLOR_BG), 430, 2, "ISO");
-            bmp_printf(FONT(FONT_MED, COLOR_WHITE,     COLOR_BG), 470, 2, "100");
-            bmp_printf(FONT(FONT_MED, COLOR_WHITE,     COLOR_BG), 560, 2, "F2.8");
-            bmp_printf(FONT(FONT_MED, COLOR_GRAY(70),  COLOR_BG), 640, 2, "1/250");
-            bmp_draw_rect(COLOR_GRAY(35), 430, 32, 282, 1);
+            /* Step 43: the surface-level probe.  The indexed buffer said the
+             * card was there (24127 px) and the wipe left 0 px behind, yet the
+             * screen stayed bare - so the question is not "did ML draw", it is
+             * "did the copy reach the RGBA surface, and does anything composite
+             * it while Canon is idle".  Log the surface word at the card centre
+             * before and after the copy: if the value changes, the write landed
+             * and only the composite timing is left to explain. */
+            int w = rgb_vram_info->width ? rgb_vram_info->width : 960;
+            uint32_t *rgba = (uint32_t *) rgb_vram_info->bitmap_data;
+            uint32_t before = rgba[270 * w + 480];
 
-            /* Panel: dark grey surface, hairline chamfer, one divider. */
-            bmp_fill(COLOR_GRAY(12), 16, 306, 300, 150);
-            bmp_draw_rect_chamfer(COLOR_GRAY(45), 16, 306, 300, 150, 10, 0);
+            bmp_fill(COLOR_GRAY(10), 180, 198, 360, 84);
+            bmp_draw_rect_chamfer(COLOR_GRAY(45), 180, 198, 360, 84, 12, 0);
+            bmp_draw_rect(COLOR_YELLOW, 188, 210, 2, 40);
 
-            bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), 30, 312, "ML 5DS");
-            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(70), COLOR_BG), 262, 320, "1/3");
-            bmp_draw_rect(COLOR_GRAY(30), 30, 352, 272, 1);
-
-            /* Selected row: 2 px amber mark only. */
-            bmp_draw_rect(COLOR_YELLOW, 24, 360, 2, 26);
-            bmp_printf(FONT(FONT_MED, COLOR_GRAY(70), COLOR_BG), 36, 362, "ISO");
-            bmp_printf(FONT(FONT_MED, COLOR_WHITE,    COLOR_BG), 252, 362, "100");
-
-            bmp_printf(FONT(FONT_MED, COLOR_GRAY(70), COLOR_BG), 36, 394, "Shutter");
-            bmp_printf(FONT(FONT_MED, COLOR_WHITE,    COLOR_BG), 220, 394, "1/250");
-
-            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(55), COLOR_BG), 36, 428, "Q  CLOSE");
+            bmp_printf(FONT(FONT_LARGE, COLOR_WHITE,   COLOR_BG), 202, 208, "ML 5DS");
+            bmp_printf(FONT(FONT_MED,   COLOR_GRAY(70), COLOR_BG), 470, 220, "1.1.4");
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(65), COLOR_BG), 202, 250, "bring-up build");
 
             ml_refresh_display_needed = 1;
             refresh_yuv_from_rgb();
 
             uint8_t *ib = bmp_vram();
-            int white = 0;
-            for (int y = 306; y < 456; y++)
-            {
-                for (int x = 16; x < 316; x++)
-                {
-                    if (ib[x + y * BMPPITCH] == COLOR_WHITE) white++;
-                }
-            }
-            boot_log_hex("P9 white px", white);
-            boot_log("P9 HUD and panel drawn");
+            int painted = 0;
+            for (int y = 198; y < 282; y++)
+                for (int x = 180; x < 540; x++)
+                    if (ib[x + y * BMPPITCH] != COLOR_TRANSPARENT_BLACK) painted++;
+
+            boot_log_hex("P9 toast px ", painted);
+            boot_log_hex("P9 rgba old ", before);
+            boot_log_hex("P9 rgba new ", rgba[270 * w + 480]);
+            boot_log("P9 toast drawn - should be visible in the middle");
         }
     }
 #endif
+}
+
+#ifdef CONFIG_BRINGUP_SURFACE_SCAN
+/* Step 44 - "which surface is the screen actually showing?"
+ *
+ * Step 43's card log is unambiguous and it kills the previous theory:
+ *
+ *     P9 toast px = 0x62F8   <- 25336 px in the indexed buffer
+ *     P9 rgba old = 0xFFF0F0F0
+ *     P9 rgba new = 0xFF292929   <- the copy DID reach the RGBA surface
+ *     PA left px  = 0            <- the wipe worked too
+ *     PA rgba ctr = 0xFF292929   <- and stayed there for ten seconds
+ *
+ * so ML writes, Canon does not fight back, and the screen still shows Canon.
+ * That can only mean the MARV at 0xDB5C is not the one being scanned out at
+ * that moment.  vram.h says the same thing about DIGIC 6 in one line:
+ *
+ *     vram1 / vram2 / back_vram   "we need to write to the other one"
+ *
+ * and the pixel itself proves the mismatch: the surface centre held
+ * 0xFFF0F0F0 (bright) while the screen at that spot is a dark shooting-info
+ * background.
+ *
+ * So: find every MARV in main RAM, paint each one a different solid colour,
+ * and let the screen answer.  Whatever colour shows up names the surface.
+ *
+ *   whole screen turns red      -> rgb_vram_info (the one we already write)
+ *   green / blue / yellow / ... -> that scan hit, i.e. we were one buffer off
+ *   stays as it is              -> nothing scans these out and the composite
+ *                                  really does have to be triggered
+ *
+ * Reads and writes only within 960x540 MARV surfaces, which are display
+ * buffers: painting them is what ML does anyway, and Canon repaints over it.
+ */
+static int marv_plausible(volatile struct MARV *m)
+{
+    unsigned int a = (unsigned int) m;
+    if (a < 0x02000000u || a > 0x08000000u) return 0;
+    if (m->signature != 0x5652414Du) return 0;
+    if ((unsigned int) m->bitmap_data < 0x02000000u) return 0;
+    if ((unsigned int) m->bitmap_data > 0x08000000u) return 0;
+    if (m->width != 960 || m->height != 540) return 0;
+    return 1;
+}
+
+void bringup_surface_scan(void)
+{
+    static int scanned;
+    static volatile struct MARV *found[8];
+    static int n;
+
+    if (!scanned)
+    {
+        scanned = 1;
+
+        /* the two globals Canon keeps next to each other - read both, so the
+         * 0xDB54+8 / 0xDB54+0xC split can be seen directly */
+        volatile unsigned int *g = (volatile unsigned int *) 0xDB5C;
+        boot_log_hex("PS db5cptr", g[0]);
+        boot_log_hex("PS db60ptr", g[1]);
+
+        /* every MARV in the main heap; the range covers the known bitmap
+         * (0x032CBD00) and MARV (0x034C6100) with room on both sides */
+        for (unsigned int a = 0x02800000u; a < 0x03800000u && n < 8; a += 4)
+        {
+            volatile unsigned int v = *(volatile unsigned int *) a;
+            if (v == 0x5652414Du)
+            {
+                volatile struct MARV *m = (volatile struct MARV *) a;
+                if (marv_plausible(m))
+                {
+                    found[n] = m;
+                    n++;
+                    boot_log_hex("PS marv   ", a);
+                    boot_log_hex("PS   bmp  ", (unsigned int) m->bitmap_data);
+                    boot_log_hex("PS   flags", m->flags);
+                }
+            }
+        }
+        boot_log_hex("PS count  ", n);
+    }
+
+    if (n == 0)
+    {
+        boot_log("PS nothing found - no 960x540 MARV in that range");
+        return;
+    }
+
+    /* one colour per surface; 0 is the one refresh_yuv_from_rgb() uses */
+    static const uint32_t colours[8] = {
+        0xffff0000, /* red     */
+        0xff00ff00, /* green   */
+        0xff0000ff, /* blue    */
+        0xffffff00, /* yellow  */
+        0xff00ffff, /* cyan    */
+        0xffff00ff, /* magenta */
+        0xff808080, /* grey    */
+        0xffffffff  /* white   */
+    };
+
+    for (int i = 0; i < n; i++)
+    {
+        volatile uint32_t *p = (volatile uint32_t *) found[i]->bitmap_data;
+        uint32_t c = colours[i];
+        for (int k = 0; k < 960 * 540; k++) p[k] = c;
+        boot_log_hex("PS paint  ", (unsigned int) p);
+        boot_log_hex("PS   col  ", c);
+    }
+    boot_log("PS painted - say which colour the screen shows");
+}
+#endif
+
+#ifdef CONFIG_BRINGUP_MARV_PROBE
+#include "cache-range.h"
+/* Step 45 - stop hunting for a second surface, read this one properly.
+ *
+ * Step 44 found exactly one 960x540 MARV in main RAM (0x034C6100, bitmap
+ * 0x032CBD00, i.e. the one refresh_yuv_from_rgb() already writes), painted the
+ * whole thing 0xFFFF0000 and the screen did not change.  Together with the
+ * step 43 log - copy landed, Canon did not fight back, screen unchanged - the
+ * short version is: this surface is not being read out while Canon idles.
+ *
+ * Two things were never inspected on that struct, and either can produce
+ * exactly this behaviour:
+ *
+ *   opacity_data  struct MARV's third field.  On DIGIC 6 a layer can carry a
+ *                 separate opacity plane; if it is zeroed, every pixel is
+ *                 transparent and bitmap_data is irrelevant.  It has never
+ *                 been printed on this body.
+ *   pmem          the permanent-memory descriptor the display engine reads -
+ *                 possibly the place where the layer is enabled and where the
+ *                 surface that IS scanned out is named.
+ *
+ * The probe prints both (plus the words around 0xDB54, since 0xDB5C was
+ * inferred from base+8 rather than read from code), records what Canon left in
+ * the surface, paints it red, fills the opacity plane with 0xFF if there is
+ * one, flushes the cache and reads the pixel back out of physical memory.
+ *
+ *  screen turns red   -> the layer works, opacity was the missing piece
+ *  screen unchanged   -> not one of these fields; the layer is simply not
+ *                        composited unless Canon itself asks for a redraw
+ */
+void bringup_marv_probe(void)
+{
+    extern struct MARV * _rgb_vram_info;
+    static int dumped;
+
+    if (!dumped)
+    {
+        dumped = 1;
+
+        /* 0xDB5C is base+8 of a long-lived Canon global: the literal 0xDB5C
+         * appears zero times in the ROM, 0xDB54 eight times, so Canon walks
+         * these fields through one base register.  Print the neighbourhood so
+         * "which of these is really rgb_vram_info" is answered by data. */
+        volatile unsigned int *g = (volatile unsigned int *) 0xDB54;
+        boot_log_hex("P1 g+0 ", g[0]);
+        boot_log_hex("P1 g+4 ", g[1]);
+        boot_log_hex("P1 g+8 ", g[2]);   /* 0xDB5C - rgb_vram_info? */
+        boot_log_hex("P1 g+C ", g[3]);   /* 0xDB60 - bmp_vram_info? */
+        boot_log_hex("P1 g+10", g[4]);
+        boot_log_hex("P1 g+14", g[5]);
+        boot_log_hex("P1 g+18", g[6]);
+        boot_log_hex("P1 g+1C", g[7]);
+    }
+
+    volatile struct MARV *m = _rgb_vram_info;
+    if (!m || m->signature != 0x5652414D)
+    {
+        boot_log("P1 no MARV behind db5c");
+        return;
+    }
+
+    boot_log_hex("P1 marv  ", (unsigned int) m);
+    boot_log_hex("P1  bmp  ", (unsigned int) m->bitmap_data);
+    boot_log_hex("P1  opac ", (unsigned int) m->opacity_data);
+    boot_log_hex("P1  flags", m->flags);
+    boot_log_hex("P1  wh   ", (m->width << 16) | m->height);
+    boot_log_hex("P1  pmem ", (unsigned int) m->pmem);
+
+    unsigned int npx = 960 * 540;
+    volatile uint32_t *p = (volatile uint32_t *) m->bitmap_data;
+
+    /* what Canon's own drawing left in the surface */
+    boot_log_hex("P1 px0,0 ", p[0]);
+    boot_log_hex("P1 px ctr", p[270 * 960 + 480]);
+    boot_log_hex("P1 px end", p[npx - 1]);
+
+    /* the display-engine descriptor, if it lives in RAM */
+    {
+        unsigned int pm = (unsigned int) m->pmem;
+        if (pm >= 0x02000000u && pm <= 0x08000000u)
+        {
+            volatile unsigned int *q = (volatile unsigned int *) pm;
+            boot_log_hex("P1 pm+0  ", q[0]);
+            boot_log_hex("P1 pm+4  ", q[1]);
+            boot_log_hex("P1 pm+8  ", q[2]);
+            boot_log_hex("P1 pm+C  ", q[3]);
+            boot_log_hex("P1 pm+10 ", q[4]);
+            boot_log_hex("P1 pm+14 ", q[5]);
+            boot_log_hex("P1 pm+18 ", q[6]);
+            boot_log_hex("P1 pm+1C ", q[7]);
+        }
+        else
+        {
+            boot_log_hex("P1 pm bad", pm);
+        }
+    }
+
+    /* Paint the bitmap red ... */
+    for (unsigned int k = 0; k < npx; k++) p[k] = 0xffff0000u;
+
+    /* ... make the layer opaque if it has its own opacity plane ... */
+    unsigned int op = (unsigned int) m->opacity_data;
+    if (op >= 0x02000000u && op <= 0x08000000u)
+    {
+        volatile unsigned char *o = (volatile unsigned char *) op;
+        boot_log_hex("P1 opac0 ", o[0]);
+        for (unsigned int k = 0; k < npx; k++) o[k] = 0xFF;
+        dcache_clean_inval_range((void *) op, npx);
+        boot_log("P1 opacity plane forced to FF");
+    }
+
+    /* ... push it out of the cache and read it back from memory, so the log
+     * proves the physical surface holds red and not just our cache lines. */
+    dcache_clean_inval_range((void *) m->bitmap_data, npx * 4);
+    boot_log_hex("P1 mem rd", p[270 * 960 + 480]);
+    boot_log("P1 painted red - screen should be red");
+}
+#endif
+
+#ifdef CONFIG_BRINGUP_PRESENT_TEST
+#include "cache-range.h"
+/* Step 46 - call Canon's own "present the OSD" routine.
+ *
+ * Step 45 answered the questions it was built for and opened the real one:
+ *
+ *     opac  = 0x00000000        no separate opacity plane, so that theory dies
+ *     pmem  = 0x034C611C        the struct's own tail, magic "PMEM"
+ *     mem rd= 0xFFFF0000        after clean+invalidate the red is in *memory*
+ *     t=40s px ctr = 0xFFF0F0F0 Canon had painted its UI back into the surface
+ *
+ * So the surface is real, writable and actively used by Canon - and the screen
+ * still shows Canon.  "Writes land" and "pixels are displayed" are two
+ * different steps on this body, and step 46 found the missing one in the ROM.
+ *
+ * At 0xFE45CF58 sits the OSD present routine.  Read it as C:
+ *
+ *     g = (uint32_t *) 0xDB54;              // the display globals
+ *     if (g[7] == 0) return;                // 0xDB70: nothing pending
+ *     ... trace: "GraphicSystemFinish"
+ *     if (g[0x12] == 0) { fe45ce42(); g[0x12] = 1; }
+ *     fe29adb6(GFX_CTX, g[5]);              // 0xDB68: the vram to present
+ *     if (fe268b14(GFX_CTX) == 1)           // <- this is XimrExe on this body
+ *         trace("XimrExe");
+ *     trace("UpdateOSDVram(%#x)", g[5]);
+ *     fe594a9e(g[5], 0);                    // submit it to the display
+ *     g[5] = (g[5] == g[3]) ? g[4] : g[3];  // swap 0xDB60 / 0xDB64
+ *     g[7] = 0;                             // clear pending
+ *
+ * with GFX_CTX = 0x5BB18 (the literal pool holds 0x5BB08 and the code adds 16).
+ * Three things follow, and they match every observation so far:
+ *
+ *   - the surface ML writes (0xDB5C -> MARV -> 0x032CBD00) is the *source*;
+ *     presenting it is a separate call, exactly like XimrExe elsewhere
+ *   - the presented buffers are double buffered (0xDB60 / 0xDB64 alternate),
+ *     which is why a single write can be visible once and then not again
+ *   - presenting is triggered by Canon when its UI goes dirty, not by us, so
+ *     ML's pixels only ever appeared when Canon happened to flush right after
+ *     one of our writes - which is why steps 34/35/40 worked and 42/43/44/45
+ *     did not
+ *
+ * So: paint the surface, set the pending flag, call the routine, and report
+ * what it did to the globals.  If the screen turns red, the missing piece is
+ * found and every later UI just needs draw-then-present.
+ *
+ * Called through 0xFE45CF59 (Thumb bit set) because ROM code is Thumb and the
+ * call goes through a function pointer.
+ */
+void bringup_present_test(void)
+{
+    extern struct MARV * _rgb_vram_info;
+    volatile unsigned int *g = (volatile unsigned int *) 0xDB54;
+
+    boot_log_hex("P2 src marv", g[2]);   /* 0xDB5C */
+    boot_log_hex("P2 vram1  ", g[3]);    /* 0xDB60 */
+    boot_log_hex("P2 vram2  ", g[4]);    /* 0xDB64 */
+    boot_log_hex("P2 current ", g[5]);   /* 0xDB68 */
+    boot_log_hex("P2 pending ", g[7]);   /* 0xDB70 */
+
+    volatile struct MARV *m = _rgb_vram_info;
+    if (!m || m->signature != 0x5652414D)
+    {
+        boot_log("P2 no MARV - present test aborted");
+        return;
+    }
+
+    unsigned int npx = 960 * 540;
+    volatile uint32_t *p = (volatile uint32_t *) m->bitmap_data;
+    for (unsigned int k = 0; k < npx; k++) p[k] = 0xffff0000u;
+    dcache_clean_inval_range((void *) m->bitmap_data, npx * 4);
+
+    /* Tell Canon's display code there is something to present, then present. */
+    g[7] = 1;
+    boot_log("P2 calling fe45cf58 (present)");
+
+    typedef void (*present_fn)(void);
+    ((present_fn) 0xFE45CF59)();
+
+    boot_log_hex("P2 pend aft", g[7]);
+    boot_log_hex("P2 cur aft ", g[5]);
+    boot_log("P2 present returned - screen should be red");
+}
+#endif
+
+#ifdef CONFIG_BRINGUP_UI_TOAST
+/* Step 42, second half: take it back.  If this works, ML can draw and un-draw
+ * at will, which is the whole prerequisite for menu-on-demand UI. */
+void bringup_toast_hide(void)
+{
+    boot_log_hex("PA rgb_ptr ", (unsigned int) rgb_vram_info);
+
+    if (rgb_vram_info == NULL)
+    {
+        boot_log("PA no MARV - nothing to clear");
+        return;
+    }
+
+    bmp_fill(COLOR_TRANSPARENT_BLACK, 180, 198, 360, 84);
+    ml_refresh_display_needed = 1;
+    refresh_yuv_from_rgb();
+
+    uint8_t *ib = bmp_vram();
+    int left = 0;
+    for (int y = 198; y < 282; y++)
+        for (int x = 180; x < 540; x++)
+            if (ib[x + y * BMPPITCH] != COLOR_TRANSPARENT_BLACK) left++;
+
+    int w = rgb_vram_info->width ? rgb_vram_info->width : 960;
+    uint32_t *rgba = (uint32_t *) rgb_vram_info->bitmap_data;
+
+    boot_log_hex("PA left px ", left);
+    boot_log_hex("PA rgba ctr", rgba[270 * w + 480]);
+    boot_log("PA toast cleared - screen should be pure Canon again");
 }
 #endif
 
@@ -479,7 +922,21 @@ void refresh_yuv_from_rgb_task(void *unused)
     {
         if (ml_refresh_display_needed && !ml_shutdown_requested && DISPLAY_IS_ON)
         {
-            refresh_yuv_from_rgb();
+            refresh_yuv_from_rgb();   /* step 47: draws and then presents */
+        }
+        else if (osd_present_keepalive && !ml_shutdown_requested)
+        {
+            /* Step 47: Canon recomposes its own layers on every UI change and
+             * that composite has no idea about our MARV, so our drawing falls
+             * behind Canon's next repaint.  Re-presenting is cheap - XimrExe
+             * rebuilds the layer from our surface, no 518k-pixel convert - so
+             * twice a second is enough to keep it on top. */
+            static int keep_tick;
+            if (++keep_tick >= 10)
+            {
+                keep_tick = 0;
+                osd_present();
+            }
         }
         msleep(50); // max 20 fps refresh
     }

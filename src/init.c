@@ -1081,12 +1081,65 @@ static void my_big_init_task()
 #ifdef CONFIG_BRINGUP_VRAM_REFRESH_TEST
         /* Step 35: the real ML path, by hand.  See bringup_refresh_test() in
          * bmp.c - it paints through bmp_vram(), runs refresh_yuv_from_rgb()
-         * (now with the copy enabled and the 5D4 XimrExe call compiled out)
-         * and reads the RGBA word back. */
-        if (tick == 4)
+         * and reads the RGBA word back.  The call itself lives in the UI_TOAST
+         * block below now, which drives the same function on a schedule. */
+#endif
+#ifdef CONFIG_BRINGUP_UI_TOAST
+        /* Step 42: the toast is only worth having if it can leave again.
+         * One tick is 5 s.  Step 43 repeats the cycle twice - on at t=20 s and
+         * t=40 s, off at t=30 s and t=50 s - because a single 5 s flash said
+         * nothing: the card was drawn and wiped correctly according to both
+         * logs, yet the screen never showed it, which points at *when* Canon
+         * composites the layer rather than at the drawing.  Ten seconds on is
+         * long enough to catch a repaint even if the body is idle. */
+        if (tick == 4 || tick == 8)
         {
             extern void bringup_refresh_test(void);
+            extern int osd_present_keepalive;
+            /* Step 47: raise the flag first, so the 500 ms re-present loop is
+             * already running when the card is drawn - otherwise the first
+             * Canon repaint would win. */
+            osd_present_keepalive = 1;
             bringup_refresh_test();
+        }
+        if (tick == 6 || tick == 10)
+        {
+            extern void bringup_toast_hide(void);
+            extern int osd_present_keepalive;
+            osd_present_keepalive = 0;
+            bringup_toast_hide();
+        }
+#endif
+#ifdef CONFIG_BRINGUP_PRESENT_TEST
+        /* Step 46: paint, then ask Canon's own routine to present the surface.
+         * Twice, 20 s apart, because the presented buffers alternate. */
+        if (tick == 4 || tick == 8)
+        {
+            extern void bringup_present_test(void);
+            bringup_present_test();
+        }
+#endif
+#ifdef CONFIG_BRINGUP_MARV_PROBE
+        /* Step 45: the step 44 scan found only the surface we already write,
+         * so instead of looking for another one, read this one's untouched
+         * fields (opacity_data, pmem) and force the layer opaque.  Painted
+         * twice, 20 s apart, so the second pass also reports whether Canon
+         * put its own pixels back. */
+        if (tick == 4 || tick == 8)
+        {
+            extern void bringup_marv_probe(void);
+            bringup_marv_probe();
+        }
+#endif
+#ifdef CONFIG_BRINGUP_SURFACE_SCAN
+        /* Step 44: paint every MARV a different colour, twice, 20 s apart.
+         * Whatever colour appears names the surface the display really uses;
+         * if nothing appears, no surface is scanned out and the composite has
+         * to be triggered by us - a different job altogether. */
+        if (tick == 4 || tick == 8)
+        {
+            extern void bringup_surface_scan(void);
+            bringup_surface_scan();
         }
 #endif
 #ifdef CONFIG_BRINGUP_VRAM_DRAW_TEST

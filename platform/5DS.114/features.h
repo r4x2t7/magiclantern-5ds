@@ -84,29 +84,128 @@
  *   Err 70 / black               -> font loading itself is unsafe here
  */
 #define CONFIG_BRINGUP_LATE_FONTS
-/* BISECT STEP 37 (2026-12-06, 17:30) - "the first real UI, in the design we keep".
+/* BISECT STEP 42 (2026-12-06, 17:35) - "a toast, not a panel".
  *
- * Step 36 produced no text, and the card said why in three lines:
+ * Steps 40 and 41 put a permanent HUD and a 300x150 panel on the screen, and
+ * the hardware photos showed both attempts losing to Canon's furniture: in
+ * shooting mode every corner is already taken, so a permanent block sits on
+ * the mode dial "P", on AF mode, on ISO, on the quality column - it reads as a
+ * rendering fault, not as an overlay.  ML does not do this either: its menu
+ * exists only while you are inside it, and its messages are short-lived.
  *
- *     04b bfnt_from_card fail     <- ML/FONTS is empty: no BFNT, no RBF
- *     P8 large font=0x00000000    <- so every dynamic font bitmap is NULL
- *     P8 no font bitmap - ...
+ * So what the port needs first is not a layout but the two primitives every
+ * overlay is built from:
  *
- * This body is CONFIG_NO_BFNT, so fonts are card files, and _load_fonts() had
- * never once succeeded.  The 6 RBF files from data/fonts are now in
- * ML/FONTS, so this build draws with them - and the test itself is the layout
- * the rest of the port will use, because the previous hand-drawn ML look is
- * not worth reproducing:
+ *   t = 20 s  show a compact card in the middle of the frame
+ *   t = 25 s  wipe it back to transparent
  *
- *   no filled highlight bars, no boxes around single values;
- *   hierarchy from the palette grey ramp (levels 38..79), not from colour;
- *   1 px hairlines and chamfered corners instead of 2-3 px borders;
- *   numbers right-aligned in mono, labels left in sans;
- *   one 2 px amber mark for the selected row and nothing else coloured;
- *   panel 300x150 on a 720x480 visible area, about a fifth of the screen.
+ * The card proves text and layout.  The wipe proves ML can also *return* the
+ * pixels: COLOR_TRANSPARENT_BLACK (palette index 3) maps to alpha 0 and the
+ * copy in refresh_yuv_from_rgb() leaves the destination untouched for those
+ * pixels, so Canon's own drawing reappears where nothing is drawn.
  *
- * Values are placeholders - this is a layout test, not a data path. */
-#define CONFIG_BRINGUP_HUD_DEMO
+ * Same class of bug as step 38: the block sits in bringup_refresh_test() but
+ * the function is now always compiled, so this switch no longer drags the bar
+ * or the function along with it. */
+/* Step 43 kept the toast and added a surface-level probe.  The card log was
+ * not what I expected - the copy works and Canon does not overwrite it:
+ *
+ *     P9 rgba old = 0xFFF0F0F0   P9 rgba new = 0xFF292929
+ *     PA left px  = 0            PA rgba ctr = 0xFF292929   (10 s later)
+ *
+ * yet the screen showed Canon the whole time.  The surface centre is bright
+ * while the screen at that spot is dark, so the MARV at 0xDB5C is not the one
+ * being scanned out.  vram.h says DIGIC 6 keeps vram1 / vram2 / back_vram and
+ * that "we need to write to the other one".
+ *
+ * Step 44 therefore hunts the surfaces instead of the drawing: scan main RAM
+ * for "MARV" signatures, paint each 960x540 hit a different solid colour, and
+ * read the answer off the screen. */
+/* #define CONFIG_BRINGUP_UI_TOAST */
+/* Step 47 (2026-12-06, 18:25) - the toast again, now that it can present.
+ *
+ * Steps 42-45 drew a correct card and the screen never showed it: the indexed
+ * buffer held 25336 px, the RGBA surface still held our colour ten seconds
+ * later, and the display stayed bare.  Step 46 explained why (no present call)
+ * and step 47 made presenting part of refresh_yuv_from_rgb().
+ *
+ * So this build runs the original toast schedule with nothing else changed:
+ *
+ *   t = 20 s  card drawn, the refresh presents it, and the redraw task
+ *             re-presents it every 500 ms for the next 10 s
+ *   t = 30 s  card wiped to COLOR_TRANSPARENT_BLACK (alpha 0), refresh
+ *             presents, keepalive off - Canon's own UI has to come back
+ *
+ *   card visible, gone at 30 s  -> draw, erase and present all work; the UI
+ *                                  only has to be redrawn when Canon
+ *                                  recomposites, i.e. from the property handler
+ *   card never visible          -> present works only for a fully opaque
+ *                                  surface; then the layer's alpha is next
+ *   card visible but stale      -> Canon composites into the buffer we hold,
+ *                                  and the answer is to present after every
+ *                                  Canon redraw instead of on a timer
+ */
+#define CONFIG_BRINGUP_UI_TOAST
+/* Step 44 result: the scan found exactly ONE 960x540 MARV - the very one we
+ * already write (0x034C6100 / bitmap 0x032CBD00) - painted it solid red, and
+ * the screen did not change at all.  So there is no "other buffer" to find:
+ * whatever the display is showing, it is not being read out of this surface
+ * while Canon idles.
+ *
+ * Step 45 stops looking for a second surface and reads the fields of this one
+ * that were never inspected.  struct MARV (src/vram.h) is
+ *
+ *     signature, bitmap_data, opacity_data, flags, width, height, pmem
+ *
+ * and opacity_data was never even printed.  For DIGIC 6 that field decides
+ * whether the layer contributes to the composite at all: with a separate
+ * opacity plane present and zeroed, every pixel is transparent no matter what
+ * bitmap_data holds - which is exactly "we wrote, Canon kept it, screen showed
+ * nothing".  pmem is the permanent-memory descriptor the display engine reads,
+ * so its first words are worth having too.
+ *
+ * The probe also dumps the four words around 0xDB54, because 0xDB5C is base+8
+ * and was inferred, not verified: the literal 0xDB5C occurs zero times in the
+ * ROM while 0xDB54 occurs eight times, so Canon reaches these fields through
+ * one base register and the neighbours tell us whether our reading is right. */
+/* #define CONFIG_BRINGUP_MARV_PROBE */
+
+/* Step 46 - the missing step is a separate "present" call, found in the ROM.
+ *
+ * Step 45's answers: opacity_data is NULL (no separate opacity plane, theory
+ * dead), pmem points at the struct's own tail (magic "PMEM"), the red really is
+ * in physical memory after clean+invalidate, and by t=40 s Canon had painted
+ * its UI back over our red - so the surface is live and Canon writes it, while
+ * the screen still shows Canon.
+ *
+ * Reading the display module at 0xFE45Bxxx..0xFE45D5xx explains all of it:
+ * 0xFE45CF58 is the OSD present routine, and it uses the globals at
+ * 0xDB54 as
+ *
+ *     +0x08 source MARV (0xDB5C, our 0x034C6100 / 0x032CBD00)
+ *     +0x0C presented buffer A (0xDB60)
+ *     +0x10 presented buffer B (0xDB64)
+ *     +0x14 which one is current (0xDB68) - A and B alternate after each
+ *     +0x1C pending flag (0xDB70) - returns immediately when zero
+ *           and calls, in order: fe29adb6(ctx, vram), fe268b14(ctx) which is
+ *           this body's XimrExe, then fe594a9e(vram, 0) to submit.
+ *
+ * That is why sparse drawings appeared in steps 34/35/40 and full-screen paint
+ * did nothing in 42-45: presenting is a separate call, triggered by Canon when
+ * its own UI goes dirty, never by writing the surface.  Step 46 paints, sets
+ * the pending flag and calls 0xFE45CF58 directly.
+ *
+ *   screen turns red -> draw-then-present is the whole rule; the UI just has
+ *                       to call this after every refresh
+ *   screen unchanged -> the routine needs a Canon-side lock/context we cannot
+ *                       satisfy from a task; then hook its callers instead
+ */
+/* Step 46 RESULT (2026-12-06, 18:20): the screen turned red.  Presenting is a
+ * separate call, and 0xFE45CF58 does not need anything from the caller beyond
+ * a clean surface and the pending flag.  The test's job is done and it is off;
+ * step 47 moved the call into refresh_yuv_from_rgb() itself (osd_present()),
+ * so every ML draw now ends with a present. */
+/* #define CONFIG_BRINGUP_PRESENT_TEST */
 
 /* The two Canon calls that describe the AllocateMemory pool are wrong here,
  * both inherited from the 5D4 stub table:

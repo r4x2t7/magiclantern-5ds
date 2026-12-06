@@ -3,6 +3,7 @@
 #include "bmp.h"
 #include "beep.h"
 #include "rbf_font.h"
+#include "cache-range.h"
 
 extern uint32_t ml_refresh_display_needed;
 
@@ -189,21 +190,6 @@ static inline char* FAST rbf_font_char(font* f, int ch)
     return 0;
 }
 //-------------------------------------------------------------------
-/* ARMv7 data-cache maintenance by MVA: mcr p15,0,<addr>,c7,c14,1 is
- * "clean and invalidate by MVA".  Needed whenever a Canon DMA read fills a
- * cacheable buffer - without it the CPU keeps hitting lines that hold the
- * data from before the transfer. */
-static void dcache_clean_inval_range(void *addr, unsigned int len)
-{
-    unsigned int a = (unsigned int) addr & ~31u;
-    unsigned int end = (unsigned int) addr + len;
-
-    for (; a < end; a += 32)
-        asm volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(a) : "memory");
-
-    asm volatile("dsb" ::: "memory");
-    asm volatile("isb" ::: "memory");
-}
 
 // Read data from SD file using uncached buffer and copy to cached
 // font memory
