@@ -905,14 +905,17 @@ void boot_log_hex(const char *label, unsigned int v)
 static void ovl_dump(void)
 {
     extern void bringup_overlay_gates(uint32_t *g);
-    uint32_t g[40];
+    uint32_t g[52];
     bringup_overlay_gates(g);
 
-    /* Step 74: eight more slots log the LV frame addresses themselves, so one
-     * card read proves whether the overlay is looking at the same buffer the
-     * diagnostic histogram reads - and logs the raw luma gate inputs that the
-     * bring-up bypass is standing in for. */
-    static const char *name[40] = {
+    /* Step 74 logged the LV frame addresses and the luma gate inputs.
+     * Step 75 adds 12 more: the BMP->LV transform / frame geometry that makes
+     * the histogram sample the right pixels, plus a numeric self-check of the
+     * histogram itself (darkest bin, brightest bin, peak bin, total pixels).
+     * On a pure black frame hist_bin0 should dominate and peak=0; on a pure
+     * white frame hist_bin127 should dominate and peak=127.  That is the
+     * numeric counterpart of Canon's "peak at the far left / far right". */
+    static const char *name[52] = {
         "global_draw", "zebra_draw", "lv", "lv_paused",
         "lv_disp_mode", "gui_state", "gui_mode", "display_on",
         "bmp_is_on", "job_ready", "LVApp_dialog", "get_global_draw",
@@ -922,13 +925,16 @@ static void ovl_dump(void)
         "GD_ml_started", "GD_recording", "GD_play_mode", "GD_console",
         "GD_disp_mode0", "GD_idle_ok", "GD_disp_on", "GD_paused_ready",
         "luma_gate", "luma_official", "iso_gain", "lv_frame_raw",
-        "lv_frame_disp", "vram_lv_ptr", "lcd_422_ptr", "fastrefresh_ptr"
+        "lv_frame_disp", "vram_lv_ptr", "lcd_422_ptr", "fastrefresh_ptr",
+        "bm2lv_sx", "bm2lv_sy", "bm2lv_tx", "bm2lv_ty",
+        "lv_pitch", "lv_width", "lv_height", "os_ex",
+        "hist_total", "hist_bin0", "hist_bin127", "hist_peak"
     };
 
     char line[96];
-    char buf[4800];
+    char buf[6200];
     int len = 0;
-    for (int i = 0; i < 40; i++)
+    for (int i = 0; i < 52; i++)
     {
         int n = snprintf(line, sizeof(line), "%s = 0x%08X\n", name[i], g[i]);
         if (n < 0) n = 0;

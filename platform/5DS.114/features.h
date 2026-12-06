@@ -874,3 +874,17 @@
 #define CONFIG_BRINGUP_LV_FRAME_ALIAS
 #define CONFIG_BRINGUP_LUMA_GATE_BYPASS
 #define CONFIG_BRINGUP_DEFER_CONFIG
+
+/* Step 75 (2026-12-07): with the frame pointer fixed the histogram and the
+ * centre percentage DO react to black / white / normal scenes, but the shape
+ * still does not match Canon's own histogram.  Root cause: _update_vram_params()
+ * computes bm2lv with the generic 720x480 identity transform (sx=sy=1024,
+ * tx=ty=0) while lvp_apply_vram() replaces vram_lv with the measured
+ * 1920x1080 / pitch 3840 frame.  BM2LV() mixes the two, so hist_build() only
+ * scanned the top-left ~1/6 of the real frame and spotmeter_step() sampled
+ * (360,240) instead of (960,540).  That is exactly "it moves now but is not
+ * accurate".  CONFIG_BRINGUP_LV_GEOMETRY_SYNC keeps bm2lv and its x LUT in
+ * step with the probed geometry, using the same 2x + (120,30) OSD-window
+ * transform the generic code already uses for 1080p HDMI output.  Kept as an
+ * independent switch so a single card flash can bisect it. */
+#define CONFIG_BRINGUP_LV_GEOMETRY_SYNC

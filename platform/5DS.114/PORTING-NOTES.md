@@ -828,3 +828,102 @@ The three switches in `features.h` are independent
   every DIGIC 6 reference port those stubs are `0x????????`; there is no
   address to add yet.
 
+## 10. Step 75 - why the histogram moved but was still inaccurate (2026-12-07)
+
+### 10.1 What the seven photos actually show
+
+The user photographed the rear LCD in two different modes.  Telling them
+apart is essential:
+
+- **Playback / shooting-info screen** (top bar `22:15 RAW+L AIo 1.7GB`, bottom
+  row `M 85mm f/1.8 1/60 ISO A500 ...`): centre `0%` / `100%` / `20%` with a
+  small square, plus a small **colour RGB histogram at the bottom right**.
+  These are **ML overlays** - `get_global_draw()` returns 1 in PLAY_MODE and
+  ML keeps drawing there.  Canon never prints a centre percentage.  The three
+  values are 0% on a pure black photo, 100% on a pure white photo and 20% on
+  a normal (yellow duck) photo: the data path is **alive after step 74**.
+- **LiveView, M mode** (grid, `SERVO AF`, `START/STOP`): the large box with
+  five vertical grid lines at the top is **Canon's own live histogram**, not
+  ML.  This is the ground truth the user found: pure black puts the peak at
+  the far left, pure white at the far right, a normal scene gives a broad
+  distribution with a few sharp spikes.
+
+So "it changes now, but is not accurate" is a precise description of
+step 74's state: the frozen-frame bug is fixed, the sampling geometry is not.
+
+### 10.2 Root cause - bm2lv and vram_lv disagree
+
+`_update_vram_params()` in `src/vram.c` has no 5DS table entry and falls through
+to the generic 720x480 branch:
+
+    vram_lv.width  = 720;  vram_lv.height = 480;
+    vram_lv.pitch  = 1440;
+    bm2lv.sx = bm2lv.sy = 1024;  bm2lv.tx = bm2lv.ty = 0;
+
+Step 69's `lvp_apply_vram()` (called at the end of `_update_vram_params()` and
+by the LV probe) then installs the measured frame:
+
+    vram_lv.pitch = 3840;  width = 1920;  height = 1080;  vram = 0x7F42xxxx
+
+but nothing recomputed `bm2lv` or its `bm2lv_x_cache`.  `BM2LV(x,y)` mixes
+both:
+
+    BM2LV(x,y) = BM2LV_Y(y) * vram_lv.pitch + (BM2LV_X(x) << 1)
+
+With sx=sy=1024 the 720x480 logical area maps to LV pixels (0..720, 0..480)
+of a 1920x1080 frame - the **top-left ~1/6 of the image** - and the centre
+spotmeter samples LV pixel (360,240) instead of (960,540).  Uniform black and
+white frames still give the right centre percentage by coincidence, which is
+why 0/100 looked correct while the histogram shape did not.
+
+### 10.3 Fix
+
+`CONFIG_BRINGUP_LV_GEOMETRY_SYNC` adds `lvp_sync_bm2lv()` in `src/vram.c`,
+called from `lvp_apply_vram()` so both the probe and every later
+`_update_vram_params()` refresh stay in sync.  It uses the same transform the
+generic code already uses for 1080p HDMI output, derived from the measured
+geometry instead of hardcoded:
+
+    bm2lv.sx = 1024 * width  / 960;   /* 1920 -> 2048 */
+    bm2lv.sy = 1024 * height / 540;   /* 1080 -> 2048 */
+    bm2lv.tx = (120 * sx) >> 10;      /* 240, OSD window (120,30) */
+    bm2lv.ty = ( 30 * sy) >> 10;      /*  60 */
+    vram_update_luts();               /* rebuild bm2lv_x_cache */
+
+`hist_build()`, waveform, vectorscope, false colour, zebra and
+`spotmeter_step()` all read through `BM2LV()` / `vram_lv`, so one fix corrects
+the whole family.  Only the *read* side moves; OSD drawing coordinates are
+BMP-based and unchanged.
+
+### 10.4 OVL.TXT now has 52 slots
+
+Slots 40-51 are new:
+
+    bm2lv_sx / bm2lv_sy / bm2lv_tx / bm2lv_ty
+    lv_pitch / lv_width / lv_height / os_ex
+    hist_total / hist_bin0 / hist_bin127 / hist_peak
+
+Expected healthy values: `bm2lv_sx = bm2lv_sy = 0x800` (2048), `tx = 0xF0`
+(240), `ty = 0x3C` (60), `lv_pitch = 0xF00` (3840), `lv_width = 0x780`
+(1920), `lv_height = 0x438` (1080).  If `bm2lv_sx` is still `0x400` the sync
+did not run.
+
+The four histogram numbers make accuracy measurable without a photograph:
+pure black -> `hist_bin0` close to `hist_total`, `hist_peak = 0`; pure white
+-> `hist_bin127` close to `hist_total`, `hist_peak = 127`.  This is the
+numeric counterpart of Canon's "peak at the far left / far right".
+
+### 10.5 Build and remaining caveats
+
+`autoexec.bin` 320256 B, MD5 `133db1467f1d27813657fca2db02a784`, XOR 0,
+`EXIT=0`.  Contains every step 74 fix plus this one; flashing step 75
+supersedes step 74.
+
+ML's overlay is an **RGB histogram sampled from the YUV display buffer every
+second pixel**; Canon's is a **luminance histogram computed from the sensor /
+JPEG pipeline**.  They will never be pixel-identical even when the geometry is
+perfect.  The target is: correct left/right placement of the black/white
+peaks and a stable centre percentage, not an exact shape match.  If the peaks
+still land in the middle, the next thing to check is the UYVY byte order of
+the 5DS LV buffer (`UYVY_GET_AVG_Y` takes bytes 1 and 3 of each 32-bit word).
+

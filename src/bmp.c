@@ -1311,6 +1311,11 @@ void lvp_apply_vram(void)
      * Canon writes the LV frame through this uncached/alias view; reading it
      * back through the same view is the only thing proven to work here. */
     vram_lv.vram = (void *) lvp_ptr;
+
+    /* Step 75: the coordinate transform must follow the geometry, otherwise
+     * every official overlay samples the wrong part of the frame. */
+    extern void lvp_sync_bm2lv(void);
+    lvp_sync_bm2lv();
 }
 
 /* Step 73: let vram.c refresh the frame pointer without exposing the probe

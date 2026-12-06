@@ -532,6 +532,32 @@ void _update_vram_params()
     #endif
 }
 
+/* Step 75: keep the BMP -> LV transform in step with the probed frame.
+ * _update_vram_params() hardcodes sx=sy=1024 / tx=ty=0 for a 720x480 frame,
+ * but on 5DS the LV buffer is 1920x1080.  BM2LV() combines bm2lv with
+ * vram_lv.pitch, so once lvp_apply_vram() installs the real geometry the two
+ * disagree: hist_build() only visited the top-left corner of the frame and
+ * spotmeter_step() sampled (360,240) instead of the real centre (960,540).
+ * Use the same transform the generic code uses for hdmi_code>=5: 2x scale
+ * plus the (120,30) OSD window offset, derived from the measured dimensions
+ * so a different frame size still works.  vram_update_luts() is static here,
+ * hence this helper lives in vram.c; lvp_apply_vram() calls it both from the
+ * LV probe and from the end of _update_vram_params(). */
+void lvp_sync_bm2lv(void)
+{
+#ifdef CONFIG_BRINGUP_LV_GEOMETRY_SYNC
+    extern int lvp_geometry_ready(void);
+    if (!lvp_geometry_ready()) return;
+    if (vram_lv.width < 960 || vram_lv.height < 540) return;
+
+    bm2lv.sx = 1024 * vram_lv.width  / 960;
+    bm2lv.sy = 1024 * vram_lv.height / 540;
+    bm2lv.tx = (120 * bm2lv.sx) >> 10;
+    bm2lv.ty = ( 30 * bm2lv.sy) >> 10;
+    vram_update_luts();      /* rebuild bm2lv_x_cache for the new sx */
+#endif
+}
+
 
 /*void trans_test()
 {

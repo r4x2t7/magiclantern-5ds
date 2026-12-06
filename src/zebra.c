@@ -43,6 +43,8 @@
 
 #include "imgconv.h"
 #include "falsecolor.h"
+#include "vram.h"
+#include "histogram.h"
 #include "histogram.h"
 
 /* todo: move battery stuff in battery.c */
@@ -4870,6 +4872,32 @@ void bringup_overlay_gates(uint32_t *g)
         g[37] = (uint32_t)(uintptr_t) get_yuv422_vram()->vram;
         g[38] = (uint32_t)(uintptr_t) get_lcd_422_buf();
         g[39] = (uint32_t)(uintptr_t) get_fastrefresh_422_buf();
+    }
+
+    /* Step 75: geometry + histogram self-check.  With the sync active the
+     * expected transform for a 1920x1080 frame is sx=sy=2048, tx=240, ty=60,
+     * pitch=3840, width=1920, height=1080.  If sx/sy are still 0x400 the
+     * overlay is sampling only the top-left corner of the frame - which is
+     * why it started moving after step 74 but never matched the Canon
+     * histogram.  The four histogram numbers make "accurate" measurable:
+     * pure black -> bin0 dominates / peak 0; pure white -> bin127 dominates
+     * / peak 127. */
+    {
+        int peak = 0;
+        for (int i = 1; i < HIST_WIDTH; i++)
+            if (histogram.hist[i] > histogram.hist[peak]) peak = i;
+        g[40] = (uint32_t) bm2lv.sx;
+        g[41] = (uint32_t) bm2lv.sy;
+        g[42] = (uint32_t) bm2lv.tx;
+        g[43] = (uint32_t) bm2lv.ty;
+        g[44] = (uint32_t) vram_lv.pitch;
+        g[45] = (uint32_t) vram_lv.width;
+        g[46] = (uint32_t) vram_lv.height;
+        g[47] = ((uint32_t) os.x_ex << 16) | (uint32_t) os.y_ex;
+        g[48] = histogram.total_px;
+        g[49] = histogram.hist[0];
+        g[50] = histogram.hist[HIST_WIDTH - 1];
+        g[51] = (uint32_t) peak;
     }
 }
 
