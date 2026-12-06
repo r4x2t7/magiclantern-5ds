@@ -47,6 +47,60 @@
 #define CONFIG_VRAM_REFRESH_NO_XIMR
 #define CONFIG_BRINGUP_VRAM_REFRESH_TEST
 
+/* BISECT STEP 36 (2026-12-06, 17:20) - "the bar is on the screen, now the text".
+ *
+ * Step 35's result on the body: the red/white bar drawn through bmp_vram() ->
+ * refresh_yuv_from_rgb() appears exactly where predicted, over an otherwise
+ * untouched Canon UI (screenshots/5ds-rgb-path-2026-12-06.jpg).  The
+ * conversion loop, the alpha path, the channel order and the 720x480 crop are
+ * all confirmed, and redraw_task is live.
+ *
+ * Two things stand between that and a menu: fonts, and then the menu task.
+ *
+ * Fonts first, because a menu without text is a box.  They are card files
+ * (BFNT/RBF) and _load_fonts() only ran when CONFIG_BRINGUP_NO_CARD_EARLY was
+ * off - i.e. never in any build since the card-I/O rule was found.  So the
+ * font path has never once executed on this body and every dynamic font's
+ * bitmap is NULL.
+ *
+ * CONFIG_BRINGUP_LATE_FONTS:  _load_fonts() right after _find_ml_card() at
+ *   t=10 s, with one log line per dynamic font bitmap.  A missing ML/FONTS
+ *   directory on the card then shows up as zeros instead of a blank screen.
+ * CONFIG_BRINGUP_TEXT_TEST:   bmp_printf("ML 5DS 1.1.4") through the same
+ *   refresh path, under the bar, plus a count of white pixels in that band of
+ *   the indexed buffer - the count says whether the glyphs reached the buffer
+ *   even if the screen shows nothing.
+ *
+ *   text on screen, white px > 0 -> fonts and text both work; release the menu
+ *   white px = 0                 -> the font loaded but bmp_puts did not draw
+ *   "no font bitmap"             -> ML/FONTS is not on the card
+ *   Err 70 / black               -> font loading itself is unsafe here
+ */
+#define CONFIG_BRINGUP_LATE_FONTS
+/* BISECT STEP 37 (2026-12-06, 17:30) - "the first real UI, in the design we keep".
+ *
+ * Step 36 produced no text, and the card said why in three lines:
+ *
+ *     04b bfnt_from_card fail     <- ML/FONTS is empty: no BFNT, no RBF
+ *     P8 large font=0x00000000    <- so every dynamic font bitmap is NULL
+ *     P8 no font bitmap - ...
+ *
+ * This body is CONFIG_NO_BFNT, so fonts are card files, and _load_fonts() had
+ * never once succeeded.  The 6 RBF files from data/fonts are now in
+ * ML/FONTS, so this build draws with them - and the test itself is the layout
+ * the rest of the port will use, because the previous hand-drawn ML look is
+ * not worth reproducing:
+ *
+ *   no filled highlight bars, no boxes around single values;
+ *   hierarchy from the palette grey ramp (levels 38..79), not from colour;
+ *   1 px hairlines and chamfered corners instead of 2-3 px borders;
+ *   numbers right-aligned in mono, labels left in sans;
+ *   one 2 px amber mark for the selected row and nothing else coloured;
+ *   panel 300x150 on a 720x480 visible area, about a fifth of the screen.
+ *
+ * Values are placeholders - this is a layout test, not a data path. */
+#define CONFIG_BRINGUP_HUD_DEMO
+
 /* The two Canon calls that describe the AllocateMemory pool are wrong here,
  * both inherited from the 5D4 stub table:
  *

@@ -370,6 +370,82 @@ void bringup_refresh_test(void)
     boot_log_hex("P7 rgba red", rgba[60 * BMPPITCH + 220]);
     boot_log_hex("P7 rgba wht", rgba[60 * BMPPITCH + 400]);
     boot_log("P7 refresh done - bar should be on screen");
+
+#ifdef CONFIG_BRINGUP_HUD_DEMO
+    /* Step 37: the first real UI, and the font test at the same time.
+     *
+     * Step 36's text never appeared because ML/FONTS on the card was empty -
+     * this body is CONFIG_NO_BFNT, so _load_fonts() loads RBF files from the
+     * card and fails silently otherwise (P8 large font=0x00000000).  The
+     * fonts are now in ML/FONTS, so this build draws with them.
+     *
+     * The layout is the design rule for the rest of the port:
+     *
+     *   - no filled highlight bars, no boxes around single values;
+     *   - hierarchy comes from the palette's grey ramp (indexed2rgbLUT has
+     *     levels 38..79), not from colour;
+     *   - 1 px lines and chamfered corners (bmp_draw_rect_chamfer) instead of
+     *     the 2-3 px borders hand-drawn ML UIs use;
+     *   - numbers right-aligned in the mono font, labels left in the sans one;
+     *   - one amber 2 px mark for the selected row, nothing else coloured.
+     *
+     * The panel is 300x150 on a 720x480 visible area, i.e. about a fifth of the
+     * screen, and it sits low-left where Canon's shooting screen is empty.
+     * Values are placeholders: this is a layout test, not a data path. */
+    {
+        struct font *fmed = &font_dynamic[FONT_ID(FONT_MED)];
+        struct font *fsml = &font_dynamic[FONT_ID(FONT_SMALL)];
+        boot_log_hex("P9 med font", (unsigned int) fmed->bitmap);
+        boot_log_hex("P9 sml font", (unsigned int) fsml->bitmap);
+
+        if (!fmed->bitmap || !fsml->bitmap)
+        {
+            boot_log("P9 no font bitmap - ML/FONTS still empty");
+        }
+        else
+        {
+            /* HUD: one line, right aligned, a single hairline under it. */
+            bmp_printf(FONT(FONT_MED, COLOR_GRAY(70), COLOR_BG), 430, 2, "ISO");
+            bmp_printf(FONT(FONT_MED, COLOR_WHITE,     COLOR_BG), 470, 2, "100");
+            bmp_printf(FONT(FONT_MED, COLOR_WHITE,     COLOR_BG), 560, 2, "F2.8");
+            bmp_printf(FONT(FONT_MED, COLOR_GRAY(70),  COLOR_BG), 640, 2, "1/250");
+            bmp_draw_rect(COLOR_GRAY(35), 430, 32, 282, 1);
+
+            /* Panel: dark grey surface, hairline chamfer, one divider. */
+            bmp_fill(COLOR_GRAY(12), 16, 306, 300, 150);
+            bmp_draw_rect_chamfer(COLOR_GRAY(45), 16, 306, 300, 150, 10, 0);
+
+            bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), 30, 312, "ML 5DS");
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(70), COLOR_BG), 262, 320, "1/3");
+            bmp_draw_rect(COLOR_GRAY(30), 30, 352, 272, 1);
+
+            /* Selected row: 2 px amber mark only. */
+            bmp_draw_rect(COLOR_YELLOW, 24, 360, 2, 26);
+            bmp_printf(FONT(FONT_MED, COLOR_GRAY(70), COLOR_BG), 36, 362, "ISO");
+            bmp_printf(FONT(FONT_MED, COLOR_WHITE,    COLOR_BG), 252, 362, "100");
+
+            bmp_printf(FONT(FONT_MED, COLOR_GRAY(70), COLOR_BG), 36, 394, "Shutter");
+            bmp_printf(FONT(FONT_MED, COLOR_WHITE,    COLOR_BG), 220, 394, "1/250");
+
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(55), COLOR_BG), 36, 428, "Q  CLOSE");
+
+            ml_refresh_display_needed = 1;
+            refresh_yuv_from_rgb();
+
+            uint8_t *ib = bmp_vram();
+            int white = 0;
+            for (int y = 306; y < 456; y++)
+            {
+                for (int x = 16; x < 316; x++)
+                {
+                    if (ib[x + y * BMPPITCH] == COLOR_WHITE) white++;
+                }
+            }
+            boot_log_hex("P9 white px", white);
+            boot_log("P9 HUD and panel drawn");
+        }
+    }
+#endif
 }
 #endif
 

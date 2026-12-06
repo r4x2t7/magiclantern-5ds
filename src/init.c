@@ -1010,6 +1010,21 @@ static void my_big_init_task()
             _find_ml_card();
             boot_log_flush_enabled = 1;
             boot_log("0L card opened at t=15s - deferred I/O test");
+#ifdef CONFIG_BRINGUP_LATE_FONTS
+            /* Step 36: the fonts are card files (BFNT/RBF), and loading them is
+             * exactly the kind of card I/O that must not happen during Canon's
+             * boot window - that is why CONFIG_BRINGUP_NO_CARD_EARLY skipped
+             * them and there is no text anywhere yet.  Load them here, once the
+             * card is open and the body is long since up, and log one pointer
+             * per dynamic font so a missing ML/FONTS on the card shows up as a
+             * zero instead of a blank screen. */
+            _load_fonts();
+            boot_log("0F _load_fonts done");
+            for (int f = 0; f < MAX_DYN_FONTS; f++)
+            {
+                boot_log_hex("0F dyn bitmap", (unsigned int) font_dynamic[f].bitmap);
+            }
+#endif
         }
 #endif
 #ifdef CONFIG_BRINGUP_VRAM_PROBE
