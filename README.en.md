@@ -251,6 +251,29 @@ on-card MD5. After one LV run, put the card back in the reader and check the
 * **Magic Lantern forum post (English, ready to copy)**: [`FORUM_POST_MILESTONE.md`](FORUM_POST_MILESTONE.md)
 * **Releases (firmware / cover / showcase / three real shots)**: <https://github.com/r4x2t7/magiclantern-5ds/releases>
 
+### step 76 - full-feature experimental build (not verified on the body)
+
+The complete upstream `all_features.h` is now inherited (5D3's `features.h` is
+literally one `#include`), and the official ML menu key routing is bridged.
+**Enabled features: 12 → 79** of the 121 upstream macros; the rest depend on
+DIGIC 6 backends that are not ported yet, each listed with its evidence in
+`PORTING-NOTES.md` §11.  Firmware `autoexec.step76.bin`: 438048 B, MD5
+`99cbc62110661e30db27893124c5e3db`, XOR `0x0`.
+
+> ⚠️ **Experimental**: this build releases `CONFIG_PROP_REQUEST_CHANGE`
+> (ML will *write* Canon properties), bridges the official menu key handler,
+> and enables key handling for all 79 features — **none of it verified on
+> hardware**, so camera instability is possible. Flash step 75 for the stable
+> build. To revert, comment out `CONFIG_BRINGUP_ALL_FEATURES_TRIAL` at the top
+> of `features.h`.
+
+On **8K recording**: the ROM's VramController mode table tops out at
+`FHD60P` (1080p); there is no real 4K/8K/UHD path. 12-bit 8K/24 RAW needs
+about **1.2 GB/s**, roughly **8×** this body's fastest CF card (~160 MB/s).
+Full reasoning and the route that actually exploits the 50.6 MP sensor
+(50 MP RAW timelapse → 8K timelapse, dual ISO, EDMAC/RAW prerequisites) are
+in `PORTING-NOTES.md` §11.4 / §11.5.
+
 ## Links
 
 * Upstream: [`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)

@@ -226,6 +226,24 @@ step 75 的预编译 `autoexec.bin`（320256 B，MD5 `133db1467f1d27813657fca2db
 * **魔灯论坛发布帖（英文正文，可直接复制发布）**：[`FORUM_POST_MILESTONE.md`](FORUM_POST_MILESTONE.md)
 * **Releases（固件 / 封面 / 展示页 / 三张实拍）**：<https://github.com/r4x2t7/magiclantern-5ds/releases>
 
+### step 76 · 全功能实验版（尚未上机验证）
+
+把官方 `all_features.h` 完整继承进来（5D3 的 `features.h` 就是一行 include），
+并打通官方 ML 菜单的按键路径。**启用功能从 12 个增至 79 个**（官方全集 121 个，
+其余依赖 DIGIC 6 世代尚未移植的后端，逐项依据见 `PORTING-NOTES.md` 第 11 节）。
+固件 `autoexec.step76.bin`：438048 B，MD5 `99cbc62110661e30db27893124c5e3db`，XOR `0x0`。
+
+> ⚠️ **实验版**：这一版释放了 `CONFIG_PROP_REQUEST_CHANGE`（会写 Canon 属性）、
+> 官方菜单按钮桥接，以及 79 个功能的按键处理，**全部未在真机验证**，可能导致
+> 相机异常。要稳定请烧 step 75；要试功能就烧这一版，出问题把 `features.h`
+> 顶部的 `CONFIG_BRINGUP_ALL_FEATURES_TRIAL` 注释掉即可完整回退到 step 75。
+
+关于 **8K 录制**：ROM 的 VramController 模式表最高只到 `FHD60P`（1080p），
+`4K`/`8K`/`UHD` 无真实分辨率路径；8K/24 的 12bit RAW 约需 **1.2 GB/s**，
+是这台机身最快 CF 卡（约 160 MB/s）的 **8 倍**。结论与真正能发挥 50.6MP
+传感器的路线（50MP RAW 延时 → 8K 延时片、Dual ISO、EDMAC/RAW 前置条件）见
+`PORTING-NOTES.md` 11.4 / 11.5。
+
 ## 相关链接
 
 * 上游：[`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)

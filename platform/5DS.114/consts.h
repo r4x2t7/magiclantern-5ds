@@ -182,3 +182,18 @@ extern int winsys_bmp_dirty_bit_neg;
 #define MVR_BYTES_WRITTEN MEM((212 + MVR_190_STRUCT))
 
 #define IMGPLAY_ZOOM_LEVEL_ADDR (0x2CBC) //wrong, code looks different
+
+/* Step 76: trap-focus OSD constants.  These are pure screen coordinates and
+ * display strings - no firmware addresses - so the 5D3 values are safe on the
+ * 720x480 visible window.  The 5DS skeleton consts.h simply never had them,
+ * which was the only reason FEATURE_TRAP_FOCUS failed to compile once the
+ * full upstream feature set was inherited. */
+#define DISPLAY_TRAP_FOCUS_POS_X 50
+#define DISPLAY_TRAP_FOCUS_POS_Y 360
+#define DISPLAY_TRAP_FOCUS_MSG       "TRAP FOCUS"
+#define DISPLAY_TRAP_FOCUS_MSG_BLANK "          "
+
+/* Step 76: FEATURE_ARROW_SHORTCUTS uses this as menu help text only (no
+ * key code).  5D3 uses "RATE"; the 5Ds has the same rating button.  The
+ * shortcut behaviour itself still needs a run on the body to confirm. */
+#define ARROW_MODE_TOGGLE_KEY "RATE"

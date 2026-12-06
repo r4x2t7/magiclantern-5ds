@@ -275,6 +275,28 @@ void ml_gui_main_task()
             continue;
         }
 
+#ifdef CONFIG_BRINGUP_ALL_FEATURES_TRIAL
+        /* Step 76: bridge the takeover GUI loop into upstream ML's button
+         * handler.  This port replaced gui_main_task with its own loop that
+         * dispatched straight into GMT_FUNCTABLE and never called
+         * handle_buttons(), so handle_ml_menu_erase() (TRASH -> official ML
+         * menu), handle_ml_menu_keys() (MENU/SET/arrows) and every FEATURE_*
+         * key handler were dead code.  menu_init() is called from init.c:1212
+         * and menu_task/gui_sem are live, so the official menu works once the
+         * events reach it.
+         *
+         * handle_buttons() returns 0 when ML consumed the event; we then skip
+         * the GMT dispatch so the bring-up panel cannot also claim TRASH.
+         * If it returns 1 (e.g. ml_started still 0), the original path still
+         * runs - so this bridge fails safe.  Undefine the trial macro to
+         * restore the step 75 key routing exactly. */
+        if (event->type == 0 && !magic_is_off())
+        {
+            if (handle_buttons(event) == 0)
+                continue;
+        }
+#endif
+
         void(*f)(struct event *) = gmt_funcs[index];
         if (f != NULL)
             f(event);

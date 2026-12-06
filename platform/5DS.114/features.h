@@ -1,3 +1,9 @@
+/* Step 76 master switch.  Defined at the very top so the
+ * CONFIG_PROP_REQUEST_CHANGE gate at line ~785 can see it; the feature-set
+ * include itself is at the bottom of the file.  Undefine this one macro to
+ * return the port to the step 75 (12-macro) build. */
+#define CONFIG_BRINGUP_ALL_FEATURES_TRIAL
+
 #define FEATURE_VRAM_RGBA
 
 /* CreateRecursiveLock (stub 0xFE7A9250) faults during boot on this port, and
@@ -782,7 +788,12 @@
  * so the exposure-control family can be compiled.  Kept behind an explicit
  * bring-up switch: the default build must not start *writing* properties just
  * because the stub exists.  Define CONFIG_BRINGUP_PROP_WRITE to release it. */
-#ifdef CONFIG_BRINGUP_PROP_WRITE
+#if defined(CONFIG_BRINGUP_PROP_WRITE) || defined(CONFIG_BRINGUP_ALL_FEATURES_TRIAL)
+/* Step 76: the full upstream feature set also releases the property-write
+ * family (expo/white balance/HDR bracketing/follow focus/MLU/...).  The stub
+ * is a real address (0xFE465CE2) but writing properties is UNVERIFIED on this
+ * body; this build is explicitly experimental and can be reverted with one
+ * macro. */
 #define CONFIG_PROP_REQUEST_CHANGE
 #else
 #undef CONFIG_PROP_REQUEST_CHANGE
@@ -888,3 +899,92 @@
  * transform the generic code already uses for 1080p HDMI output.  Kept as an
  * independent switch so a single card flash can bisect it. */
 #define CONFIG_BRINGUP_LV_GEOMETRY_SYNC
+
+/* ===========================================================================
+ * Step 76 (2026-12-07): inherit the complete upstream feature set.
+ *
+ * 5D3.113/features.h is literally one line - #include "all_features.h" -
+ * plus a handful of #undefs for things Canon already provides.  This port
+ * started from scratch with a minimal feature set and only ever defined 12
+ * FEATURE_* macros, which is why "so many ML features, so few here".
+ *
+ * CONFIG_BRINGUP_ALL_FEATURES_TRIAL pulls in all_features.h at the very end
+ * of this file, so every CONFIG_* decision above (CONFIG_PROP_REQUEST_CHANGE,
+ * CONFIG_MOVIE, ...) is already made and the conditional groups in
+ * all_features.h resolve exactly as they would on a stable port.  Features
+ * that need backends this body does not have yet are #undef'd below, one by
+ * one, each with the link error that forced it.  Undefine this single switch
+ * to return to the step 75 feature set without touching anything else.
+ * =========================================================================== */
+/* CONFIG_BRINGUP_ALL_FEATURES_TRIAL is defined at the top of this file. */
+#ifdef CONFIG_BRINGUP_ALL_FEATURES_TRIAL
+#include "all_features.h"
+
+/* ---------------------------------------------------------------------------
+ * Step 76 - DIGIC 6 backends that do not exist on this body.
+ *
+ * Each #undef below is backed by a ROM / cross-platform check, not a guess:
+ *
+ *  - FEATURE_NITRATE (bitrate.c): 5D3's nitrate edits mvr_config via
+ *    MOV_RES_AND_FPS_COMBINATIONS / MOV_OPT_NUM_PARAMS / MOV_OPT_STEP /
+ *    MOV_GOP_OPT_NUM_PARAMS and the fullhd_30fps_opt_size_I[] struct.
+ *    "mvr_config", "MOV_OPT", "fullhd", "fullhd_30fps" -> 0 hits in ROM1.BIN.
+ *    There is no such structure in 1.1.4 to write to.
+ *  - FEATURE_FORCE_LIVEVIEW (movtweaks.c): GUIMODE_MOVIE_PRESS_LV_TO_RESUME /
+ *    ...ENSURE_A_LENS_IS_ATTACHED are undefined on EVERY DIGIC 6 platform
+ *    (5D4 / 7D2 / 750D / 5DS / R5 ...), only defined on DIGIC 4/5 bodies.
+ *  - Play-mode zoom (tweaks.c, zebra.c): BGMT_UNPRESS_ZOOM_IN,
+ *    BGMT_PRESS_ZOOM_OUT / UNPRESS_ZOOM_OUT are commented-out placeholders
+ *    (0x1234 / 0x5678) in BOTH 5DS.114/gui.h and 5D4.133/gui.h, and
+ *    IMGPLAY_ZOOM_LEVEL_ADDR in our consts.h is marked "//wrong".
+ *    Faking those keys would inject bogus GUI events.
+ *  - YUV422_HD_BUFFER_1/2 (shoot.c): undefined on all DIGIC 6 platforms;
+ *    5D3's 0x54000000 / 0x4ee00000 are old-generation physical addresses.
+ *    Writing them here would hit unrelated memory.
+ *  - FEATURE_ZEBRA_FAST: step 72 already proved it needs
+ *    alter_bitmap_palette_entry + DIGIC_ZEBRA_REGISTER, neither ported.
+ *
+ * Everything else in all_features.h stays enabled.  Undefining
+ * CONFIG_BRINGUP_ALL_FEATURES_TRIAL returns to the 12-macro step 75 set.
+ * --------------------------------------------------------------------------- */
+#undef FEATURE_NITRATE
+#undef FEATURE_FORCE_LIVEVIEW
+
+#undef FEATURE_QUICK_ZOOM
+#undef FEATURE_REMEMBER_LAST_ZOOM_POS_5D3
+#undef FEATURE_MAGIC_ZOOM
+#undef FEATURE_MAGIC_ZOOM_FULL_SCREEN
+
+#undef FEATURE_PLAY_EXPOSURE_FUSION
+#undef FEATURE_PLAY_EXPOSURE_ADJUST
+#undef FEATURE_PLAY_COMPARE_IMAGES
+
+#undef FEATURE_ZEBRA_FAST
+
+/* Four more symbols are undefined on EVERY DIGIC 6 platform: 5D4.133/stubs.S
+ * carries them commented out as 0x???????? too.  ROM1.BIN confirms why:
+ *   - LCD_Palette: 5DS uses the 960x540 RGBA layer; ROM "Palette" hits are all
+ *     PaletteBitmap UI widgets, there is no indexed LCD palette array.
+ *   - _audio_ic_read: no CONFIG_AUDIO_CONTROLS on any DIGIC 6 port.  ROM does
+ *     have TestSetAudioICReg / TestGetAudioICReg / Test_SendDataForAudioIC,
+ *     so audio is portable later - but the stub addresses must be found first.
+ *   - ErrCardForLVApp_handler: 5DS names the dialog StopErrCardApp /
+ *     DlgErrCard.c, so upstream's handler symbol does not exist here.
+ *   - task_max: ROM hits are only the DryOS "task_max %8d" debug printf;
+ *     our boot-d678.c already reads dryos->task_max into ml_dryos_task_max,
+ *     but no global task_max symbol exists and no CONFIG_TSKMON is ported.
+ * Keep the four features off rather than faking stubs that would silently
+ * misbehave; each is a concrete reverse-engineering target for a later step. */
+#undef FEATURE_COLOR_SCHEME
+#undef FEATURE_AUDIO_METERS
+#undef FEATURE_MOVIE_RESTART
+#undef FEATURE_SHOW_TASKS
+
+/* FEATURE_MLU / MLU_HANDHELD need set_mlu() from the CFN (custom function)
+ * layer, which is not ported here - cfn-generic.h never gets included.
+ * 5D3.113/features.h also #undefs MLU_HANDHELD ("Canon's silent mode is much
+ * better"), and the 5Ds has native mirror lockup, so closing both matches
+ * upstream's own trimming rather than losing a capability. */
+#undef FEATURE_MLU
+#undef FEATURE_MLU_HANDHELD
+#endif

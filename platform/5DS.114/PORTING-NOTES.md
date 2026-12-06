@@ -927,3 +927,134 @@ peaks and a stable centre percentage, not an exact shape match.  If the peaks
 still land in the middle, the next thing to check is the UYVY byte order of
 the 5DS LV buffer (`UYVY_GET_AVG_Y` takes bytes 1 and 3 of each 32-bit word).
 
+---
+
+## 11. Step 76 - the full upstream feature set, and the 8K question
+
+### 11.1 Why there were "so few features"
+
+`platform/5D3.113/features.h` is one line:
+
+```c
+#include "all_features.h"
+```
+
+followed by a handful of `#undef`s for things Canon already does.  This port
+started from a from-scratch minimal `features.h` (890 lines of bring-up notes)
+and defined **12** `FEATURE_*` macros.  That is the whole reason the menu and
+the feature set looked empty: the code for ~100 features is in `src/` and is
+compiled (127 `.o` files), but each block is behind `#ifdef FEATURE_*`.
+
+Step 76 adds one master switch at the top of `features.h`,
+`CONFIG_BRINGUP_ALL_FEATURES_TRIAL`, and includes `all_features.h` at the
+bottom.  It also releases `CONFIG_PROP_REQUEST_CHANGE`, which step 67 had
+locked behind `CONFIG_BRINGUP_PROP_WRITE` ("the default build must not start
+writing properties just because the stub exists").  **This is explicitly an
+experimental build**: those features write Canon properties and are unverified
+on this body.  Undefining the single master macro restores step 75 exactly.
+
+Result after bisecting the link errors: **79 of the 121** upstream feature
+macros are active (12 → 79).  Binary 438048 B, MD5
+`99cbc62110661e30db27893124c5e3db`, whole-file XOR 0, `EXIT=0`.
+
+### 11.2 What was trimmed, and why (not guesses)
+
+| Group | Reason |
+|---|---|
+| `NITRATE` | 5D3's bitrate hack edits `mvr_config` via `MOV_RES_AND_FPS_COMBINATIONS`, `MOV_OPT_*`, `fullhd_30fps_opt_size_I[]`. `"mvr_config"`, `"MOV_OPT"`, `"fullhd"` → **0 hits** in ROM1.BIN. The structure does not exist in 1.1.4. |
+| `FORCE_LIVEVIEW`, `MOVIE_RESTART` | `GUIMODE_MOVIE_*` and `ErrCardForLVApp_handler` are undefined on *every* DIGIC 6 platform (5D4.133/stubs.S has them commented as `0x????????`). ROM names the dialog `StopErrCardApp` / `DlgErrCard.c`. |
+| Play-mode zoom, `MAGIC_ZOOM` | `BGMT_UNPRESS_ZOOM_IN` / `PRESS_ZOOM_OUT` / `UNPRESS_ZOOM_OUT` are commented-out `0x1234`/`0x5678` placeholders in **both** 5DS and 5D4 `gui.h`; `IMGPLAY_ZOOM_LEVEL_ADDR` is marked `//wrong` in our `consts.h`. |
+| `PLAY_EXPOSURE_FUSION` / `_ADJUST` / `PLAY_COMPARE_IMAGES` | Need `YUV422_HD_BUFFER_1/2`, undefined on all DIGIC 6 ports; 5D3's `0x54000000` are old-generation physical addresses. |
+| `ZEBRA_FAST` | step 72: needs `alter_bitmap_palette_entry` + `DIGIC_ZEBRA_REGISTER`. |
+| `COLOR_SCHEME`, `AUDIO_METERS`, `SHOW_TASKS` | `LCD_Palette`, `_audio_ic_read`, `task_max` — all `0x????????` in 5D4.133/stubs.S too. ROM: `Palette` hits are `PaletteBitmap` UI widgets (5DS is RGBA, no indexed LCD palette); `task_max` hits are only the DryOS `task_max %8d` debug printf. |
+| `MLU`, `MLU_HANDHELD` | Need `set_mlu()` from the unported CFN layer. 5D3 also `#undef`s MLU_HANDHELD; the 5Ds has native mirror lockup. |
+| ~30 more (Expo/WB/HDR/flash/focus/audio/LCD-sensor groups) | Gated inside `all_features.h` by `CONFIG_AUDIO_CONTROLS`, `CONFIG_EXPSIM`, `CONFIG_FRAME_ISO_OVERRIDE`, `CONFIG_Q_MENU_PLAYBACK`, `CONFIG_LCD_SENSOR`, `CONFIG_ELECTRONIC_LEVEL`, `CONFIG_VARIANGLE_DISPLAY`, `CONFIG_DISPLAY_FILTERS`, `CONFIG_RAW_PHOTO` — none of which this port defines yet. These are the real remaining porting targets. |
+
+Two pure-UI constants were filled in `consts.h` (no firmware addresses):
+`DISPLAY_TRAP_FOCUS_POS_X/Y`, `DISPLAY_TRAP_FOCUS_MSG[_BLANK]` and
+`ARROW_MODE_TOGGLE_KEY "RATE"`, which keeps `TRAP_FOCUS` and
+`ARROW_SHORTCUTS` compilable.
+
+### 11.3 Getting the official menu to actually appear
+
+Compiling features is not enough.  This port replaces `gui_main_task` with a
+takeover loop (`CONFIG_BRINGUP_GUI_TASK_TAKEOVER`) that dispatches straight
+into `GMT_FUNCTABLE` and **never calls `handle_buttons()`**.  Consequently
+`handle_ml_menu_erase()` (TRASH → official ML menu), `handle_ml_menu_keys()`
+and every `FEATURE_*` key handler were dead code, and the 4-row bring-up panel
+in `gmt_hook_0` swallowed TRASH first.
+
+Step 76 adds, inside that loop and guarded by the trial macro:
+
+```c
+if (event->type == 0 && !magic_is_off())
+    if (handle_buttons(event) == 0) continue;
+```
+
+`menu_init()` is called from `src/init.c:1212`, `menu_task` is created and
+`gui_sem` is live, so the official menu has everything it needs once events
+reach it.  It fails safe: if `handle_buttons()` returns 1 (e.g. `ml_started`
+still 0) the original GMT dispatch still runs.  **Not yet verified on the
+body** — this is the first thing to check on the next card run.
+
+### 11.4 8K recording: hard numbers
+
+The EOS 5Ds sensor is 8688×5792 (50.6 MP), which makes 8K sound plausible.
+It is not, for three independent reasons.
+
+**ROM evidence.**  `ROM1.BIN`'s VramController mode table is:
+
+```
+LVx1 LVx5 LVx6 LVx10 LVx16  FHD60P FHD30P 720P60P VGA30P
+APSH APSC HIGH HIGH_H HIGH_C DZOOM TA10 ...
+```
+
+`"4K"` / `"8K"` hits (83 / 90) are all binary noise, font tables
+(`uni2160`, `uni2161`) or thresholds (`4096 >= Height`, `PKI frame size over
+4096 bytes`); `UHD`, `8192`, `7680`, `4320` → **0 hits**.  There is no 4K or
+8K output path in the display/recording pipeline at all — the top mode is
+FHD (1080p).  Canon's own movie spec for this body tops out at 1080/30.
+
+**Bandwidth.**  Uncompressed 12-bit RAW:
+
+| Format | @24 fps | @30 fps |
+|---|---|---|
+| 7680×4320 (8K UHD) | 1194 MB/s (9.6 Gbps) | 1493 MB/s (11.9 Gbps) |
+| 8192×4320 (DCI 8K) | 1274 MB/s (10.2 Gbps) | 1593 MB/s (12.7 Gbps) |
+| 8688×5792 (full sensor) | 1812 MB/s (14.5 Gbps) | 2264 MB/s (18.1 Gbps) |
+
+The 5Ds writes to CF (UDMA 7, ~160 MB/s sustained) or SD UHS-I
+(~100 MB/s).  8K/24 needs **~8×** the fastest card, and Canon's H.264
+encoder here is not exposed to ML for realtime compression.  ML's RAW video
+on 5D3 already saturates a fast CF card at *1080p*; there is no headroom.
+Dual DIGIC 6 adds processing parallelism, not external I/O bandwidth.
+
+**Readout.**  ML reads the LV buffer, which Canon downscales before it
+reaches the display/recording path.  There is no ML-accessible full-pixel
+8K stream.  `mvr_config` / `MOV_OPT` (the structures ML would need for any
+bitrate/resolution hacking) have zero hits in this ROM.
+
+**Conclusion:** 8K *continuous video* is not achievable on this body by porting
+ML features.  It is not a missing switch; it is absent from the firmware's
+output modes and ~8× beyond the storage interface.
+
+### 11.5 What actually exploits the 50 MP sensor
+
+The 5Ds is a stills body; its real advantage is **50.6 MP RAW frames**, not
+video.  Reachable ML-side goals, in order:
+
+1. High-resolution **RAW timelapse / intervalometer** — `FEATURE_INTERVALOMETER`
+   is now enabled; a 50 MP RAW frame (~60 MB) every few seconds fits the CF
+   card easily.  Downsampling that sequence produces an 8K *timelapse*, which
+   is the honest way to get "8K" out of this camera.
+2. Focus stacking / HDR bracketing / exposure fusion on full-res RAW — the
+   `Shoot` menu family; several entries are gated on the missing CONFIGs
+   above.
+3. **Dual ISO** and lossless RAW — need `CONFIG_RAW_PHOTO` / `CONFIG_RAW_LIVEVIEW`
+   and the EDMAC stubs (7D2.112 has a partial `CONFIG_RAW_LIVEVIEW` port to
+   study).
+4. RAW/MLV video remains a 1080p-class ceiling on this hardware.
+
+Prerequisites for 3–4 are EDMAC + RAW buffer reverse engineering, which is
+still the last block on the porting list.
+
