@@ -206,6 +206,25 @@ THUMB_FN(0xFE46E804,  FIO_FindClose)
 THUMB_FN(0xFE465C12,  prop_register_slave)
 THUMB_FN(0xFE4661F4,  _prop_cleanup)        // tail of PropertyMgr.c
 
+/** Property write - the whole exposure-control family depends on this one.
+ *  Found 2026-12-06 (step 67) from the ROM's own assertion string.
+ *
+ *  At 0xFE465D12 the function does
+ *      adr r0, 0xFE465F80    @ "pRequestChange"
+ *      bl  0xFE54D084        @ DryosDebugMsg assert helper
+ *  and that code belongs to the entry at 0xFE465CE2, whose signature matches
+ *  ML's prop_request_change(property, value, len): r0=id, r1=value ptr,
+ *  r2=len; it allocates len+12, stores r0/r2 into the header
+ *  (strd r7,r5,[r4,#4]), memcpy()s the value in, then calls 0xFE465A94 to
+ *  post the request.  prop_register_slave/properties live in the same module.
+ *
+ *  No direct BL caller exists because Canon dispatches it through a table;
+ *  the assertion plus the signature make the address unambiguous.
+ *
+ *  RISK: MEDIUM - only reached when CONFIG_PROP_REQUEST_CHANGE is enabled and
+ *  code actually calls it; the bring-up build enables neither by default. */
+THUMB_FN(0xFE465CE2,  _prop_request_change)
+
 /** GUI **/
 // gui_init_end: contains "ERR EndGuiInit: Not Init GuiLock" and calls the
 // TakeSemaphore / GiveSemaphore / DryosDebugMsg veneers.

@@ -331,6 +331,31 @@
  * task once every ten seconds. */
 #define CONFIG_BRINGUP_PROP_WATCH
 
+/* ===========================================================================
+ * STEP 67 (2026-12-06, camera on charge) - hooks for the next porting wave.
+ *
+ * Everything below is预埋: the addresses and code paths are in place, but the
+ * three switches are OFF in the default build so this firmware behaves exactly
+ * like the last verified one.  Turn one on only after the hook layer in step 66
+ * has been read back from a hardware run.
+ *
+ *   CONFIG_BRINGUP_PROP_WRITE   releases prop_request_change (0xFE465CE2),
+ *                               enabling the exposure-control family.  The stub
+ *                               itself is always present in stubs.S.
+ *   CONFIG_BRINGUP_LV_OVERLAYS  creates livev_hiprio_task / livev_loprio_task,
+ *                               which zebra/histogram/false-colour/vectorscope
+ *                               have been waiting for.  Their frame pointer is
+ *                               already correct (DispVCtrl+0x78).
+ *
+ * Not switches, just always-on observation added this step:
+ *   - the Hooks menu page prints gui_state / CURRENT_GUI_MODE / DISPLAY_IS_ON /
+ *     lv live, so the menu-trigger predicate can be checked on hardware;
+ *   - the button ring (step 64) already records every key including the half
+ *     shutter 0x4E - no change needed there.
+ * =========================================================================== */
+/* #define CONFIG_BRINGUP_PROP_WRITE */
+/* #define CONFIG_BRINGUP_LV_OVERLAYS */
+
 /* Step 66 also settles the LiveView frame pointer, and that one is a
  * correction rather than an addition: 0xA4BC is the firmware's "DispVCtrl"
  * block (the ROM's own symbol table says so), and +0x78 is the address the
@@ -749,7 +774,15 @@
 #define CONFIG_CRASH_LOG
 
 #undef CONFIG_ADDITIONAL_VERSION
+/* Step 67: prop_request_change is now a real address (0xFE465CE2, see stubs.S),
+ * so the exposure-control family can be compiled.  Kept behind an explicit
+ * bring-up switch: the default build must not start *writing* properties just
+ * because the stub exists.  Define CONFIG_BRINGUP_PROP_WRITE to release it. */
+#ifdef CONFIG_BRINGUP_PROP_WRITE
+#define CONFIG_PROP_REQUEST_CHANGE
+#else
 #undef CONFIG_PROP_REQUEST_CHANGE
+#endif
 #undef CONFIG_AUTOBACKUP_ROM
 
 #define FEATURE_SHOW_SHUTTER_COUNT

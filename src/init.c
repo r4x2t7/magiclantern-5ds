@@ -934,6 +934,15 @@ static int ml_task_wanted(const char *name)
          * itself the first time it runs.  Releasing it here is what turns ML's
          * drawing into pixels on this body. */
         "redraw_task"
+#ifdef CONFIG_BRINGUP_LV_OVERLAYS
+        /* Step 67: the image-processing overlays.  Their code (zebra,
+         * histogram, false colour, vectorscope, cropmarks) has been compiled
+         * into this firmware all along; the only thing that ever stopped them
+         * was the LV frame pointer (now DispVCtrl+0x78, step 66) and these two
+         * tasks not being created.  Behind a switch so the default build is
+         * unchanged until the pointer is confirmed on hardware. */
+        , "livev_hiprio_task", "livev_loprio_task"
+#endif
     };
 
     for (unsigned k = 0; k < sizeof(keep) / sizeof(*keep); k++)

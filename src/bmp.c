@@ -1613,7 +1613,10 @@ static void mp_draw(void)
     }
 
     int note_y = row0 + MP_ITEMS * 44 + 26;
-    if (note_y + 46 < by + bh - 46)
+    /* Step 67: the Hooks page now prints five lines, so the block has to fit
+     * through note_y+68.  The guard used to stop at +46 (two lines); widening
+     * it to +88 still leaves 28 px of clearance above the footer at bh-40. */
+    if (note_y + 88 < by + bh - 46)
     {
         bmp_fill(COLOR_GRAY(12), bx, note_y - 12, bw, 1);
 
@@ -1648,6 +1651,16 @@ static void mp_draw(void)
                        "newest: %s  %x",
                        ml_hook_task_name(ml_hook_task_count() - 1),
                        (unsigned int) ml_hook_task_entry(ml_hook_task_count() - 1));
+
+            /* Step 67: the scene predicates the menu trigger depends on, read
+             * live.  The erase key opens the menu only when gui_state is IDLE;
+             * if this line never leaves 0 the guard is wrong for this body and
+             * has to be built on DISPLAY_IS_ON / lv instead.  All four are
+             * already used elsewhere in this file, so they are in scope. */
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 60,
+                       "state %d  guimode %d  disp %d  lv %d",
+                       (int) gui_state, (int) CURRENT_GUI_MODE,
+                       (int) DISPLAY_IS_ON, (int) lv);
         }
         else
             bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
