@@ -1,95 +1,83 @@
-# Magic Lantern for Canon EOS 5Ds — firmware 1.1.4
+# Magic Lantern · 佳能 EOS 5Ds 移植（固件 1.1.4）
 
-**English** | [简体中文](README.zh.md) | [Русский](README.ru.md)
+[English](README.en.md) | **简体中文** | [Русский](README.ru.md)
 
-A Magic Lantern port for the **Canon EOS 5Ds** (dual DIGIC 6, firmware 1.1.4).
-This fork of [`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)
-contains the 5Ds platform directory (`platform/5DS.114`) plus the boot, GUI and
-display fixes needed to get ML running on that body.
+这是 **佳能 EOS 5Ds**（双 DIGIC 6，固件 1.1.4）的 Magic Lantern 移植版。
+本仓库 fork 自 [`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)，
+包含 5Ds 的机型目录 `platform/5DS.114`，以及让 ML 在这台机器上跑起来所需的
+引导、GUI 和显示修复。
 
-> **Status (2026-12-06): the camera boots with ML loaded, ML stays alive, and ML
-> now draws on the rear screen.**
-> All 24 feature inits complete, the property system is registered and working,
-> ML tasks run, and the body takes pictures, plays back and answers its buttons
-> exactly like stock firmware. The full drawing path — indexed buffer →
-> `indexed2rgb()` with alpha → Canon's 960×540 RGBA layer — has now been run on
-> hardware and the pixels appear over the live Canon UI, with no `XimrExe` call.
-> **There is no ML menu yet**, but the display is no longer a research problem.
+> **当前状态（2026-12-06）：相机能带着 ML 正常开机，ML 全程存活，而且已经在背屏上画出像素了。**
+> 24 个功能模块的 init 全部完成，属性系统注册并正常工作，ML 任务在跑；
+> 机身拍照、回放、按键全部和原厂固件一样。完整的绘制通路——indexed 缓冲 →
+> 带 alpha 的 `indexed2rgb()` → Canon 的 960×540 RGBA 图层——已在真机上跑通，
+> 像素直接压在 Canon 实时界面上，**全程没有调用 `XimrExe`**。
+> **ML 菜单还没有**，但显示层不再是需要研究的谜题。
 
-![Magic Lantern drawing on the 5Ds rear screen](screenshots/5ds-rgb-path-2026-12-06.jpg)
+![Magic Lantern 在 5Ds 背屏上绘制](screenshots/5ds-rgb-path-2026-12-06.jpg)
 
-*Step 35, 2026-12-06. A 400×60 bar drawn by ML's own `bmp_vram()` →
-`refresh_yuv_from_rgb()` path, on top of Canon's live shooting screen: left half
-`COLOR_RED`, right half `COLOR_WHITE`, so the picture also confirms the channel
-order and the 720×480 crop. Where ML wrote nothing, Canon's UI is untouched —
-the alpha path works. Shot on the body with `autoexec.bin` from this tree.*
+*2026-12-06，step 35。这条 400×60 的色条由 ML 自己的 `bmp_vram()` →
+`refresh_yuv_from_rgb()` 通路画出，压在 Canon 实时拍摄界面上：左半
+`COLOR_RED`、右半 `COLOR_WHITE`，所以这张照片同时验证了通道顺序和
+720×480 的裁剪位置。ML 没写到的像素 Canon 界面原样保留——alpha 通路是对的。
+用本仓库的 `autoexec.bin` 在机身上实拍。*
 
-Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NOTES.md`](platform/5DS.114/PORTING-NOTES.md)**
+完整的证据、地址出处和二分记录：**[`platform/5DS.114/PORTING-NOTES.md`](platform/5DS.114/PORTING-NOTES.md)**
 
 ---
 
-## What works / what does not
+## 现在能做什么 / 还不能做什么
 
 | | |
 |---|---|
-| Boots with `autoexec.bin` on the card | yes |
-| All 24 feature inits (`module`, `fio-ml`, `exmem`, `lens`, `property`, …) | yes |
-| Canon property notifications (PropMgr callbacks) | yes, verified over 60 s |
-| ML tasks `console`, `module`, `debug`, `redraw` | yes |
-| **ML drawing: indexed → RGBA → screen** | **yes, verified on the body** |
-| Photo capture, playback, Canon buttons | yes |
-| Card log (`B2.TXT` in the card root) | yes, throttled to 1 write / 250 ms |
-| ML menu / overlays / liveview | not yet — next step |
-| Diagnosis of liveview, zebra, focus peaking | not yet |
-| Large partitions / exFAT | not yet |
+| 卡上放 `autoexec.bin` 就能开机 | 可以 |
+| 24 个功能 init（`module`、`fio-ml`、`exmem`、`lens`、`property` …） | 全部通过 |
+| Canon 属性通知（PropMgr 回调） | 正常，实测持续 60 秒以上 |
+| ML 任务 `console`、`module`、`debug`、`redraw` | 正常创建运行 |
+| **ML 绘制：indexed → RGBA → 屏幕** | **已在真机验证** |
+| 拍照、回放、机身按键 | 正常 |
+| 卡上日志（根目录 `B2.TXT`） | 有，限速 250ms 一次 |
+| ML 菜单 / 叠加显示 / 实时取景工具 | 还没有，下一步 |
+| 斑马纹、峰值对焦等诊断功能 | 还没有 |
+| 大分区 / exFAT | 还没有 |
 
-## Three faults, three causes
+## 三个故障，三个根因
 
-1. **Err 70 at boot** — `platform_post_init()` polled the GUI layer with a
-   hand-rolled CPU spin (`boot_busy_ms`). On this body the pointer is NULL for
-   the first milliseconds, so the loops ran their full ~4 s budget inside
-   Canon's init window and Canon's guard timer fired. The poll is gone; one
-   `msleep(100)` replaces it where the sleep itself needs testing.
-2. **Black screen** — the `PROP_LV_OUTPUT_TYPE` handler in `src/zebra.c` called
-   `redraw()`, i.e. injected a fake key into Canon's GUI queue through
-   `gui_main_struct` / `gui_task_list`. Both were 5D4 values that do not occur
-   anywhere in this ROM, so the first LV output property killed PropMgr.
-   Injection is disabled until the event code and the queue are validated.
-3. **Err 70, second form** — `module_load_task()` did file-size query, a
-   create+write+close and a directory scan at boot, all through ML's FIO hooks,
-   all before Canon had finished starting. **Rule for this port: no SD card I/O
-   during Canon's boot window.** Module scanning now waits 20 s.
+1. **开机 Err 70** —— `platform_post_init()` 用自己写的 CPU 自旋
+   （`boot_busy_ms`）去等 GUI 图层。这台机器在开机头几毫秒读到的指针必然是
+   NULL，于是三段循环把预算全跑满，**约 4 秒纯 CPU 空转**压在 Canon 的初始化
+   窗口里，Canon 的看门狗一到点就报 Err 70。现在等待整段去掉，只在需要测试
+   睡眠本身时保留一次 `msleep(100)`。
+2. **黑屏** —— `src/zebra.c` 的 `PROP_LV_OUTPUT_TYPE` handler 调了 `redraw()`，
+   也就是往 Canon 的 GUI 队列里注入假按键，走 `gui_main_struct` /
+   `gui_task_list`。这两个都是 5D4 的地址，在本机 32MB ROM 里**一次都没出现过**，
+   所以第一条 LV 输出属性到达时，Canon 的 PropMgr 就被写死，而整块背屏的刷新
+   都依赖 PropMgr。注入目前关闭，等事件码和队列都在运行期验证过再开。
+3. **Err 70 的第二种形态** —— `module_load_task()` 开机就去查文件大小、
+   建文件写入关闭、扫目录，全走 ML 自己的 FIO 钩子，全在 Canon 启动窗口内。
+   **这个移植的硬规矩：Canon 启动期间不做任何 SD 卡 I/O。** 模块扫描现在推迟 20 秒。
 
-## Addresses verified on this body
+## 在真机上验证过的地址
 
-| Symbol | Address | Evidence |
+| 符号 | 地址 | 依据 |
 |---|---|---|
-| `gui_main_struct` | `0x4B80` | GUI main task `0xFE12B1F0` uses `[r4+0x30]` as `msg_queue`, `[r4+0x0C]` as `counter`; `GUI_Initialize` `0xFE12B2AC` stores `msg_queue_create("GuiMainQueue",0x400)` into `+0x30` |
-| `GUI_Control` | `0xFE12B396` | prints `"GUI_Control(...)"`, tail-calls `0xFE12B188` (event ring at `0x1C7F0`, post `[gui_main_struct+0x30]`) |
-| `_rgb_vram_info` | `0xDB5C` | base `0xDB54` occurs 8× in the ROM, all inside the screen module; runtime read gives a MARV with 960×540 |
+| `gui_main_struct` | `0x4B80` | GUI 主任务 `0xFE12B1F0` 用 `[r4+0x30]` 当 msg_queue、`[r4+0x0C]` 当 counter；`GUI_Initialize 0xFE12B2AC` 把 `msg_queue_create("GuiMainQueue",0x400)` 存进 `+0x30` |
+| `GUI_Control` | `0xFE12B396` | 打印 `"GUI_Control(...)"` 后 tail-call `0xFE12B188`（事件环形缓冲 `0x1C7F0`，post `[gui_main_struct+0x30]`） |
+| `_rgb_vram_info` | `0xDB5C` | 基址 `0xDB54` 在 ROM 里出现 8 次，全在屏幕模块内；运行期读出 MARV，960×540 |
 
-Runtime probe at t ≈ 25 s: `rgb_ptr 0x034C6100`, signature `"MARV"`,
-`bitmap_data 0x032CBD00`, 960×540, and `0x034C6100 - 0x032CBD00 = 960*540*4`,
-so the layer is a 960×540 RGBA8888 surface. Painting two raw blocks into it
-shows up on the rear screen and the narrower of the two is exactly the block
-that runs under `x = 120` — the `BMP_W_MINUS -120` / `BMP_H_MINUS -30` crop is
-correct, and **`XimrExe` is not needed for the OSD to update**.
+t ≈ 25 秒的运行期探测：`rgb_ptr 0x034C6100`、签名 `"MARV"`、
+`bitmap_data 0x032CBD00`、960×540，且 `0x034C6100 - 0x032CBD00 = 960*540*4`，
+说明该图层是一张 960×540 的 RGBA8888 平面。往里面直接刷两块原始像素，
+背屏上就能看到，而且其中较窄的那块正好是被 `x = 120` 裁掉的部分——证明
+`BMP_W_MINUS -120` / `BMP_H_MINUS -30` 这组裁剪参数正确，**而且刷新 OSD
+根本不需要 `XimrExe`**。
 
-Step 35 then ran ML's own half of the same path — `bmp_vram()` into the indexed
-buffer, `refresh_yuv_from_rgb()` with the alpha-aware `indexed2rgb()` loop
-compiled in and only the 5D4 `XimrExe` trigger dropped — and the bar in the
-photo above is that result. `redraw_task` is therefore enabled, and
-`rgb_vram_info` is no longer initialised at t=0.2 s: the refresh fills it
-itself if it is still NULL, which removes the "Canon has not filled the global
-yet" race.
+**这两处不要调用**（5D4 遗留、本机 ROM 中零次出现）：`gui_task_list 0xFCFC`、
+`XIMR_CONTEXT 0x4d1fc`、`XimrExe 0xFE1FD630`、`dialog_redraw 0xFE4C4C30`。
 
-**Do not call** (5D4 leftovers, zero occurrences in this ROM): `gui_task_list
-0xFCFC`, `XIMR_CONTEXT 0x4d1fc`, `XimrExe 0xFE1FD630`, `dialog_redraw
-0xFE4C4C30`.
+## 编译
 
-## Build
-
-ARM toolchain + msys2 on Windows:
+Windows 上需要 ARM 工具链 + msys2：
 
 ```
 export PATH="/c/Users/jw/arm-toolchain/shim:/c/msys64/usr/bin:$PATH"
@@ -97,8 +85,7 @@ cd platform/5DS.114
 make ARM_BINPATH=/c/Users/jw/arm-toolchain/bin build/autoexec.bin
 ```
 
-Copy the result to the card root as `autoexec.bin`. Verify that the XOR of every
-byte is 0:
+产物复制到卡根目录，改名 `autoexec.bin`。务必校验全文 XOR 为 0：
 
 ```
 python -c "d=open('build/autoexec.bin','rb').read();x=0
@@ -106,27 +93,36 @@ for b in d: x^=b
 print(len(d), hex(x))"
 ```
 
-Bring-up switches (all documented with their evidence) live in
-`platform/5DS.114/features.h`; the summary table is in `PORTING-NOTES.md`.
+**卡上还需要 `ML/` 目录**，而且 `ML/FONTS/` 不能是空的。这台机器的字体不是从
+ROM 读的（`CONFIG_NO_BFNT`），而是开机后从卡上加载的 RBF 文件；`ML/FONTS/` 空着
+时 `_load_fonts()` 会静默失败，所有动态字体 bitmap 都是 NULL，结果是**能画纯色
+方块、但一个字都显示不出来**。把仓库里的字体拷过去即可：
 
-## Debugging on the card
+```
+mkdir -p /path/to/card/ML/FONTS
+cp data/fonts/*.rbf /path/to/card/ML/FONTS/
+```
 
-The build writes an in-RAM boot log and flushes it to `B2.TXT` in the card root
-at most once per 250 ms, starting right after `_mem_init`. Marker tags: `07ok` /
-`07skip` (feature init result), `0TC` / `0TR` (`task_create`), `0MM` (module
-load deferral), `0P` / `0Q` (property notification and handler trace), `0H
-alive` (heartbeat), `P4`/`P5`/`P6` (display probe and draw test).
+所有移植开关都在 `platform/5DS.114/features.h` 里，每个开关上方都写了当前取值
+的证据；汇总表在 `PORTING-NOTES.md`。
 
-Note that `FIO_CreateFile()` on this port appends a directory entry instead of
-truncating, so the log code deletes the name in a loop before creating it.
+## 卡上调试
 
-## Links
+程序在内存里维护一份启动日志，`_mem_init` 之后就开始往卡根目录的 `B2.TXT`
+落盘，最快 250ms 一次。标记含义：`07ok` / `07skip`（功能 init 结果）、
+`0TC` / `0TR`（`task_create`）、`0MM`（模块加载推迟）、`0P` / `0Q`（属性通知与
+handler 追踪）、`0H alive`（心跳）、`P4` / `P5` / `P6`（显示探测与绘制测试）。
 
-* Upstream: [`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)
-* Magic Lantern: <https://www.magiclantern.fm/>
-* Original upstream README kept as [`README.upstream.md`](README.upstream.md)
+注意这版的 `FIO_CreateFile()` 不会截断同名文件，而是再加一条目录项，所以
+写日志前会先循环删除同名文件。
 
-## Licence
+## 相关链接
 
-GPL, same as Magic Lantern. This is not a hacked firmware — ML is an independent
-program loaded from the card next to Canon's own software.
+* 上游：[`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)
+* Magic Lantern 官网：<https://www.magiclantern.fm/>
+* 上游原始 README 保留为 [`README.upstream.md`](README.upstream.md)
+
+## 许可
+
+GPL，与 Magic Lantern 一致。ML 不是破解固件，它是**和 Canon 自己的软件并行运行
+的独立程序**，从卡上加载，唯一的改动是让相机能够运行卡上的程序。

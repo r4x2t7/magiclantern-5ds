@@ -1,6 +1,6 @@
 # Magic Lantern для Canon EOS 5Ds — прошивка 1.1.4
 
-[English](README.md) | [简体中文](README.zh.md) | **Русский**
+[English](README.en.md) | [简体中文](README.md) | **Русский**
 
 Порт Magic Lantern для **Canon EOS 5Ds** (два процессора DIGIC 6, прошивка
 1.1.4). Этот форк [`reticulatedpines/magiclantern_simplified`](https://github.com/reticulatedpines/magiclantern_simplified)
