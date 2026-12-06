@@ -367,7 +367,19 @@ DATA_PTR(    0x46EC,  task_dispatch_hook)   // own ROM, confirmed
 // rather than function pointers, so they cannot be found with the indirect-call
 // pattern above and still need a separate anchor.
 DATA_PTR(    0xFCFC,  gui_task_list)        // 5D4.133, placeholder - WRONG
-DATA_PTR(    0x4BD0,  gui_main_struct)      // 5D4.133, placeholder - unverified
+// gui_main_struct = 0x4B80.  Found 2026-12-06 by disassembling this ROM's own
+// GuiMainTask body (0xFE12B1F0): it does
+//
+//     ldr r4, [pc, #892]   ; literal at 0xFE12B580 = 0x4B80
+//     ldr r0, [r4, #48]    ; +0x30 -> msg_queue, as in ML's gui_main_struct
+//     ldr r0, [r4, #12]    ; +0x0C -> counter,   same
+//
+// and GUI_Initialize (just after it, at 0xFE12B2AC) stores the queue it
+// creates with msg_queue_create("GuiMainQueue", 0x400) straight into
+// [0x4B80 + 0x30].  The two field offsets match ML's struct exactly, so this
+// is the struct itself, not a pointer to it.  0x4BD0 (the 5D4 value) occurs
+// zero times in this ROM.
+DATA_PTR(    0x4B80,  gui_main_struct)      // own ROM, confirmed
 //
 // _rgb_vram_info = 0xDB5C.  Found 2026-12-06, and it is the sibling of the
 // bmp_vram_info value that was already in this file:
@@ -417,7 +429,15 @@ DATA_PTR(    0xFF30,  LiveViewApp_dialog)   // own ROM, confirmed
 // RISK: LOW.
 THUMB_FN(0xFE4C4C30,  dialog_redraw)             // 5D4.133 - called, not just compared
 THUMB_FN(0xFE1FD630,  XimrExe)                   // 5D4.133
-THUMB_FN(0xFE1718EE,  GUI_Control)               // 5D4.133
+// GUI_Control = 0xFE12B396.  Found 2026-12-06 from this ROM.  It prints
+// "GUI_Control(...)" through DryosDebugMsg and then tail-calls 0xFE12B188,
+// which stores its four arguments as a 16-byte event in the ring buffer at
+// 0x1C7F0 (index at [gui_main_struct+0x28], wrapped at 0x401) and posts the
+// queue at [gui_main_struct+0x30] - i.e. exactly the button/GUI request
+// injector ML's fake_simple_button() drives with (code, 0, FAKE_BTN, 0).
+// The 5D4 value 0xFE1718EE is unrelated code here, which is why every
+// property handler that called redraw() killed PropMgr instead.
+THUMB_FN(0xFE12B396,  GUI_Control)               // own ROM, confirmed
 // The first two are CONFIRMED from this ROM's own disassembly, not ported.
 //
 //   PlayMain_handler     0xFE4250CE

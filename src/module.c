@@ -2167,6 +2167,41 @@ static void module_load_task(void* unused)
 {
     char *lockstr = "If you can read this, ML crashed last time. To save from faulty modules, autoload gets disabled.";
 
+#ifdef CONFIG_BRINGUP_DEFER_MODULE_LOAD
+    /* BISECT STEP 30 said this task is the one that takes the body down.
+     *
+     * Step 28 (all inits, no tasks) booted.  Step 29 (module_task and
+     * debug_task, no console_task) answered Err 70; step 30 (debug_task only)
+     * booted.  So module_task alone is enough to break the boot, and its very
+     * first act is the heaviest card traffic in the whole port:
+     *
+     *   FIO_GetFileSize("ML/MODULES/LOADING.LCK")
+     *   FIO_CreateFile + write + close          <- a directory entry appears
+     *   _module_load_all(0)                     <- scans the directory
+     *   module_menu_update()
+     *
+     * all of it inside the window where the body is still initialising, and
+     * all of it through our own fio hooks.  That is the same shape as the
+     * finding two steps earlier, where the only difference between a boot that
+     * worked and one that reported Err 70 was how often the log reached the
+     * card.  Two unrelated features, one mechanism: Canon does not tolerate
+     * filesystem work while it is starting up.
+     *
+     * So the scan waits.  Nothing here is needed for the first seconds of
+     * operation, and the card is a single, slow device - letting the body
+     * finish first costs nothing and can be shortened later once the safe
+     * window is known.  The log records both edges of the wait so the next
+     * boot shows whether the body survives it. */
+    {
+        extern void boot_log(const char *msg);
+
+        boot_log("0MM module scan deferred - waiting for the body");
+        for (int waited = 0; waited < CONFIG_BRINGUP_MODULE_LOAD_DELAY_MS; waited += 250)
+            msleep(250);
+        boot_log("0MM module scan starting now");
+    }
+#endif
+
     if(!module_autoload_disabled)
     {
         uint32_t size;

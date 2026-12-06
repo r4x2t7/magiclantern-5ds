@@ -389,7 +389,25 @@ uint8_t* get_bvram_mirror() { return bvram_mirror; }
 PROP_HANDLER(PROP_LV_OUTPUT_TYPE)
 {
     extern int ml_started;
+#ifdef CONFIG_BRINGUP_NO_REDRAW_FROM_PROP
+    /* 5DS bring-up (2026-12-06).
+     *
+     * The handler trace on the card ends with
+     *     "0Qb=0x7A030030"  and no "0Qa"
+     * i.e. entry 122, property 0x80030030 - this handler - returned never.
+     * Its only statement is redraw(), which is fake_simple_button(MLEV_REDRAW),
+     * and that walks Canon's GUI structures through the gui_main_struct
+     * (0x4BD0) and gui_task_list (0xFCFC) addresses still taken from the 5D4;
+     * neither value occurs anywhere in this ROM.  PropMgr dies inside the
+     * button injection, and every display update on this body goes through
+     * PropMgr - black screen, healthy ML.
+     *
+     * Keep the notification, drop the injection until those two globals are
+     * found in the ROM. */
+    (void)ml_started;
+#else
     if (ml_started) redraw();
+#endif
 }
 
 #ifdef CONFIG_VARIANGLE_DISPLAY

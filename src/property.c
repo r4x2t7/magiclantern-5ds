@@ -107,9 +107,23 @@ global_property_handler(
             /* execute handler, if any */
             if (handler->handler != NULL)
             {
+#ifdef CONFIG_PROP_HANDLER_TRACE
+                /* Bring-up trace (2026-12-06): the property.c init is the one
+                 * that takes PropMgr down, and the registration itself is
+                 * proven good, so the culprit is one of these handlers.  One
+                 * line before, one line after: a "0Qb" without its "0Qa" is
+                 * the handler that died, and the entry number in the top
+                 * byte names it. */
+                extern void boot_log(const char *msg);
+                extern void boot_log_hex(const char *label, unsigned int v);
+                boot_log_hex("0Qb", ((unsigned)entry << 24) | (property & 0xFFFFFFu));
+#endif
                 //~ current_prop_handler = property;
                 handler->handler(property, priv, buf, len);
                 //~ current_prop_handler = 0;
+#ifdef CONFIG_PROP_HANDLER_TRACE
+                boot_log("0Qa");
+#endif
             }
         }
     }

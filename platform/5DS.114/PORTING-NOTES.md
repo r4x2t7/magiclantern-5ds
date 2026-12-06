@@ -1,0 +1,187 @@
+# EOS 5Ds (firmware 1.1.4) — port bring-up notes
+
+Status as of 2026-12-06: **the body boots with ML loaded and ML stays alive**,
+all 24 feature inits complete, the property system works, the display layer has
+been located on hardware and pixels written into it are visible on the rear
+screen. The ML menu / GUI tasks are still disabled, so there is no ML UI yet.
+
+Target: Canon EOS 5Ds, firmware 1.1.4, dual DIGIC 6. ROM dump used for
+everything below: 32 MB at `0xFE000000`.
+
+---
+
+## 1. Verified addresses
+
+These were read out of **this ROM's own disassembly**, not carried over from
+another port. `platform/5DS.114/stubs.S` has the details next to each entry.
+
+| Symbol | Address | How it was confirmed |
+|---|---|---|
+| `gui_main_struct` | **0x4B80** | Canon's GUI main task `0xFE12B1F0` loads it into `r4` and then uses `[r4+0x30]` as `msg_queue`, `[r4+0x0C]` as `counter` — the same offsets as ML's struct. `GUI_Initialize` (`0xFE12B2AC`) stores `msg_queue_create("GuiMainQueue", 0x400)` into `[r4+0x30]`. |
+| `GUI_Control` | **0xFE12B396** | The function that references the `"GUI_Control"` debug string. It prints `GUI_Control(...)` through `DryosDebugMsg` and then tail-calls `0xFE12B188`, which writes a 16-byte event into a ring buffer at `0x1C7F0` (indexed by `[gui_main_struct+0x28]`, modulo `0x401`) and posts `[gui_main_struct+0x30]`. |
+| `_rgb_vram_info` | **0xDB5C** | Base `0xDB54` occurs exactly eight times in the ROM, all inside the screen module at `0xFE45Bxxx..0xFE45Dxxx`; `+8` / `+0xC` is the `rgb` / `bmp` split used by 5D4 and 7D2. Confirmed at runtime, see §3. |
+
+Runtime values printed from the card log at t ≈ 25 s:
+
+```
+rgb_ptr  = 0x034C6100      signature = 0x5652414D ("MARV")
+bitmap   = 0x032CBD00      width     = 960      height = 540
+```
+
+`0x034C6100 - 0x032CBD00 = 0x1FA400 = 960*540*4`, i.e. the described surface
+and its MARV header are contiguous: the layer is a **960×540 RGBA8888 plane**.
+This matches `FEATURE_VRAM_RGBA` in `src/bmp.h` (`BMPPITCH 960`,
+`BMP_VRAM_SIZE 960*540`) with no changes needed.
+
+**Still unverified / still 5D4 values** — every one of these appears zero times
+in this ROM and must not be called before it is re-derived:
+
+`gui_task_list 0xFCFC`, `XIMR_CONTEXT 0x4d1fc`, `XimrExe 0xFE1FD630`,
+`dialog_redraw 0xFE4C4C30`. Note that `XimrExe` turns out **not** to be needed
+for the OSD to update (§3).
+
+---
+
+## 2. Root causes found on hardware
+
+### 2.1 Err 70 at boot — CPU spinning inside the init task
+
+`platform_post_init()` probed the GUI layer with bounded busy-waits
+(`boot_busy_ms`). On this body both probes return NULL in the first
+milliseconds, so the loops ran their full budgets and spun on the CPU for about
+four seconds (`4×150 + 10×150 + 20×50 ms`) while Canon was still initialising.
+Canon's guard timer fires, Err 70 is raised, the body shuts down. ML itself was
+never the problem, which is why this looked like a boot-loader fault for hours.
+
+Fix: `CONFIG_BRINGUP_VRAM_NO_WAIT` (skip the poll entirely) plus registering a
+single `msleep(100)` when a test of the sleep itself is wanted
+(`CONFIG_BRINGUP_VRAM_MSLEEP`). A `msleep` is a syscall that yields; a busy
+loop starves Canon's own init.
+
+### 2.2 Black screen — a property handler injected a fake key into the wrong struct
+
+`src/zebra.c`'s `PROP_LV_OUTPUT_TYPE` handler calls `redraw()`, which is
+`fake_simple_button(MLEV_REDRAW)` — it posts an event into Canon's GUI queue
+through `gui_main_struct` and `gui_task_list`. Both were 5D4 copies (`0x4BD0`,
+`0xFCFC`) and both are absent from this ROM, so the instant an LV output
+property arrived, Canon's PropMgr wrote into unrelated memory and died. The
+body then black-screened with ML still running and still logging.
+
+Fix: `CONFIG_BRINGUP_NO_REDRAW_FROM_PROP`. The corrected `0x4B80` /
+`0xFE12B396` are in place, but injection stays off until the event code is
+verified — see §4.
+
+### 2.3 Err 70, second form — SD card I/O during Canon's boot window
+
+`module_load_task()` starts with the heaviest card traffic in the port:
+`FIO_GetFileSize("ML/MODULES/LOADING.LCK")`, a `FIO_CreateFile` + write +
+close, then `_module_load_all(0)`'s directory scan, all through ML's own FIO
+hooks, all inside Canon's initialisation window. That alone is enough to raise
+Err 70.
+
+The same thing happens with the boot log if it is flushed too often: the log
+lock is held for the whole write, property handlers run in Canon's PropMgr
+task, so a busy log turns into blocking SD transactions on Canon's threads.
+
+**Rule for this port: no SD card I/O while Canon is still booting.** Module
+scanning is deferred by `CONFIG_BRINGUP_DEFER_MODULE_LOAD`
+(`CONFIG_BRINGUP_MODULE_LOAD_DELAY_MS 20000`), the log is flushed at most once
+per 250 ms, and only one file is written.
+
+### 2.4 Not a bug, but worth recording
+
+`FIO_CreateFile()` on this port does **not** truncate an existing name — it
+appends another directory entry with the same name. Four `B2.TXT` entries
+accumulated on the card, reads landed on stale ones, and several test runs
+looked like they had produced no log at all. `boot_log_flush_to()` now deletes
+the name in a loop before creating it.
+
+---
+
+## 3. Display: pixels are live without XimrExe
+
+With the pointer confirmed, a build painted two opaque blocks straight into
+`rgb_vram_info->bitmap_data`, with no Ximr call, no `refresh_yuv_from_rgb()` and
+no ML drawing code:
+
+* block A at `x = 0..199` painted `0xFFFF0000`
+* block B at `x = 220..419` painted `0xFF00FF00`
+
+Both appeared on the rear screen, **A narrower than B**. That is exactly the
+crop predicted by `src/bmp.h`: the visible region is 720×480 inside the 960×540
+surface, i.e. it starts at `x = 120` (`BMP_W_MINUS -120`) and `y = 30`
+(`BMP_H_MINUS -30`). Block A loses its first 120 columns, block B does not.
+
+Consequences:
+
+1. The layer is composited by the body on its own; **`XimrExe` is not needed**
+   to make ML drawing visible, so the missing 5D4 address can be dropped.
+2. The `BMP_W_MINUS/-120`, `BMP_H_MINUS/-30` crop in `src/bmp.h` is correct for
+   5DS and can stay.
+3. Drawing must happen after Canon has filled `_rgb_vram_info` (t > ~10 s),
+   not in `platform_post_init()`.
+
+---
+
+## 4. Open items
+
+* Enable the GUI / menu tasks with `rgb_vram_info` initialised late, and check
+  that `refresh_yuv_from_rgb()` without the `XimrExe` call keeps the OSD alive.
+* `PROP_LV_OUTPUT_TYPE` injection: retry only after `MLEV_REDRAW`'s event code
+  and `gui_main_struct+0x30` are both validated at runtime (the queue is 0 until
+  `GUI_Initialize` runs, so a NULL-queue guard is required regardless).
+* Re-derive `gui_task_list`, `XIMR_CONTEXT`, `dialog_redraw` from this ROM.
+* Large partitions / exFAT, once the UI is up.
+
+---
+
+## 5. Bring-up switches
+
+All of them live in `platform/5DS.114/features.h` with the evidence for the
+current setting written above each `#define`. Summary:
+
+| Switch | Present setting | Meaning |
+|---|---|---|
+| `CONFIG_BRINGUP_VRAM_NO_WAIT` | on | no GUI poll in `platform_post_init()` — the Err 70 fix |
+| `CONFIG_BRINGUP_VRAM_MSLEEP` | on | one `msleep(100)` where the poll used to be |
+| `CONFIG_BRINGUP_VRAM_PROBE` | on | read-only probe of the MARV at t≈25 s |
+| `CONFIG_BRINGUP_VRAM_DRAW_TEST` | on | paint two blocks, read them back 10 s later |
+| `CONFIG_BRINGUP_NO_REDRAW_FROM_PROP` | on | no fake key from property handlers |
+| `CONFIG_BRINGUP_DEFER_MODULE_LOAD` | on | card scan waits 20 s |
+| `CONFIG_PARK_INIT_TASK_RETURN` | on | park after Canon's init_task returns |
+| `CONFIG_BRINGUP_SKIP_CONSOLE_TASK` etc. | off | task bisect helpers |
+| `CONFIG_BRINGUP_INIT_SKIP` | `"|"` | init bisect helper, empty = run all |
+| `CONFIG_BRINGUP_INIT_TASK_*`, `STEAL_ONLY`, `NO_PASSTHROUGH_PATCHES` | off | boot-layer bisect helpers used earlier |
+
+## 6. Build
+
+```
+export PATH="/c/Users/jw/arm-toolchain/shim:/c/msys64/usr/bin:$PATH"
+make ARM_BINPATH=/c/Users/jw/arm-toolchain/bin build/autoexec.bin
+```
+
+The produced `autoexec.bin` must have an XOR checksum of 0 over the whole file
+and a valid footer; the port truncates the first 512 bytes of the first
+firmware block into the footer. Check with:
+
+```
+python -c "d=open('build/autoexec.bin','rb').read();x=0
+for b in d: x^=b
+print(len(d), hex(x))"
+```
+
+## 7. Boot log
+
+`src/init.c` writes an in-RAM boot log and flushes it to `B2.TXT` in the card
+root, at most once per 250 ms, starting right after `_mem_init`. Markers are
+two-character tags followed by a payload:
+
+| Tag | Meaning |
+|---|---|
+| `01`..`09` | loader / memory / patch stages |
+| `07ok` / `07skip` | a feature init returned / was skipped |
+| `0TC` / `0TR` | `task_create()` name / returned id |
+| `0MM` | module-load deferral |
+| `0P` / `0Q` | property notification / handler entry+exit trace |
+| `0H alive` | heartbeat, every 5 s |
+| `P5` / `P6` | display probe / draw test |

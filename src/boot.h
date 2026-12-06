@@ -48,6 +48,58 @@ static int my_init_task(int a, int b, int c, int d)
      * create_init_task - i.e. that the whole loader chain succeeded. */
     BOOT_LED_ALIVE_HOOK();
 
+#ifdef CONFIG_BRINGUP_MINIMAL_INIT_TASK
+    /* ===== BISECT STEP 7 (2026-12-06, 14:50) =====
+     *
+     * Steps 1-5 removed ML's tasks and module inits one by one and Err 70 did
+     * not move, but one block was in every single one of those builds:
+     * boot_post_init_task().  It is not a "module init" - it is called
+     * directly from here and it still, in every build so far:
+     *
+     *   - calls platform_post_init()                 (5DS stubs)
+     *   - waits for rbga XIMR / rgb_vram_preinit()   (5D4 addresses!)
+     *   - calls bmp_vram_raw(), msleep(), DebugMsg()
+     *
+     * This build runs none of that.  The wrapper does four things only:
+     * write a log line, call Canon's init_task, write a second log line, and
+     * then park.  If the body still reports Err 70 with a log proving both
+     * lines were reached, then every line of ML in post_init is innocent and
+     * the fault is the boot layer (relocation / patches / the 282 KB steal).
+     * If it boots normally, the fault is inside that block and we bisect it.
+     *
+     * Card access starts at t=5 s (as in the tested deferred-I/O build) so a
+     * 20 s power cycle still leaves a complete log behind. */
+    {
+        extern void boot_log(const char *msg);
+        extern void boot_log_hex(const char *tag, unsigned int val);
+        extern int boot_log_flush_enabled;
+        extern void _find_ml_card(void);
+
+        init_task_func init_task_func = &init_task;
+
+        boot_log("0M wrapper entry - no ML init at all");
+        int ans_min = init_task_func(a, b, c, d);
+        (void) ans_min;
+        boot_log("0M Canon init_task returned");
+
+        for (int tick = 0; ; tick++)
+        {
+            msleep(5000);
+            if (tick == 1)
+            {
+                _find_ml_card();
+                boot_log_flush_enabled = 1;
+            }
+            boot_log_hex("0M alive", (unsigned int) tick);
+        }
+
+        /* Never reached: the loop above has no exit condition.  Stated
+         * explicitly so the "non-void function may fall off the end" warning
+         * (-Werror on this build) stays quiet. */
+        __builtin_unreachable();
+    }
+#else
+
 #ifdef ARMLIB_OVERFLOWING_BUFFER
     // An overflow in Canon code may write a zero right in the middle of ML code
     uint32_t * backup_address = 0;
@@ -127,7 +179,26 @@ static int my_init_task(int a, int b, int c, int d)
     boot_post_init_task();
 
     qprintf("[BOOT] my_init_task completed.\n");
+
+#if defined(CONFIG_PARK_INIT_TASK_RETURN)
+    /* Canon's init_task came back.
+     *
+     * Every working port relies on it never doing so: the whole post_init
+     * block above is only reachable BECAUSE it returned here.  A DryOS task
+     * entry point is not allowed to return - the scheduler expects the task
+     * to either loop or delete itself, and returning unwinds into code that
+     * never planned for it.  The observable symptom is a body that boots,
+     * lives for a few seconds and then reports Err 70 with no assert log,
+     * which is exactly what this port does with every module and task
+     * disabled.  Park instead of returning. */
+    extern void boot_log(const char *msg);
+    boot_log("0I init_task returned - parking forever");
+    while (1)
+        msleep(1000);
+#endif
+
     return ans;
+#endif  /* closes the #else of CONFIG_BRINGUP_MINIMAL_INIT_TASK */
 }
 
 /** Zeroes out bss */

@@ -31,20 +31,322 @@
  * mirror during bring-up and revisit it once the main init chain completes. */
 #define CONFIG_BVRAM_MIRROR_SKIP
 
-/* BISECT STEP 1 (2026-12-06).
+/* BISECT STEP 10 (2026-12-06, 15:10) - "one msleep, nothing else".
  *
- * All module inits reported "07ok" and ML's tasks stayed up for 30 s, yet the
- * body still showed Err 70 about 8 s into the boot.  Returning successfully
- * does not prove an init left Canon's state alone, so this build removes the
- * whole module-init chain in one move and keeps the rest identical.
+ * Step 9 booted normally AND its log answered the data question outright:
  *
- * Remove this define to get the normal build back. */
-#define CONFIG_BRINGUP_SKIP_ALL_INITS
-/* ...and no ML task either, so nothing of ours runs concurrently with Canon
- * and nothing of ours touches a Canon structure.  What is left is purely the
- * boot layer: relocation, the user_mem steal, task_dispatch_hook, and a parked
- * init task that only writes the card log. */
-#define CONFIG_BRINGUP_SKIP_ALL_TASKS
+ *     P4  preinit ptr = 0x00000000
+ *     P4b raw     ptr = 0x00000000
+ *
+ * Both are NULL on this body, so in the old build every bounded poll ran its
+ * full count (4 x 150 ms + 10 x 150 ms + 20 x 50 ms, about 4 s of spinning)
+ * before post_init could go on.  With no waiting at all the body boots, so
+ * the two reads are innocent and the fault is somewhere in the waiting.
+ *
+ * This build keeps the reads and adds exactly one syscall-based sleep, with a
+ * log line on each side of it.  One boot decides the two halves of the wait:
+ *
+ *   Err 70 -> msleep() inside the init task at this point is the fault, and
+ *             the busy waits are not; the park loop at the end (which also
+ *             uses msleep, but only after ml_init exists) becomes interesting
+ *   normal -> msleep is fine and the fault is the ~4 s of busy spinning, i.e.
+ *             the init task being kept from finishing
+ */
+#define CONFIG_BRINGUP_VRAM_NO_WAIT
+#define CONFIG_BRINGUP_VRAM_MSLEEP
+
+
+
+/* BISECT STEP 5 (2026-12-06, 14:40).
+ *
+ * Step 4 disproved the "init task returns" theory: the build logs
+ * "0I init_task returned - parking forever" and the body still reports Err 70
+ * while ML keeps ticking for 20 s.
+ *
+ * That leaves one class of interaction with Canon that has never actually been
+ * removed in any test so far: card I/O.  Even the "quiet boot" build buffered
+ * only the *log*, while ml_init still called _find_ml_card(), _load_fonts()
+ * and config_load() in the first second - i.e. three file operations on the
+ * card while Canon is still bringing up its own card driver.  Err 70 is
+ * exactly the code Canon uses when a subsystem fails to initialise.
+ *
+ * This build defers every one of those to t=15 s, past the point where the
+ * error normally appears, and keeps the log in RAM until then.
+ *
+ *   no Err 70  -> card I/O during Canon's startup is the fault; the fix is to
+ *                 open the card late, which is harmless for ML
+ *   still 70   -> card I/O is innocent and the fault is in the boot layer
+ *                 itself (relocation, the four ROM patches, the user_mem steal
+ *                 or the init_task swap) */
+#define CONFIG_BRINGUP_NO_CARD_EARLY
+
+/* BISECT STEP 4 (2026-12-06, evening).
+ *
+ * Step 1/2 left only the boot layer running - no module init, no ML task -
+ * and the body still reported Err 70 about eight seconds in, with 765 KB of
+ * Canon's pool free.  The boot log then showed "P0 post_init entered" and
+ * "P1 platform_post_init ok", which are only reachable AFTER Canon's
+ * init_task returns.  On every working port it never returns.  Here it does,
+ * so my_init_task falls through to `return ans` - a return from a DryOS task
+ * entry point, which unwinds into a scheduler that never expected it.
+ *
+ * This define parks the init task forever instead of returning, so the boot
+ * no longer depends on Canon's task never coming back. */
+#define CONFIG_PARK_INIT_TASK_RETURN
+
+/* BISECT STEP 13 (2026-12-06, 15:20) - "second half of the init chain off".
+ *
+ * Step 12 skipped bmp_init alone and the body was still black, so bmp_init is
+ * not the culprit on its own.  All 24 inits return successfully, ML stays
+ * alive, and Canon alone fails to bring the display up, so the offender has to
+ * be found by elimination rather than by a log line.
+ *
+ * Skip-list bisection is the cheapest way: this build keeps the first twelve
+ * inits (module.c, fio-ml.c, debug, exmem, bmp_init, config, tweaks.c,
+ * lens_info, lens, property.c, movtweaks.c, help_menu) and skips the rest.
+ *
+ *   normal -> the culprit is in the second half; split that half next
+ *   black  -> it is in the first half; split that one instead
+ *
+ * Note for the timing hypothesis: if BOTH halves are black, then no single
+ * init is at fault and the problem is cumulative - the boot simply takes too
+ * long with the whole chain enabled, which needs a different answer. */
+/* BISECT STEP 15 (2026-12-06, 15:40) - "property.c alone".
+ *
+ * Step 14 (five Canon-facing inits off) booted, so the culprit is one of
+ * those five.  Reading them killed four:
+ *
+ *   fio_init()        menu_add() + CARD_A_MAKER strings only
+ *   exmem_init()      three create_named_semaphore() calls
+ *   lens_init()       one semaphore, one menu_add(), one struct field
+ *   lens_info_init()  lvinfo_add_items(), pure ML
+ *
+ * only property.c is left, and it is the one that talks to Canon:
+ *
+ *   prop_reset_registration() -> prop_register_slave(property_list,
+ *       actual_num_properties, global_property_handler, NULL,
+ *       global_token_handler)
+ *
+ * That call hands PropMgr a callback table.  The trace on the card backs it
+ * up: "0P calls" never appears, so fewer than 512 notifications arrived, and
+ * after the boot log was flushed at t=15 s there is not one more "0P prop"
+ * line while "0H alive" keeps counting.  Canon's PropMgr is dead, and every
+ * display update on this body goes through PropMgr - hence a black screen
+ * with a perfectly healthy ML.
+ *
+ *   normal -> property.c confirmed; the fix is to find the real
+ *             prop_register_slave for 5DS and register properly
+ *   black  -> the fault is in PropMgr-independent ground and the
+ *             bookkeeping inits need bisecting
+ */
+/* BISECT STEP 17 (2026-12-06, 16:05) - "the handler that died".
+ *
+ * Step 16 traced every property handler on the card.  Exactly one "0Qb" has
+ * no matching "0Qa":
+ *
+ *     0Qb=0x7A030030        entry 0x7A (122), property 0x030030
+ *
+ * The handler table in the ELF puts entry 122 at _prop_handler_
+ * PROP_LV_OUTPUT_TYPE in zebra.c:392, and its whole body is
+ *
+ *     if (ml_started) redraw();
+ *
+ * redraw() is fake_simple_button(MLEV_REDRAW), which walks Canon's GUI
+ * through gui_main_struct (0x4BD0) and gui_task_list (0xFCFC) - both still
+ * the 5D4 values, and neither occurs once in this 36 MB ROM.  Injecting a
+ * button through those lands somewhere random, PropMgr dies, and the body
+ * goes black while ML keeps ticking.
+ *
+ * This build keeps the notification and only drops the injection, so the
+ * property system can be judged on its own.  When the two GUI globals are
+ * found in the ROM, remove CONFIG_BRINGUP_NO_REDRAW_FROM_PROP and the
+ * overlays come back. */
+#define CONFIG_PARK_INIT_TASK_RETURN
+/* BISECT STEP 26 (2026-12-06, 16:20) - "back to the level that used to work".
+ *
+ * Corrected reading of step 24: the minimal build BOOTED (the log stops after
+ * two heartbeats because the camera was switched off, not because it died).
+ *
+ *     minimal, no inits, no tasks   -> boots
+ *     full inits, three tasks       -> Err 70  (steps 21, 22, 23)
+ *     same thing two hours earlier  -> boots, and shot a photo (step 18)
+ *
+ * So the fault is inside the twenty-four inits or the three tasks, but it was
+ * not there when this level was first built, and nothing executed has changed
+ * since: GUI_Control is referenced zero times in the image, and a DATA_PTR
+ * value cannot alter code for a symbol nobody reads.  Either this level fails
+ * intermittently, or some of the recent "70" readings were not actually this
+ * image failing.
+ *
+ * This build is that level, unchanged and freshly linked.  Two boots on it
+ * settle which of the two it is. */
+/* no skip list - every module init runs in this build */
+#define CONFIG_BRINGUP_INIT_SKIP "|"
+/* BISECT STEP 27 (2026-12-06, 16:35) - "the logger is the suspect, not the code".
+ *
+ * Steps 24 and 26 line up like this:
+ *
+ *     no inits, no tasks            -> boots   (172 byte log)
+ *     twenty-four inits + 3 tasks   -> Err 70  (6.8 KB log, twice in a row)
+ *
+ * but that same second configuration booted and shot a photo earlier today, and
+ * nothing executed has changed since.  The one thing that DID change is when
+ * and how often the log reaches the card:
+ *
+ *   - boot_log() takes a global flag on entry and keeps it until it returns;
+ *   - boot_log_flush_to() - FIO_RemoveFile, FIO_CreateFile, 7 KB write,
+ *     FIO_CloseFile - runs INSIDE that window, at most every 250 ms;
+ *   - the property trace fires from Canon's own PropMgr task, and Canon sends
+ *     several hundred notifications during boot.
+ *
+ * So from the moment the card is opened (t=10 s) Canon's property thread is
+ * being stalled on blocking SD transactions, several times per second, exactly
+ * while the body is finishing its own initialisation.  The minimal build does
+ * the same I/O but writes 172 bytes three times in total, which is why it
+ * survives: the problem is volume, not the presence of I/O.
+ *
+ * This build turns the property trace off and changes nothing else.  The trace
+ * has already done its job - it named zebra.c:392 as the handler that killed
+ * PropMgr - so the volume it produces is now pure cost.
+ *
+ *   boots  -> the logger was the trigger; the inits and the three tasks are
+ *             innocent, and logging has to be reworked before it is turned
+ *             back on (RAM buffer, flush only after boot settles, or on the
+ *             shutdown property)
+ *   Err 70 -> logging is not it, and the split moves to inits versus tasks
+ */
+/* #define CONFIG_PROP_HANDLER_TRACE */
+/* BISECT STEP 28 (2026-12-06, 16:40) - "inits without tasks".
+ *
+ * Step 27 turned the property trace off: still Err 70.  The logger's volume is
+ * therefore not what breaks the boot, and the last two candidates are the
+ * twenty-four module inits and the three ML tasks.  This build separates them
+ * along that line only:
+ *
+ *     all twenty-four inits run, no ML task is ever created
+ *
+ *   boots  -> the inits are clean and the fault is in a task (console_task is
+ *             the only one of the three that ever draws, through bmp_printf and
+ *             therefore through the VRAM pointers still taken from the 5D4)
+ *   Err 70 -> the inits carry it, and the next cut is inside those twenty-four
+ */
+/* BISECT STEP 31 result: module_task with its scan deferred 20 s -> BOOTS.
+ *
+ * So the module loader was never broken, it was just early: two unrelated
+ * features (the log flusher and the module scanner) both broke the boot the
+ * same way, by touching the card while the body was still starting.  Deferring
+ * the scan is enough, and module_task can stay.
+ *
+ * STEP 32 is the last unknown.  Everything is now enabled except
+ * console_task: twenty-four inits, module_task (deferred), debug_task, and the
+ * property system.  console_task was switched off back in step 29 and has not
+ * been judged on its own since.  It is the only task of the three that writes
+ * to the display - through bmp_printf and bmp_draw_rect, i.e. through the VRAM
+ * pointers that are still 5D4 values (rgb_vram_info 0xDB5C appears nowhere in
+ * this ROM).  If the body dies here, that pointer is the reason and finding the
+ * real one becomes the next job; if it boots, the port is whole at the task
+ * level and only the display addresses are missing.
+ */
+/* all three ML tasks run in this build */
+#define CONFIG_BRINGUP_DEFER_MODULE_LOAD
+#define CONFIG_BRINGUP_MODULE_LOAD_DELAY_MS 20000
+/* BISECT STEP 32 result: twenty-four inits + all three tasks -> BOOTS, and the
+ * body stayed alive for more than a minute of heartbeats while Canon's own UI
+ * kept answering keys.  The task layer is done; nothing of ML's is fighting
+ * Canon any more, as long as card work waits until the body has settled.
+ *
+ * What is left is the display.  Every GUI task is still disabled because every
+ * one of them draws, and drawing needs Canon's MARV structures:
+ *
+ *   _rgb_vram_info  = 0xDB5C, base 0xDB54 + 8
+ *   bmp_vram_info   = 0xDB60, base 0xDB54 + 12
+ *
+ * The base is solid - 0xDB54 occurs exactly eight times in this ROM, all inside
+ * the screen module at 0xFE45Bxxx..0xFE45Dxxx, and the +8 / +0xC split is what
+ * 5D4 and 7D2 both use.  What has never been tested is whether the *variables*
+ * hold a pointer at runtime.  The old build only ever read them in the first
+ * second, got NULL, and spun in `while (!rgb_vram_preinit()) msleep(100);` -
+ * which on hardware looked like "slow blinks stop at 11, screen stays black".
+ *
+ * STEP 33 therefore adds a read-only probe at t ~ 25 s: the pointer, and if it
+ * looks like memory, the signature and the six fields of the MARV it points at.
+ * MARV's signature is the string "MARV", so a wrong address is easy to spot.
+ * Nothing is drawn and nothing is refreshed - this is a measurement. */
+#define CONFIG_BRINGUP_VRAM_PROBE
+/* BISECT STEP 34 (2026-12-06, 16:50) - "the pointer is real, so paint on it".
+ *
+ * Step 33's probe came back clear:
+ *
+ *     P5 rgb_ptr=0x034C6100   P5 sig    =0x5652414D   <- "MARV"
+ *     P5 bmpdata=0x032CBD00   P5 width  =0x000003C0   <- 960
+ *     P5 height =0x0000021C   <- 540   (0x034C6100 - 0x032CBD00 = 960*540*4)
+ *
+ * So _rgb_vram_info = 0xDB5C is correct, the MARV layout matches, and the
+ * surface is a 960x540 RGBA layer - exactly what FEATURE_VRAM_RGBA assumes.
+ * P5 raw was still 0 only because ML's own rgb_vram_info copy is never set:
+ * rgb_vram_preinit() ran at t=0.2 s, when Canon had not filled the global yet.
+ *
+ * Which means the remaining unknown is not an address but a mechanism: does
+ * this body composite that surface every frame by itself, or only when XimrExe
+ * is poked?  XimrExe and XIMR_CONTEXT are still 5D4 values, so the answer
+ * decides whether the RGB path can be finished without more reverse work.
+ *
+ * This build paints two raw blocks - 0xFFFF0000 and 0xFF00FF00 - at the
+ * top-left corner, with no Ximr, no refresh_yuv_from_rgb, no ML drawing code.
+ * Seeing them means the surface is live; the colours also give the channel
+ * order.  Ten seconds later it reads the same pixels back to see whether Canon
+ * overwrote them. */
+#define CONFIG_BRINGUP_VRAM_DRAW_TEST
+/* BISECT STEP 20 (2026-12-06, 15:58) - "injection back, Err 70 back".
+ *
+ * Step 19 turned the injection on with the two GUI values rebuilt from this
+ * ROM (GUI_Control 0xFE12B396, gui_main_struct 0x4B80).  The body answered
+ * with Err 70 again, and the card log ends like this:
+ *
+ *     0P prop=0x80010001                 <- PROP_TERMINATE_SHUT_REQ
+ *     0Qb=0x6F010001                     <- and never returns
+ *
+ * That property is Canon announcing that it is shutting down, i.e. the error
+ * had already happened before it.  Every handler before it returned normally
+ * (0Qa present), so nothing wedged inside the notification path itself: the
+ * injected GUI event was consumed asynchronously by Canon's GUI task, and
+ * that task is what failed.  Two candidates remain, and neither can be
+ * settled from the log alone:
+ *
+ *   a) the event code (MLEV_REDRAW) has no meaning on this body's GUI, or
+ *   b) the value at 0x4B80+0x30 is not the queue GUI_Control expects.
+ *
+ * So injection goes off again - a body that boots and shoots beats a body
+ * with a half-working overlay - and instead of guessing, this build asks the
+ * GUI structures themselves.  Right after ml_started is set, init.c reads
+ * 0x4B80+0x00/0x0C/0x28/0x30 and the event buffer pointer, and writes them to
+ * the card as "0G gui *".  Reading cannot wedge anything; a wrong address
+ * just shows up as a number that makes no sense. */
+#define CONFIG_BRINGUP_NO_REDRAW_FROM_PROP
+
+/* BISECT STEP 18 (2026-12-06, 16:20) - "three ML tasks, display paths skipped".
+ *
+ * With the zebra handler no longer injecting buttons, the body boots with the
+ * full module-init chain and a working property system.  What is still off is
+ * ML itself: CONFIG_BRINGUP_SKIP_ALL_TASKS kept all seventeen of our tasks
+ * from ever being created, so there is no menu, no console, no overlays -
+ * just a normal camera with a shadow of ML inside it.
+ *
+ * This build allows the three tasks that cannot touch a graphical Canon
+ * structure - console_task, module_task, debug_task - and nothing else
+ * (that is the keep[] list in ml_task_wanted()).  Both display paths stay
+ * skipped (refresh_yuv_from_rgb via CONFIG_VRAM_REFRESH_SKIP, button
+ * injection via CONFIG_BRINGUP_NO_REDRAW_FROM_PROP), so no task can reach
+ * the 5D4 VRAM or GUI addresses that are still unfound.
+ *
+ *   normal -> the task mechanic itself is sound, and the remaining tasks can
+ *             be released as soon as gui_main_struct / gui_task_list /
+ *             rgb_vram_info have real 5DS addresses
+ *   Err 70 / black -> one of these three is not as innocent as it looks
+ */
+/* ML's own tasks: the three harmless ones run, the rest stay off until the
+ * GUI globals are found.  Removing CONFIG_BRINGUP_SKIP_ALL_TASKS is what
+ * releases console_task / module_task / debug_task (see ml_task_wanted). */
 
 // A blank features.h still has many features defined.
 // Undef some broken or dangerous ones.

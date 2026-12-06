@@ -167,6 +167,36 @@ my_task_dispatch_hook(
 /* card log, defined further down; used by call_init_funcs() above it */
 void boot_log(const char *msg);
 
+#ifdef CONFIG_BRINGUP_INIT_SKIP
+/** Is this init function named in CONFIG_BRINGUP_INIT_SKIP?
+ *
+ * The list is written as "|name1|name2|" and matching is exact, so "lens"
+ * does not match "lens_info".  Hand-rolled on purpose: this runs before
+ * anything else is trusted, and it needs no library at all.
+ */
+static int init_name_is_skipped(const char *name)
+{
+    const char *list = CONFIG_BRINGUP_INIT_SKIP;
+    int n = 0;
+    while (name[n])
+        n++;
+
+    for (const char *p = list; *p; p++)
+    {
+        if (p > list && p[-1] != '|')
+            continue;
+
+        int i = 0;
+        while (i < n && p[i] == name[i])
+            i++;
+
+        if (i == n && p[n] == '|')
+            return 1;
+    }
+    return 0;
+}
+#endif
+
 /** Call all of the init functions  */
 static void
 call_init_funcs()
@@ -180,6 +210,16 @@ call_init_funcs()
 #if defined(POSITION_INDEPENDENT)
         init_func->entry = PIC_RESOLVE(init_func->entry);
         init_func->name = PIC_RESOLVE(init_func->name);
+#endif
+#ifdef CONFIG_BRINGUP_INIT_SKIP
+        /* Bisect by name: the log records "07skip" plus the name it skipped,
+         * so every boot states exactly which inits did not run. */
+        if (init_name_is_skipped(init_func->name))
+        {
+            boot_log("07skip");
+            boot_log(init_func->name);
+            continue;
+        }
 #endif
         /* Name first, "07ok" after it returns.  A name without a following
          * 07ok means that init func (or the DebugMsg below) is the crasher. */
@@ -434,6 +474,11 @@ static void led_fade(int arg1, void * on)
  * Written to the card root rather than ML/ because this card has no ML
  * directory yet, and FIO_CreateFile cannot create a missing parent.
  * ------------------------------------------------------------------------- */
+/* 8 KiB, not 32: see features.h step 21.  Every byte of this buffer is stolen
+ * from Canon's user pool (ml_reserved_mem = _bss_end - user_mem_start), and on
+ * this body the pool has no headroom - a 24 KiB bigger buffer turned "boots and
+ * shoots" into Err 70.  The log truncates its front and keeps the tail; that is
+ * the right trade when the alternative is no usable camera. */
 #define BOOT_LOG_CAP 8192
 
 /* Filled in by boot-d678.c from Canon's cstart struct, long before FIO exists.
@@ -442,12 +487,20 @@ static void led_fade(int arg1, void * on)
  * like a table already at its ceiling. */
 uint32_t ml_dryos_task_max;
 uint32_t ml_dryos_prio_max;
+uint32_t ml_dryos_user_start;
 uint32_t ml_dryos_user_len;
+uint32_t ml_boot_text_start;
+uint32_t ml_boot_bss_end;
 uint32_t ml_dryos_objs_start;
 uint32_t ml_dryos_objs_end;
 
 static char boot_log_buf[BOOT_LOG_CAP];
 static int  boot_log_len;
+
+/* Zero until the deferral experiment below decides the card is safe to talk
+ * to.  While it is zero boot_log() only appends to the RAM buffer, so the boot
+ * performs no card I/O at all before the chosen moment. */
+int boot_log_flush_enabled;
 
 /* Write the accumulated log to one file.  Separate name from the caller so the
  * same bytes can be mirrored - the card turned up completely empty once, which
@@ -455,6 +508,21 @@ static int  boot_log_len;
  * was lost", and two names tell those apart. */
 static void boot_log_flush_to(const char *name)
 {
+    /* Remove every existing directory entry with this name before creating it.
+     *
+     * On this port FIO_CreateFile on a name that already exists does not
+     * truncate: it ADDS a second directory entry.  After the last few boots
+     * the card root held four files all called B2.TXT, of lengths 7040, 7025,
+     * 7025 and 7025 - and an open then reads whichever twin the FAT driver
+     * returns, so a boot that wrote 7 KB could be read back as an older one,
+     * or as nothing at all ("this boot produced no log").  A delete only
+     * unlinks one entry at a time, hence the loop; the first failure means
+     * there is nothing left to remove. */
+    for (int i = 0; i < 8; i++)
+    {
+        if (FIO_RemoveFile(name) != 0) break;
+    }
+
     FILE *f = FIO_CreateFile(name);
     if (!f) return;
     FIO_WriteFile(f, boot_log_buf, boot_log_len);
@@ -517,14 +585,26 @@ void boot_log(const char *msg)
     boot_log_len += n;
     boot_log_buf[boot_log_len++] = '\n';
 
-    /* The card root has two FAT directory entries that both claim the name
-     * BOOTLOG.TXT: a delete only unlinks the first, and reads can land on the
-     * stale one, which made earlier runs look like they had produced nothing.
-     * ML/ has stayed clean throughout, so the log lives there now, single
-     * file, no mirrors. */
-    boot_log_flush_to("B2.TXT");      /* root - no subdirectory to resolve */
-    boot_log_flush_to("ML/B2.TXT");
-    boot_log_flush_to("ML/B3.TXT");   /* second name, same dir - cheap insurance */
+    /* Flush at most every 250 ms, to one file.
+     *
+     * This used to flush on EVERY logged line, and to three names at once.
+     * Once the property notification trace started, that meant hundreds of
+     * create/write/close cycles per second landing on the card in the middle
+     * of Canon's own initialisation - each one a blocking SD transaction.
+     * That is a plausible way to miss Canon's timing window and get Err 70,
+     * and it is also what multiplied the B2.TXT directory entries.  A quarter
+     * of a second still keeps the dying moment within a few lines, and one
+     * write per 250 ms cannot disturb anything. */
+    if (boot_log_flush_enabled)
+    {
+        static uint32_t last_flush;
+        uint32_t now = get_ms_clock();
+        if (now - last_flush >= 250)
+        {
+            last_flush = now;
+            boot_log_flush_to("B2.TXT");
+        }
+    }
     in_log = 0;
 }
 
@@ -563,7 +643,27 @@ static int ml_task_wanted(const char *name)
     (void) name;
     return 0;
 #else
-    static const char *keep[] = { "console_task", "module_task", "debug_task" };
+    /* BISECT STEP 28/29 (2026-12-06).
+     *
+     * Step 28 ran all twenty-four module inits with no ML task at all and the
+     * body booted, so the inits are clean and the fault sits in one of these
+     * three.  console_task is the only one that ever touches graphics: its
+     * stdout path is bmp_printf -> bmp.c -> the VRAM pointers, and those are
+     * still the 5D4 values that occur nowhere in this ROM.  module_task and
+     * debug_task do nothing until they are handed a message.
+     *
+     * CONFIG_BRINGUP_SKIP_CONSOLE_TASK removes it alone, keeping the other
+     * two, so a single boot separates "the console draws into a wrong address"
+     * from "task creation itself is the problem". */
+    static const char *keep[] = {
+#ifndef CONFIG_BRINGUP_SKIP_CONSOLE_TASK
+        "console_task",
+#endif
+#ifndef CONFIG_BRINGUP_SKIP_MODULE_TASK
+        "module_task",
+#endif
+        "debug_task"
+    };
 
     for (unsigned k = 0; k < sizeof(keep) / sizeof(*keep); k++)
     {
@@ -639,14 +739,36 @@ static void my_big_init_task()
     boot_log_hex("0D objs_start", ml_dryos_objs_start);
     boot_log_hex("0D objs_end", ml_dryos_objs_end);
     boot_log_hex("0D sizeof task", (unsigned int) sizeof(struct task));
+    /* Address sanity check.  0T pairs are captured in the loader, before
+     * DryOS starts; 0S pairs are the same symbols read here, after the GOT
+     * fixup.  If 0S == 0T == 0x800xxx, the image runs at its link address and
+     * Canon's pool (0x1CC400) does not overlap it at all.  If 0S reports
+     * 0x1CCxxx instead, the image was relocated into the pool and the steal is
+     * mandatory. */
+    boot_log_hex("0D user_start", ml_dryos_user_start);
+    boot_log_hex("0T text_start", ml_boot_text_start);
+    boot_log_hex("0T bss_end", ml_boot_bss_end);
+    {
+        extern uint32_t _text_start[], _bss_end[];
+        boot_log_hex("0S text_start", (unsigned int)(uintptr_t)_text_start);
+        boot_log_hex("0S bss_end", (unsigned int)(uintptr_t)_bss_end);
+    }
     boot_led_tick();        /* 1: DryOS handed control to ML's init task */
     _mem_init();
     boot_log("02 _mem_init ok");
     boot_led_tick();        /* 2: ML's heap and pools are ready */
 
     boot_log("02b before _find_ml_card");
+#ifndef CONFIG_BRINGUP_NO_CARD_EARLY
     _find_ml_card();
     boot_log("03 _find_ml_card ok");
+#else
+    /* Card access deferred (see CONFIG_BRINGUP_NO_CARD_EARLY).  Nothing below
+     * touches the card until the heartbeat loop opens it, so this boot can
+     * answer one question: does Canon's startup survive when ML keeps its
+     * hands off the card entirely? */
+    boot_log("03Z card access DEFERRED (no I/O early test)");
+#endif
     boot_led_tick();        /* 3: ML directory found on the card */
 
     /* The REQUIRE.SET probe has been REMOVED.  The "hold SET to skip ML"
@@ -702,8 +824,12 @@ static void my_big_init_task()
         qprintf("Error from apply_normal_patches: %d\n", err);
 #endif
 
+#ifndef CONFIG_BRINGUP_NO_CARD_EARLY
     _load_fonts();
     boot_log("04 _load_fonts ok");
+#else
+    boot_log("04Z fonts skipped (no card I/O early test)");
+#endif
     boot_led_tick();        /* 4: fonts loaded */
 
     // SJE not sure on best place to do this.  Before HELLO_WORLD is nice
@@ -781,8 +907,13 @@ static void my_big_init_task()
     #endif
 
     /* Read ML config. if feature disabled, nothing happens */
+#ifndef CONFIG_BRINGUP_NO_CARD_EARLY
     config_load();
     boot_log("08 config_load ok");
+#else
+    boot_log("08Z config_load skipped (no card I/O early test)");
+    _hold_your_horses = 0;
+#endif
     boot_led_tick();        /* 8: config read from card */
     
     debug_init_stuff();
@@ -863,6 +994,136 @@ static void my_big_init_task()
     for (int tick = 0; ; tick++)
     {
         msleep(5000);
+#if defined(CONFIG_BRINGUP_NO_CARD_EARLY) && !defined(CONFIG_BRINGUP_NO_CARD_AT_ALL)
+        /* Open the card at t=5 s, not t=15 s: a body that dies at 8 s with
+         * Err 70 never gets a second chance to write, and every short test
+         * session was silently producing no log at all. */
+        if (tick == 1)
+        {
+            extern int boot_log_flush_enabled;
+            _find_ml_card();
+            boot_log_flush_enabled = 1;
+            boot_log("0L card opened at t=15s - deferred I/O test");
+        }
+#endif
+#ifdef CONFIG_BRINGUP_VRAM_PROBE
+        /* Read-only probe of the two display pointers, four heartbeats in
+         * (t ~ 25 s), by which time the body has certainly filled them.
+         *
+         * The address itself is not in doubt: 0xDB54 occurs exactly eight times
+         * in this ROM, every one of them inside the screen module at
+         * 0xFE45Bxxx..0xFE45Dxxx, and the layout shared by 5D4 and 7D2 puts
+         * rgb_vram_info at base+8 and bmp_vram_info at base+0xC.  What has never
+         * been checked is whether those two variables actually hold anything at
+         * runtime - the old build proved only that reading them early returns 0,
+         * which is why rgb_vram_preinit() spun forever and the screen stayed
+         * black.
+         *
+         * Reading cannot break anything: a wrong pointer only turns into a
+         * number that makes no sense.  Nothing is drawn and nothing is
+         * refreshed here. */
+        if (tick == 4)
+        {
+            extern struct MARV * _rgb_vram_info;
+
+            unsigned int marv = (unsigned int) _rgb_vram_info;
+            boot_log_hex("P5 rgb_ptr", marv);
+
+            if (marv > 0x1000 && marv < 0x80000000)
+            {
+                /* struct MARV for DIGIC 6 is
+                 *   +0x00 signature ("MARV", i.e. 0x5652414D)
+                 *   +0x04 bitmap_data
+                 *   +0x08 opacity_data
+                 *   +0x0C flags
+                 *   +0x10 width
+                 *   +0x14 height
+                 *   +0x18 pmem
+                 * so the signature doubles as a validity check: a wrong pointer
+                 * almost never spells MARV. */
+                boot_log_hex("P5 sig    ", *(volatile unsigned int *)(marv + 0x00));
+                boot_log_hex("P5 bmpdata", *(volatile unsigned int *)(marv + 0x04));
+                boot_log_hex("P5 opacity", *(volatile unsigned int *)(marv + 0x08));
+                boot_log_hex("P5 flags  ", *(volatile unsigned int *)(marv + 0x0C));
+                boot_log_hex("P5 width  ", *(volatile unsigned int *)(marv + 0x10));
+                boot_log_hex("P5 height ", *(volatile unsigned int *)(marv + 0x14));
+                boot_log_hex("P5 pmem   ", *(volatile unsigned int *)(marv + 0x18));
+            }
+            else
+            {
+                boot_log("P5 rgb_ptr is NULL or implausible");
+            }
+
+            boot_log_hex("P5 raw    ", (unsigned int) bmp_vram_raw());
+        }
+#endif
+#ifdef CONFIG_BRINGUP_VRAM_DRAW_TEST
+        /* First drawing attempt, now that the pointer is proven.
+         *
+         * Step 33 read _rgb_vram_info at t=25 s and got
+         *   rgb_ptr   0x034C6100   sig "MARV"   width 960   height 540
+         *   bmpdata   0x032CBD00
+         * and 0x034C6100 - 0x032CBD00 = 0x1FA400 = 960*540*4, i.e. the layer
+         * is a 960x540 RGBA surface, exactly what FEATURE_VRAM_RGBA expects.
+         * So the address question is settled; what is still unknown is whether
+         * anything on this body composites that surface to the screen without
+         * XimrExe - and XimrExe is still a 5D4 address.
+         *
+         * This build answers that by simply putting pixels in it:
+         *
+         *   t=25 s  rgb_vram_preinit() (the step the old build spun on), then
+         *           two 200x100 blocks in the top-left corner, painted with
+         *           the raw values 0xFFFF0000 and 0xFF00FF00 so that the colour
+         *           you see also tells us the channel order
+         *   t=35 s  read those pixels back and write a third block elsewhere
+         *
+         * No Ximr, no refresh, no ML drawing code is involved - if the blocks
+         * show up, the surface is live and the whole RGB path opens up without
+         * needing XimrExe at all.  If they do not, the read-back at t=35 s
+         * still says whether Canon overwrote them (display layer alive) or the
+         * values are intact (we wrote the wrong buffer). */
+        if (tick == 4)
+        {
+            extern struct MARV * _rgb_vram_info;
+            uint8_t *dst = rgb_vram_preinit();
+
+            boot_log_hex("P6 preinit ", (unsigned int) dst);
+            boot_log_hex("P6 rgb_info", (unsigned int) rgb_vram_info);
+            boot_log_hex("P6 marv    ", (unsigned int) _rgb_vram_info);
+
+            if (dst)
+            {
+                volatile uint32_t *p = (volatile uint32_t *) dst;
+                for (int y = 0; y < 100; y++)
+                {
+                    for (int x = 0; x < 200; x++)
+                    {
+                        p[y * BMPPITCH + x]       = 0xFFFF0000u;  /* block A */
+                        p[y * BMPPITCH + 220 + x] = 0xFF00FF00u;  /* block B */
+                    }
+                }
+                boot_log_hex("P6 A       ", p[50 * BMPPITCH + 100]);
+                boot_log_hex("P6 B       ", p[50 * BMPPITCH + 320]);
+                boot_log("P6 drew two blocks at the top-left corner");
+            }
+            else
+            {
+                boot_log("P6 preinit returned NULL - nothing drawn");
+            }
+        }
+        if (tick == 6 && rgb_vram_info)
+        {
+            /* Did our pixels survive ten seconds of Canon drawing?  If they
+             * did, the compositor is not reading this surface every frame and
+             * XimrExe really is required.  If they were replaced by 0 or by
+             * something else, the surface is live and the problem is only
+             * knowing when to write it. */
+            volatile uint32_t *p = (volatile uint32_t *) rgb_vram_info->bitmap_data;
+            boot_log_hex("P6 A later ", p[50 * BMPPITCH + 100]);
+            boot_log_hex("P6 B later ", p[50 * BMPPITCH + 320]);
+            boot_log("P6 survival check done");
+        }
+#endif
         boot_log_hex("0H alive", (unsigned int) tick);
     }
 }
@@ -1086,25 +1347,51 @@ void boot_post_init_task(void)
      * debug formatter rather than at the frame buffer. */
     boot_led_mark_fast(12);
 
-    #ifdef FEATURE_VRAM_RGBA
-    /* Everything that used to be one silent loop is now split so that a single
-     * boot answers all of these separately:
-     *   does rgb_vram_preinit() fault?  does it ever return non-NULL?
-     *   does the frame buffer appear?  is the delay primitive usable at all?
+#ifndef CONFIG_BRINGUP_SKIP_VRAM_WAIT
+    /* ===== BISECT STEP 9 (2026-12-06, 15:05) =====
      *
-     * The polling waits use boot_busy_ms() instead of msleep(): msleep's stub
-     * resolves to 0x8000AC44, which lands in the middle of a table rather than
-     * in kernel code, so it is a suspect.  A busy wait needs no stub. */
-    boot_led_mark_fast(13);              /* entering the VRAM section */
+     * Step 8 removed this whole section and the body booted normally, so the
+     * fault is one of the four things that live here and nowhere else:
+     *
+     *   1. rgb_vram_preinit()  - reads Canon's MARV pointer and one field of it
+     *   2. bmp_vram_raw()      - reads Canon's bitmap structure
+     *   3. msleep(100)         - the syscall-based delay
+     *   4. the waiting itself  - up to ~7 s of spinning and sleeping inside the
+     *                            init task before it is allowed to finish
+     *
+     * This build does 1 and 2 exactly once each, logs both pointers, and skips
+     * 3 and 4 completely.  One boot therefore splits the four in half:
+     *
+     *   Err 70 -> the two reads, or the pointer they store, are the problem
+     *   normal -> the reads are harmless and the fault is the delay (the init
+     *             task not finishing for several seconds), not the data
+     */
+    boot_led_mark_fast(13);
 
+#ifdef FEATURE_VRAM_RGBA
     uint8_t *vram = rgb_vram_preinit();
-    boot_led_mark_fast(14);              /* returned without faulting */
+    boot_log_hex("P4 preinit ptr", (unsigned int) vram);
+#else
+    uint8_t *vram = bmp_vram_raw();
+#endif
+    boot_log_hex("P4b raw ptr", (unsigned int) bmp_vram_raw());
+    boot_led_mark_fast(14);
+    (void) vram;
 
-    if (vram)
-    {
-        boot_led_mark_fast(15);          /* Canon's GUI layer was already there */
-    }
-    else
+#ifdef CONFIG_BRINGUP_VRAM_MSLEEP
+    /* ===== BISECT STEP 10 (2026-12-06, 15:10) =====
+     * Step 9 showed both pointers are NULL on this body
+     * (rgb_vram_preinit -> 0, bmp_vram_raw -> 0), so in the old build every
+     * bounded poll below ran its full count and then slept.  With those polls
+     * removed the body boots, so the reads are innocent and the fault is in
+     * the waiting.  This single syscall sleep is the cheapest half of it. */
+    boot_log("P6 msleep before");
+    msleep(100);
+    boot_log("P6 msleep after");
+#endif
+
+#ifndef CONFIG_BRINGUP_VRAM_NO_WAIT
+    if (!vram)
     {
         /* Give the GUI layer at most ~3 s to appear.  The upstream code waits
          * forever, which is fine on a working port and useless on a fresh
@@ -1114,38 +1401,12 @@ void boot_post_init_task(void)
             boot_busy_ms(150);
             vram = rgb_vram_preinit();
         }
-
-        /* 16: gave up waiting - the layer never appeared.  Carrying on with a
-         * NULL vram is normally fatal for drawing, but it keeps the boot going
-         * far enough to see whether the rest of the chain is sound. */
         boot_led_mark_fast(16);
     }
-    #endif
 
-    // wait for firmware to initialize (bounded for the same reason as above)
     for (int i = 0; i < 10 && !bmp_vram_raw(); i++)
         boot_busy_ms(150);
-
-    /* 17: bmp_vram_raw() answered.  The screen should be alive at this point;
-     * if 17 shows but the LCD stays dark, the fault is in the display driver,
-     * not in our boot chain. */
     boot_led_mark_fast(17);
-
-    /* Standalone test of the delay primitive, deliberately placed AFTER the
-     * VRAM work so that a broken msleep can no longer hide that result.
-     * 19 = about to call it, 20 = it came back. */
-    boot_led_mark_fast(19);
-    msleep(100);
-    boot_led_mark_fast(20);
-
-    /* 21: reached the GUI wait.  On the previous build the camera rebooted
-     * between 20 and 21, and the only code there was a loop of msleep(50)
-     * calls - so msleep() survives exactly one call and dies on the second.
-     * The loop below therefore uses the stub-free busy wait, which tells us
-     * whether the rest of the boot is sound independent of the delay
-     * primitive.  Already observed on hardware, so this marker is fast now:
-     * the only SLOW blinks in the whole boot are the ML-stage ticks below. */
-    boot_led_mark_fast(21);
 
     for (int i = 0; i < 20; i++)
     {
@@ -1153,10 +1414,10 @@ void boot_post_init_task(void)
             break;
         boot_busy_ms(50);
     }
-
-    /* 22: the wait finished (either the flag was already set or the 2.5 s
-     * timeout expired - the difference is not important yet). */
+    boot_log("P7 gui wait done");
     boot_led_mark_fast(22);
+#endif
+#endif  /* !CONFIG_BRINGUP_SKIP_VRAM_WAIT */
 
     boot_log("P2 creating ml_init task");
     task_create("ml_init", 0x1e, 0x4000, my_big_init_task, 0 );

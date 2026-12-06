@@ -211,20 +211,32 @@ static void my_create_init_task(struct dryos_init_info *dryos, uint32_t init_tas
     }
 
     // replace Canon's init_task with ours
+#ifndef CONFIG_BRINGUP_STEAL_ONLY
     init_task = (uint32_t)my_init_task;
+#endif
 
     /* Stash the pool numbers before touching anything.  This runs long before
      * FIO exists, so the values are kept in RAM and reported later from the
      * card log.  task_max is the one that matters: ML adds 17 tasks of its own
      * and the IDs it gets back (106..119, then 2, 5, 19) suggest the table is
      * already at its ceiling. */
-    extern uint32_t ml_dryos_task_max, ml_dryos_prio_max,
+    extern uint32_t ml_dryos_task_max, ml_dryos_prio_max, ml_dryos_user_start,
                     ml_dryos_user_len, ml_dryos_objs_start, ml_dryos_objs_end;
+    extern uint32_t ml_boot_text_start, ml_boot_bss_end;
     ml_dryos_prio_max   = dryos->prio_max;
     ml_dryos_task_max   = dryos->task_max;
+    ml_dryos_user_start = dryos->user_mem_start;
     ml_dryos_user_len   = dryos->user_mem_len;
     ml_dryos_objs_start = dryos->sys_objs_start;
     ml_dryos_objs_end   = dryos->sys_objs_end;
+
+    /* The same two symbols read here, before DryOS has run and before any GOT
+     * fixup can have taken place, and again from init.c after the handover.
+     * Comparing the pairs tells us whether the image really runs at its link
+     * address (0x800000) or at RESTARTSTART (0x1CC400); every memory-steal
+     * decision depends on which answer is true. */
+    ml_boot_text_start = (uint32_t)(uintptr_t) &_text_start;
+    ml_boot_bss_end    = (uint32_t)(uintptr_t) &_bss_end;
 
     // user_mem_start must have the same alignment as the code section
     // of the ELF used during building ML binaries, or things like relocs don't work.
@@ -252,6 +264,16 @@ static void my_create_init_task(struct dryos_init_info *dryos, uint32_t init_tas
     }
 
     // steal memory from user_mem
+    //
+    // RESULT OF THE MEASUREMENT (2026-12-06): both formulas agree, and the
+    // pool starts at 0x211180 either way, so ML really does sit at 0x1CC400
+    // and the 282 KB figure is right.  That still leaves Canon with only
+    // 852 KB of its original 1.1 MB on a 50 MP dual-DIGIC body.
+    //
+    // This build therefore steals NOTHING, to test whether that 282 KB is
+    // what Err 70 is about.  If the body boots, the pool was the problem and
+    // the fix is to stop shrinking it; if it goes black instead, the image
+    // really is living on top of Canon's pool and the steal is mandatory.
     ml_reserved_mem = (uintptr_t)_bss_end - dryos->user_mem_start;
     qprint("[BOOT] reserving memory: "); qprintn(ml_reserved_mem); qprint("\n");
     qprint("       before: user_mem_start = "); qprintn(dryos->user_mem_start); qprint("\n");
@@ -432,6 +454,7 @@ copy_and_restart(int offset)
 
     // if firmware_entry calls code in the cstart reloc'd region,
     // we also need to patch that
+#if !defined(CONFIG_BRINGUP_NO_PASSTHROUGH_PATCHES)
 #if defined CONFIG_DIGIC_VI // seen on 750D, 5D4, 7D2, 80D
     patch_thumb_branch(BR_PRE_CSTART, (uint32_t)my_pre_cstart_func);
 #endif
@@ -441,6 +464,14 @@ copy_and_restart(int offset)
     // Our my_create_init_task wraps Canon create_init_task
     // and modifies OS memory layout to make room for ML
     patch_thumb_branch(BR_BZERO32, (uint32_t)my_bzero32);
+#else
+    /* Both of the patches above are pure pass-throughs: my_pre_cstart_func()
+     * only calls pre_cstart_func() (0xFE0EE2DC, verified to be exactly the
+     * target of the bl at BR_PRE_CSTART) and my_bzero32() only calls
+     * bzero32() (0xFE3F4518, verified to be exactly the target of the blx at
+     * BR_BZERO32).  They exist for tracing only, so this build leaves Canon's
+     * own calls alone - one less thing that can differ from stock. */
+#endif
     patch_thumb_branch(BR_CREATE_ITASK, (uint32_t)my_create_init_task);
 
     // Make sure that our self-modifying code clears the cache
