@@ -276,6 +276,51 @@ pixel: the surface went Canon `0xFFF0F0F0` → card `0xFF292929` → Canon
 
 ---
 
+### 3.5 Input: the key codes were already right
+
+Input was sampled, not taken over. ML's own path replaces Canon's GUI task and
+dispatches through `GMT_FUNCTABLE`; both are still 5D4 values and driving them is
+what killed PropMgr earlier. Instead the redraw task watches the request ring
+that `GUI_Control` (`0xFE12B396`) fills through `0xFE12B188`: 16-byte `struct
+event` records at `0x1C7F0`, 1025 of them, write index at
+`[gui_main_struct+0x28]` (`gui_main_struct` = `0x4B80`), and the entry is written
+under the **old** index before that index is incremented — so the slots that
+appeared since the last sample are `last .. idx-1`.
+
+Two mistakes made that ring look empty at first, and both were in the recorder:
+
+* it is never quiet. A `type=2 param=0x37` heartbeat goes in about forty times a
+  second; logged, it used up the whole budget within a second of the gate opening;
+* `boot_log`'s buffer is an 8 KB ring that drops its older half when it fills.
+  Five log lines per event produced ~17 KB, so the first presses were overwritten
+  before they could be read — the surviving sequence numbers started at `0x5C`.
+
+Once the noise is filtered and the buffer fits the run, each press is a clean
+burst in the log:
+
+```
+0x54 -> code -> 0x11 -> 0x0F
+```
+
+and the codes are exactly `gui.h`'s:
+
+| key | code | note |
+|-----|------|------|
+| MENU | `0x06` | |
+| INFO | `0x07` | |
+| Q | `0x1D` | |
+| SET | `0x04` press, `0x05` release | |
+
+The table had been copied from the 5D4 and was assumed; it is now measured. The
+`event` `obj` field is 1 on these button entries, and `type=1` entries (param
+`0x00/0x01/0x02/0x0B/0x0C`) are GUI state changes, not keys.
+
+`GUI_Control` also takes the same ring, so *presenting a keystroke does not
+consume it*: Canon's own handler still receives every event, which is why the
+verification build could watch keys while Canon's menus kept working.
+
+---
+
 ## 4. Open items
 
 * Release the GUI / menu / liveview tasks. The render pipeline is live

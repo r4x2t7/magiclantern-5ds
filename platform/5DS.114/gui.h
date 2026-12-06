@@ -1,6 +1,12 @@
 #ifndef _cameraspecific_gui_h_
 #define _cameraspecific_gui_h_
 
+/* Verified on 5DS hardware, 2026-12-06: each press arrives as a clean burst
+ * 0x54 -> code -> 0x11 -> 0x0F in the GUI request ring at 0x1C7F0, and the
+ * codes below are the ones actually observed - MENU 6, INFO 7, Q 0x1d, SET 4
+ * press / 5 release.  The table was copied from the 5D4 and it turns out to be
+ * correct for this body; it is no longer an assumption. */
+
 // button codes as received by gui_main_task
 // need to print those on screen
 #define BGMT_WHEEL_UP 0

@@ -320,6 +320,16 @@ void bringup_gui_event_sniff(void)
             bringup_key_show(p[1], p[2], p[3]);
         }
 #endif
+
+#ifdef CONFIG_BRINGUP_MENU_DEMO
+        /* Step 55: the same events, now driving something.  MENU opens the
+         * panel, Q or MENU closes it, any other key updates the readout. */
+        if (p[0] == 0)
+        {
+            extern int bringup_menu_demo_key(unsigned int);
+            bringup_menu_demo_key(p[1]);
+        }
+#endif
     }
 
     if (real) idle = 0;

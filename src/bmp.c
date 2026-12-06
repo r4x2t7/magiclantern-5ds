@@ -963,7 +963,7 @@ void bringup_present_test(void)
 #define KEYBOX_X 40
 #define KEYBOX_Y 40
 #define KEYBOX_W 330
-#define KEYBOX_H 160
+#define KEYBOX_H 196
 
 static unsigned int keybox_hist[5][3];
 static int keybox_n;
@@ -1021,27 +1021,30 @@ void bringup_key_show(unsigned int param, unsigned int arg, unsigned int obj)
 
     bmp_fill(COLOR_GRAY(6), KEYBOX_X, KEYBOX_Y, KEYBOX_W, KEYBOX_H);
     bmp_draw_rect(COLOR_GRAY(35), KEYBOX_X, KEYBOX_Y, KEYBOX_W, KEYBOX_H);
+    /* Canon's vsnprintf has no %u - it printed the letter u - so plain %d/%x
+     * only. */
     bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(70), COLOR_BG),
-               KEYBOX_X + 10, KEYBOX_Y + 6, "ML key echo  ev=%u", keybox_total);
+               KEYBOX_X + 10, KEYBOX_Y + 6, "ML key echo  ev=%d", keybox_total);
 
     int y = KEYBOX_Y + 28;
     for (int i = 0; i < keybox_n; i++)
     {
         if (i == 0)
-            bmp_draw_rect(COLOR_YELLOW, KEYBOX_X + 8, y + 2, 3, 16);
-
-        bmp_printf(FONT(i == 0 ? FONT_LARGE : FONT_MED,
-                        i == 0 ? COLOR_WHITE : COLOR_GRAY(60), COLOR_BG),
-                   KEYBOX_X + 18, y,
-                   "%02X", keybox_hist[i][0]);
-
-        if (i == 0)
         {
+            bmp_draw_rect(COLOR_YELLOW, KEYBOX_X + 8, y + 2, 3, 20);
+            bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG),
+                       KEYBOX_X + 18, y, "%x", keybox_hist[i][0]);
             bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(60), COLOR_BG),
-                       KEYBOX_X + 120, y + 4, "arg=%X obj=%X",
+                       KEYBOX_X + 120, y + 6, "arg=%x obj=%x",
                        keybox_hist[i][1], keybox_hist[i][2]);
+            y += 34;
         }
-        y += 26;
+        else
+        {
+            bmp_printf(FONT(FONT_MED, COLOR_GRAY(60), COLOR_BG),
+                       KEYBOX_X + 18, y, "%x", keybox_hist[i][0]);
+            y += 24;
+        }
     }
 
     ml_refresh_display_needed = 1;
@@ -1075,6 +1078,150 @@ void bringup_key_show(unsigned int param, unsigned int arg, unsigned int obj)
         boot_log_hex("P4 total  ", keybox_total);
         boot_log_hex("P4 rgba px", rgba[(KEYBOX_Y + 30 + 30) * w + KEYBOX_X + 120 + 40]);
     }
+}
+#endif
+
+#ifdef CONFIG_BRINGUP_MENU_DEMO
+/* Step 55: the first interactive thing on this body.
+ *
+ * The key codes are now measured, not inferred (the log shows each press as a
+ * clean burst 0x54 -> code -> 0x11 -> 0x0F, and the codes are MENU 0x06,
+ * INFO 0x07, Q 0x1D, SET 0x04 press / 0x05 release - the table copied from the
+ * 5D4 in gui.h is correct for this camera).  With drawing, presenting, erasing
+ * and input all working, the closed loop - key, draw, present, erase - can be
+ * proven in one go.
+ *
+ * Shape matters: ML has no permanent panel.  A menu exists only while you are
+ * in it, so this one is opened by MENU, closed by Q or MENU again, and its
+ * pixels are given back on close from a saved copy of what it covered, exactly
+ * like the toast.  Any other key pressed while it is open updates the readout
+ * in place instead of stacking another box on the screen.
+ */
+#define MP_X 60
+#define MP_Y 250
+#define MP_W 600
+#define MP_H 200
+
+static uint32_t *mp_backup;
+static int mp_on;
+
+static uint32_t *mp_surface(void)
+{
+    return rgb_vram_info ? (uint32_t *) rgb_vram_info->bitmap_data : NULL;
+}
+
+static int mp_stride(void)
+{
+    return (rgb_vram_info && rgb_vram_info->width) ? rgb_vram_info->width : 960;
+}
+
+static int mp_save(void)
+{
+    uint32_t *s = mp_surface();
+    if (!s) return 0;
+    if (!mp_backup) mp_backup = malloc(MP_W * MP_H * 4);
+    if (!mp_backup) return 0;
+
+    for (int r = 0; r < MP_H; r++)
+    {
+        uint32_t *src = s + (MP_Y + 30 + r) * mp_stride() + (MP_X + 120);
+        dcache_inval_range(src, MP_W * 4);
+        memcpy(mp_backup + r * MP_W, src, MP_W * 4);
+    }
+    return 1;
+}
+
+static int mp_restore(void)
+{
+    uint32_t *s = mp_surface();
+    if (!s || !mp_backup) return 0;
+
+    for (int r = 0; r < MP_H; r++)
+        memcpy(s + (MP_Y + 30 + r) * mp_stride() + (MP_X + 120),
+               mp_backup + r * MP_W, MP_W * 4);
+    return 1;
+}
+
+static void mp_present(void)
+{
+    ml_refresh_display_needed = 1;
+    refresh_yuv_from_rgb();
+    osd_present_keepalive = 1;
+}
+
+static void mp_close(void)
+{
+    if (!mp_on) return;
+    mp_restore();
+    mp_on = 0;
+    ml_refresh_display_needed = 1;
+    refresh_yuv_from_rgb();     /* presenting the restored pixels is the erase */
+}
+
+static void mp_draw(unsigned int key)
+{
+    bmp_fill(COLOR_GRAY(8), MP_X, MP_Y, MP_W, MP_H);
+    bmp_draw_rect_chamfer(COLOR_GRAY(42), MP_X, MP_Y, MP_W, MP_H, 14, 0);
+    bmp_draw_rect(COLOR_YELLOW, MP_X + 16, MP_Y + 18, 2, 26);
+
+    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), MP_X + 28, MP_Y + 14, "ML 5DS");
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(65), COLOR_BG), MP_X + 140, MP_Y + 26, "1.1.4  firmware 1.1.4");
+
+    /* 1 px rules and no fills behind text - see UI-DESIGN.md: Canon already
+     * paints this screen busy, so ML's job is to sit on it quietly. */
+    bmp_draw_rect(COLOR_GRAY(30), MP_X + 16, MP_Y + 56, MP_W - 32, 1);
+
+    bmp_printf(FONT(FONT_MED, COLOR_GRAY(80), COLOR_BG), MP_X + 28, MP_Y + 70,
+               "last key   0x%x", key);
+    bmp_printf(FONT(FONT_MED, COLOR_GRAY(80), COLOR_BG), MP_X + 28, MP_Y + 104,
+               "Q or MENU closes");
+
+    bmp_draw_rect(COLOR_GRAY(30), MP_X + 16, MP_Y + 140, MP_W - 32, 1);
+
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(55), COLOR_BG), MP_X + 28, MP_Y + 152,
+               "MENU 06   INFO 07   Q 1D   SET 04/05");
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), MP_X + 28, MP_Y + 176,
+               "this panel exists only while you are in it");
+
+    mp_present();
+}
+
+/* Returns 1 when the key was consumed by the panel.  Nothing is taken from
+ * Canon - the event ring is only sampled - so Canon still sees every press and
+ * its own menu may open behind this.  Interception comes later, once the
+ * composite is understood well enough not to fight it. */
+int bringup_menu_demo_key(unsigned int key)
+{
+    if (key == 0x54 || key == 0x11 || key == 0x0F || key == 0x6A) return 0;
+
+    if (key == 0x06)                    /* MENU: open, or close if already open */
+    {
+        if (mp_on)
+        {
+            mp_close();
+        }
+        else if (mp_save())
+        {
+            mp_on = 1;
+            mp_draw(key);
+        }
+        else
+        {
+            boot_log("P5 no backup buffer");
+        }
+        return 1;
+    }
+
+    if (!mp_on) return 0;
+
+    if (key == 0x1D)                    /* Q closes */
+    {
+        mp_close();
+        return 1;
+    }
+
+    mp_draw(key);                       /* any other key refreshes the readout */
+    return 0;
 }
 #endif
 

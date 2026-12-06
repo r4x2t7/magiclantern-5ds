@@ -188,6 +188,20 @@
  * a definite answer too.
  */
 #define CONFIG_BRINGUP_KEY_SHOW
+
+/* Step 55 (2026-12-06, 19:20) - the first interactive panel.
+ *
+ * Verified on hardware, not inferred: each press arrives as a clean burst
+ * 0x54 -> code -> 0x11 -> 0x0F, with codes MENU 0x06, INFO 0x07, Q 0x1D,
+ * SET 0x04 press / 0x05 release.  That matches gui.h exactly as copied from the
+ * 5D4, so that table is right for this body after all.
+ *
+ * So MENU opens a panel, Q or MENU closes it, and closing returns every pixel
+ * from a saved copy - the same primitive the toast used.  Nothing is taken from
+ * Canon: the ring is sampled, not consumed, so Canon still reacts to the same
+ * presses and its own menu can open behind ours.  Interception is a later step;
+ * this one proves the loop key -> draw -> present -> erase. */
+#define CONFIG_BRINGUP_MENU_DEMO
 /* Step 44 result: the scan found exactly ONE 960x540 MARV - the very one we
  * already write (0x034C6100 / bitmap 0x032CBD00) - painted it solid red, and
  * the screen did not change at all.  So there is no "other buffer" to find:
