@@ -13,8 +13,10 @@
 > 带 alpha 的 `indexed2rgb()` → Canon 的 960×540 RGBA 图层——已在真机上跑通，
 > 像素直接压在 Canon 实时界面上，**全程没有调用 `XimrExe`**。
 > 字体（RBF）加载和 `bmp_printf` 文字输出也已打通。
-> **按 MENU 现在只开 ML 的菜单，Canon 自己的菜单不再跟着开**：GUI 主任务被
-> 换掉了，ML 不认领的事件仍然原样交给 Canon，所以快门和拨轮行为不变。
+> **MENU 仍然是 Canon 的菜单**：ML 不抢这个键，ML 自己的菜单改用删除键打开
+> （打开条件与官方 ML 相同：只在 Canon 的 GUI 空闲时），菜单打开时才能被 ML 认领，
+> 不认领的键原样交给 Canon，所以快门和拨轮行为不变。菜单开着时按 MENU 或
+> 半按快门就退出，两个界面不会同时出现。
 
 ![ML 第一个可交互菜单在 5Ds 背屏上](screenshots/5ds-menu-first-working-2026-12-06.jpg)
 
@@ -22,8 +24,8 @@
 `ML 5DS` / `firmware 1.1.4` / `bring-up port`，四项 `Overlay / Zebra /
 Display test / Key codes` 及右侧数值，当前项左侧 2px 黄色标记、整行高亮，
 下面一行随选项变化的说明，底部 `SET next   INFO toggle   Q close` 与右下角
-`last key 0x4`（最后一次按键的原始键码）。按 MENU 呼出、SET 移动、Q 关闭，
-关闭时把 Canon 的像素逐像素还回去。*
+`last key 0x4`（最后一次按键的原始键码）。这张是 step 63 的版本，当时还用 MENU
+呼出；从 step 64 起按官方 ML 的做法改到删除键，MENU 归还给 Canon。*
 
 下面这张是 step 40 的 HUD 与只读面板，用来证明绘制通路本身：
 
@@ -55,8 +57,9 @@ Display test / Key codes` 及右侧数值，当前项左侧 2px 黄色标记、�
 | **HUD + 面板布局（第一步 UI）** | **已在真机验证** |
 | 拍照、回放、机身按键 | 正常 |
 | 卡上日志（根目录 `B2.TXT`） | 有，限速 250ms 一次 |
-| **ML 菜单：MENU 呼出 / SET 移动 / INFO 切换 / Q 关闭** | **已在真机验证** |
-| 按键被 ML 认领后不再传给 Canon（快门、拨轮照旧） | 正常 |
+| **ML 菜单：SET 移动 / INFO 切换 / Q 关闭** | **已在真机验证（step 63）** |
+| **删除键呼出 ML 菜单**（与官方 ML 相同） | 已实现，真机确认中 |
+| **Canon 自己的菜单（MENU 键）** | **ML 不再占用** |
 | 斑马纹、峰值对焦等诊断功能 | 还没有 |
 | 大分区 / exFAT | 还没有 |
 

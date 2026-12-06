@@ -15,9 +15,12 @@ display fixes needed to get ML running on that body.
 > `indexed2rgb()` with alpha → Canon's 960×540 RGBA layer — has now been run on
 > hardware and the pixels appear over the live Canon UI, with no `XimrExe` call.
 > RBF font loading and `bmp_printf` text output are working too.
-> **MENU now opens only ML's menu, not Canon's as well**: the GUI main task is
-> replaced, and every event ML does not claim goes to Canon's original handler,
-> so the shutter and the dials behave exactly as before.
+> **MENU stays Canon's**: ML does not take it. ML's own menu opens on the erase
+> key instead — the same rule upstream ML uses, including its guard, which only
+> lets the key through while Canon's GUI is idle — and only while that menu is
+> up does ML claim keys; everything else reaches Canon untouched, so the shutter
+> and the dials behave exactly as before. MENU, Q or a half press closes it, so
+> the two screens never appear at once.
 
 ![ML's first working interactive menu on the 5Ds rear screen](screenshots/5ds-menu-first-working-2026-12-06.jpg)
 
@@ -26,8 +29,9 @@ screen: a title row `ML 5DS` / `firmware 1.1.4` / `bring-up port`, four items
 `Overlay / Zebra / Display test / Key codes` with their values on the right, a
 2 px amber mark and a highlight on the selected row, a note line that follows the
 selection, and at the bottom `SET next   INFO toggle   Q close` with the raw key
-code of the last press at the right (`last key 0x4`). MENU opens it, SET moves,
-Q closes and puts Canon's pixels back one at a time.*
+code of the last press at the right (`last key 0x4`). This is the step 63 build,
+where MENU still opened it; from step 64 the trigger is the erase key, as in
+upstream ML, which gives MENU back to Canon.*
 
 Below is the step 40 HUD and read-only panel, which proved the drawing path
 itself:
@@ -62,8 +66,9 @@ Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NO
 | **HUD + panel layout (first UI)** | **yes, verified on the body** |
 | Photo capture, playback, Canon buttons | yes |
 | Card log (`B2.TXT` in the card root) | yes, throttled to 1 write / 250 ms |
-| **ML menu: MENU opens / SET moves / INFO toggles / Q closes** | **yes, verified on the body** |
-| Keys claimed by ML do not reach Canon (shutter, dials unchanged) | yes |
+| **ML menu: SET moves / INFO toggles / Q closes** | **yes, verified on the body (step 63)** |
+| **Erase key opens the ML menu** (same as upstream ML) | implemented, confirming on hardware |
+| **Canon's own menu (MENU)** | **no longer claimed by ML** |
 | Diagnosis of liveview, zebra, focus peaking | not yet |
 | Large partitions / exFAT | not yet |
 

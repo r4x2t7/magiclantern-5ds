@@ -31,6 +31,10 @@
 #include <stdarg.h>
 #include "propvalues.h"
 #include "zebra.h"
+/* Step 64: the menu's open guard is expressed in Canon's own terms -
+ * gui_state == GUISTATE_IDLE - exactly like src/menu.c does it. */
+#include "consts.h"
+#include "gui-common.h"
 
 //~ int bmp_enabled = 1;
 
@@ -1400,7 +1404,7 @@ static void mp_draw(void)
      * from bx+26 to about bx+576, and the right-hand "last key" label starts at
      * bw-190 - on a 960-wide layout those two never met, on 720 they did. */
     bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(40), COLOR_BG), bx + 26, foot_y,
-               "SET next   INFO toggle   Q close");
+               "SET next   INFO toggle   Q/MENU close");
     bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(30), COLOR_BG), bx + bw - 190, foot_y,
                "last key 0x%x", mp_last_key);
 
@@ -1490,6 +1494,69 @@ static void mp_close(void)
  * press.  On this body that means MENU opens Canon's menu as well, which is
  * exactly why the menu is a full screen: it covers that menu completely
  * instead of sitting on top of it and making both unreadable. */
+/* Step 64: every button code the GUI task hands us, kept in RAM.
+ *
+ * The menu can only show the last key while it is open, and the interesting
+ * case is precisely the one where it is closed: is 0xD really the erase key on
+ * this body, and does gui_state move at all?  Writing to the card from
+ * gmt_hook_0 would be an SD transaction inside the GUI task, so the hook only
+ * appends here and the dump happens later from ML's own task, the same rule
+ * the task dispatch hook follows (see tdh_dump() in init.c). */
+#define PKB_MAX 24
+static volatile unsigned int pkb_codes[PKB_MAX];
+static volatile int pkb_n;
+static volatile unsigned int pkb_total;
+
+void bringup_menu_key_note(unsigned int key)
+{
+    /* framing bytes, not buttons - and releases are implied by the press */
+    if (key == 0x54 || key == 0x11 || key == 0x0F || key == 0x6A || key == 0x05) return;
+
+    if (pkb_n < PKB_MAX)
+        pkb_codes[pkb_n++] = key;
+    pkb_total++;
+}
+
+int bringup_menu_key_dump(void)
+{
+    static unsigned int seen;
+    if (pkb_total == seen) return 0;
+    seen = pkb_total;
+
+    boot_log_hex("PB count", (unsigned int) pkb_total);
+    for (int i = 0; i < pkb_n; i++)
+        boot_log_hex("PB  key ", pkb_codes[i]);
+    return 1;
+}
+
+/* Step 64: the menu moves off MENU, where official ML keeps it.
+ *
+ * Step 62-63 opened this menu on MENU and swallowed the event, which made the
+ * ML menu and Canon's menu mutually exclusive: one press could only ever reach
+ * one of them, so the body lost its own settings screen for as long as ML was
+ * loaded.  That is not how ML is designed.  In src/menu.c the trigger is the
+ * erase key and nothing else:
+ *
+ *     if (event->param == BGMT_TRASH || ...)
+ *     {
+ *         if (gui_state == GUISTATE_IDLE || (gui_menu_shown() && ...))
+ *         {
+ *             give_semaphore( gui_sem );     // open or close ML menu
+ *             return 0;                      // consumed, Canon never sees it
+ *         }
+ *     }
+ *
+ * with two things worth copying exactly: the key is BGMT_TRASH (0xD here, from
+ * platform/5DS.114/gui.h, in the same table that produced the four codes
+ * measured in step 55), and the event is only taken when Canon's GUI is *idle*
+ * - so in playback the same key still deletes, and inside Canon's menu it still
+ * means delete, because gui_state is neither IDLE there.
+ *
+ * MENU is therefore Canon's again.  While the ML menu is up ML keeps the
+ * keyboard, and MENU closes it - which is also official behaviour
+ * (handle_ml_menu_keys(), case BGMT_MENU -> give_semaphore): the key that would
+ * otherwise open Canon's menu becomes "leave ML's menu", so the two screens
+ * never open at once. */
 int bringup_menu_demo_key(unsigned int key)
 {
     /* Burst framing, not buttons. */
@@ -1502,36 +1569,58 @@ int bringup_menu_demo_key(unsigned int key)
 
     mp_last_key = key;
 
-    if (key == 0x06)                            /* MENU: open, or close */
+    if (mp_on)
     {
-        if (mp_on) mp_close();
-        else       mp_open();
-        return 1;
-    }
+        /* The menu is up: ML owns the keyboard.
+         * MENU and TRASH leave (official ML closes on MENU), Q leaves because
+         * that is what the footer line promises, and a half press leaves so the
+         * shutter can focus - the official handler closes the menu there too. */
+        if (key == 0x06 || key == 0x0D || key == 0x1D)  /* MENU, TRASH, Q */
+        {
+            mp_close();
+            return 1;
+        }
 
-    if (!mp_on) return 0;
+        if (key == 0x4E)                            /* half shutter */
+        {
+            mp_close();
+            return 0;                               /* and let Canon focus */
+        }
 
-    if (key == 0x1D)                            /* Q: close */
-    {
-        mp_close();
-        return 1;
-    }
+        if (key == 0x04)                            /* SET: next item */
+        {
+            mp_sel = (mp_sel + 1) % MP_ITEMS;
+            mp_draw();
+            return 1;
+        }
 
-    if (key == 0x04)                            /* SET: next item */
-    {
-        mp_sel = (mp_sel + 1) % MP_ITEMS;
+        if (key == 0x07)                            /* INFO: toggle the item */
+        {
+            if (mp_sel == 0) mp_overlay = !mp_overlay;
+            mp_draw();
+            return 1;
+        }
+
         mp_draw();
-        return 1;
+        return 0;                                   /* the rest is Canon's */
     }
 
-    if (key == 0x07)                            /* INFO: toggle the shown item */
+    /* Menu closed: the erase key opens it, but only where Canon would have
+     * nothing to do with that key itself.  Both numbers are logged so the next
+     * hardware run says whether gui_state actually moves on this body - if it
+     * never leaves 0 the guard has to be built on something else. */
+    if (key == 0x0D)
     {
-        if (mp_sel == 0) mp_overlay = !mp_overlay;
-        mp_draw();
-        return 1;
+        boot_log_hex("GB trash st", (unsigned int) gui_state);
+        boot_log_hex("GB trash gm", (unsigned int) CURRENT_GUI_MODE);
+        if (gui_state == GUISTATE_IDLE)
+        {
+            mp_open();
+            return 1;
+        }
+        boot_log("GB trash passed to Canon");
     }
 
-    mp_draw();
     return 0;
 }
 #endif

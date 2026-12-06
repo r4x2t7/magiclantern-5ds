@@ -454,6 +454,58 @@ close — so Q returns Canon's pixels every time.
 
 ---
 
+### 3.8 Who owns the MENU button: ML does not take it
+
+Steps 62-63 opened the ML menu on MENU and swallowed the event. That made the
+two menus mutually exclusive — one press can only reach one of them — so the
+body lost its own settings screen for as long as ML was loaded. This is not a
+design decision that had to be invented: upstream ML answers it in `src/menu.c`.
+
+**The trigger is the erase key, and only when Canon's GUI is idle.**
+
+```c
+if (event->param == BGMT_TRASH || ...)
+    if (gui_state == GUISTATE_IDLE || (gui_menu_shown() && ...))
+    {
+        give_semaphore( gui_sem );   // toggles the ML menu task
+        return 0;                    // consumed: Canon never sees it
+    }
+```
+
+`gui_state == GUISTATE_IDLE` is the whole guard. In playback (GUISTATE_PLAYMENU)
+and inside Canon's menu (GUISTATE_MENUDISP) the same key keeps its Canon meaning,
+so erasing a photo still works. `BGMT_TRASH` is `0xD` in
+`platform/5DS.114/gui.h`, from the same 5D4-derived table that step 55 measured
+four codes against and found correct.
+
+**While the menu is up, MENU closes it** — `handle_ml_menu_keys()`, `case
+BGMT_MENU` → `give_semaphore(gui_sem)` after leaving any submenu or edit mode.
+So the key that would open Canon's menu becomes "leave ML's menu", and the two
+screens never appear at once. Half-shutter also closes it (`BGMT_PRESS_HALFSHUTTER`
+→ `give_semaphore`), so focusing is never blocked by the menu.
+
+**Canon's own drawing is suppressed, not fought.** `menu_open()` calls
+`piggyback_canon_menu()`, which does `SetGUIRequestMode(GUIMODE_ML_MENU)` (and
+`bmp_off()` in liveview, "mask out the underlying Canon menu :)"); `menu_close()`
+calls `close_canon_menu()` → `SetGUIRequestMode(0)`. On this port that call is
+still the 5D4-derived stub at `0xFE480074` and `GUIMODE_ML_MENU` is
+`lv ? 0x48 : GUIMODE_PLAY`, so it is **not used yet** — the keepalive repaint
+(3.6) does the same job from the other side: it compares four background pixels
+and redraws when Canon has painted over us. Switching to `SetGUIRequestMode` is
+the cleaner version once those two values are verified here.
+
+**What step 64 changed.** `bringup_menu_demo_key()` now mirrors that split:
+TRASH (`0xD`) opens the menu when `gui_state == GUISTATE_IDLE`, MENU/TRASH/Q
+close it, half-shutter closes it and still reaches Canon, SET and INFO are only
+claimed while it is open, and everything else falls through untouched. The raw
+code of every press is appended to a RAM ring from the hook and written out by
+ML's own task later (`PB key` lines, see 2.5 for why not from the hook), and a
+TRASH press also logs `GB trash st` / `GB trash gm` — `gui_state` and
+`CURRENT_GUI_MODE` — because the guard is only as good as those two numbers on
+this body.
+
+---
+
 ## 4. Open items
 
 * Release the GUI / menu / liveview tasks. The render pipeline is live

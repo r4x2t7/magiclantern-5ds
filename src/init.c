@@ -1089,6 +1089,11 @@ static void my_big_init_task()
                 last_r = tdh_replaced;
                 tdh_dump();
             }
+
+            /* Step 64: the button codes the GUI task saw, written from here for
+             * the same reason - the hook itself must not touch the card. */
+            extern int bringup_menu_key_dump(void);
+            bringup_menu_key_dump();
         }
 #if defined(CONFIG_BRINGUP_NO_CARD_EARLY) && !defined(CONFIG_BRINGUP_NO_CARD_AT_ALL)
         /* Open the card at t=5 s, not t=15 s: a body that dies at 8 s with

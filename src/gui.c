@@ -144,6 +144,13 @@ static void gmt_hook_0(void *ev)
     {
 #ifdef CONFIG_BRINGUP_MENU_DEMO
         extern int bringup_menu_demo_key(unsigned int);
+        extern void bringup_menu_key_note(unsigned int);
+
+        /* Step 64: remember the raw code first, then let the menu decide.  The
+         * note call is memory-only; the card write happens from ML's own task
+         * (bringup_menu_key_dump), because this one is the GUI task. */
+        bringup_menu_key_note(e->param);
+
         /* 1 means ML used it.  0 means nobody claimed it and Canon must. */
         if (bringup_menu_demo_key(e->param))
             return;
