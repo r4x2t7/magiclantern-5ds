@@ -1017,7 +1017,7 @@ FHD (1080p).  Canon's own movie spec for this body tops out at 1080/30.
 
 **Bandwidth, single card.**  Uncompressed 12-bit RAW:
 
-| Format | @24 fps | @30 fps |
+| Format | 24 fps | 30 fps |
 |---|---|---|
 | 7680×4320 (8K UHD) | 1194 MB/s (9.6 Gbps) | 1493 MB/s (11.9 Gbps) |
 | 8192×4320 (DCI 8K) | 1274 MB/s (10.2 Gbps) | 1593 MB/s (12.7 Gbps) |
