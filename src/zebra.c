@@ -4932,3 +4932,23 @@ void bringup_toggle_zebra(void)
 
 int bringup_get_gdraw(void) { return global_draw; }
 int bringup_get_zebra(void) { return zebra_draw; }
+
+/* Step 92: the ML 5DS menu gets real photographic switches.
+ *
+ * focus_peaking is `static CONFIG_INT` in this file, so the menu in bmp.c
+ * cannot reach it - which is why the panel spent five steps showing toggles
+ * for two things and labels for the rest.  These are the same three lines the
+ * existing pair above uses: change the value, mark the config dirty, let the
+ * parked task do the card write.  Nothing here touches Canon state, so this
+ * cannot be what produced Err 70 in step 89. */
+void bringup_set_peaking(int v)
+{
+    int next = v ? 1 : 0;
+    if (focus_peaking != next)
+    {
+        focus_peaking = next;
+        bringup_config_dirty = 1;
+    }
+}
+
+int bringup_get_peaking(void) { return focus_peaking; }

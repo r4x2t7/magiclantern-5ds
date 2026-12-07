@@ -208,6 +208,18 @@ extern void bringup_toggle_zebra(void);
 extern int bringup_get_gdraw(void);
 extern int bringup_get_zebra(void);
 
+/* Step 92: the other three draw switches the menu offers.
+ *
+ * focus_peaking is static in zebra.c, so it gets accessors; hist_draw and
+ * falsecolor_draw are already plain globals with externs in histogram.h and
+ * falsecolor.h.  Declared here rather than including those headers, because
+ * bmp.c is included early and both of them pull in drawing code this file
+ * already has its own copy of. */
+extern void bringup_set_peaking(int v);
+extern int bringup_get_peaking(void);
+extern int hist_draw;           /* 0 off, 1 luma, 2 rgb  (histogram.c) */
+extern int falsecolor_draw;     /* 0 off, 1 on             (falsecolor.c) */
+
 // XimrExe is used to trigger refreshing the OSD after the RGBA buffer
 // has been updated.  Should probably take a XimrContext *,
 // but this struct is not yet determined for 200D
@@ -1618,13 +1630,37 @@ static int mp_restore(void)
 static int mp_bx(void) { return mp_sx - 120; }
 static int mp_by(void) { return mp_sy - 30; }
 
-#define MP_ITEMS 5
+#define MP_ITEMS 8
 
-static const char *mp_item_name[MP_ITEMS] = { "Overlay", "Zebra", "LV frame", "Key codes", "Hooks" };
+/* Step 92: this is the ML 5DS menu, so it has to carry the things the port
+ * can actually do - not only the things the port had to prove to itself.
+ *
+ * Rows 0..4 are photographic switches: Global Draw, zebra, focus peaking,
+ * histogram and false colour.  All five already exist in the firmware and all
+ * five are pure ML draw flags, so none of them writes Canon state - which is
+ * the one property that separates "a feature in this menu" from "the Err 70
+ * family".  Rows 5..7 are the diagnostics that earned their place: the LV
+ * frame probe, the raw key map and the hook counters.
+ *
+ * Row pitch drops from 44 to 36 to fit eight.  That is a layout change, not a
+ * density trick: 72 + 8*36 = 360 leaves 372..428 for the note band and the
+ * footer at 440 exactly where it was. */
+#define MP_ROW0   72
+#define MP_ROW_H  36
+
+static const char *mp_item_name[MP_ITEMS] =
+{
+    "Overlay", "Zebra", "Focus peak", "Histogram",
+    "False color", "LV frame", "Key codes", "Hooks"
+};
+
 static const char *mp_item_note[MP_ITEMS] =
 {
     "INFO: ML overlays master on/off (Global Draw).",
     "INFO: zebra stripes on/off. Needs LV + ExSim.",
+    "INFO: focus peaking on/off. Draws on the LV frame.",
+    "INFO: histogram off / luma / RGB.",
+    "INFO: false colour exposure map on/off.",
     "LV frame probe: pointer, pitch, histogram.",
     "MENU 06   INFO 07   Q 1D   SET 04 / 05",
     "What the scheduler and the GUI task have seen.",
@@ -1678,51 +1714,61 @@ static void mp_draw(void)
 
     bmp_fill(COLOR_GRAY(12), bx, by + 54, bw, 1);
 
-    int row0 = by + 72;
+    int row0 = by + MP_ROW0;
     for (int i = 0; i < MP_ITEMS; i++)
     {
-        int ry = row0 + i * 44;
+        int ry = row0 + i * MP_ROW_H;
 
         if (i == mp_sel)
         {
-            mp_fill_words(ry - 4, 42, indexed2rgb(COLOR_GRAY(9)));
-            bmp_draw_rect(COLOR_YELLOW, bx + 12, ry + 9, 3, 24);
+            mp_fill_words(ry - 2, MP_ROW_H - 2, indexed2rgb(COLOR_GRAY(9)));
+            bmp_draw_rect(COLOR_YELLOW, bx + 12, ry + 7, 3, 20);
         }
 
         bmp_printf(FONT(FONT_MED, i == mp_sel ? COLOR_WHITE : COLOR_GRAY(50), COLOR_BG),
-                   bx + 30, ry + 8, mp_item_name[i]);
+                   bx + 30, ry + 6, mp_item_name[i]);
 
-        /* Step 70: rows 0/1 are now real toggles into the overlay pipeline,
-         * not local labels.  Read the actual ML globals so the menu reflects
-         * what the draw tasks will do. */
-        const char *v = (i == 0) ? (bringup_get_gdraw() ? "on" : "off")
-                      : (i == 1) ? (bringup_get_zebra() ? "on" : "off")
-                      : (i == 2) ? (lvp_state == 1 ? "found" : (lvp_state == 9 ? "none" : "read"))
-                      : (i == 3) ? "measured"
-                      : "running";
-        if (i == 2 && lvp_ptr)
+        /* Step 92: every row now reads the variable that actually decides
+         * whether the thing is drawn, not a label that merely agrees with it.
+         * The first three used to be local flags; rows 2..4 are new and read
+         * focus_peaking / hist_draw / falsecolor_draw directly. */
+        const char *v =
+              (i == 0) ? (bringup_get_gdraw() ? "on" : "off")
+            : (i == 1) ? (bringup_get_zebra() ? "on" : "off")
+            : (i == 2) ? (bringup_get_peaking() ? "on" : "off")
+            : (i == 3) ? (hist_draw == 2 ? "rgb" : (hist_draw ? "luma" : "off"))
+            : (i == 4) ? (falsecolor_draw ? "on" : "off")
+            : (i == 5) ? (lvp_state == 1 ? "found" : (lvp_state == 9 ? "none" : "read"))
+            : (i == 6) ? "measured"
+            : "running";
+
+        if (i == 5 && lvp_ptr)
             bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
-                       bx + bw - 190, ry + 14, "%x", (unsigned int) lvp_ptr);
-        else if (i == 4)
+                       bx + bw - 190, ry + 11, "%x", (unsigned int) lvp_ptr);
+        else if (i == 7)
             bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
-                       bx + bw - 150, ry + 14, "%d tasks", ml_hook_task_count());
+                       bx + bw - 150, ry + 11, "%d tasks", ml_hook_task_count());
         else
             bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
-                       bx + bw - 150, ry + 14, v);
+                       bx + bw - 150, ry + 11, v);
 
         if (i < MP_ITEMS - 1)
-            bmp_fill(COLOR_GRAY(11), bx, ry + 40, bw, 1);
+            bmp_fill(COLOR_GRAY(11), bx, ry + MP_ROW_H - 2, bw, 1);
     }
 
-    int note_y = row0 + MP_ITEMS * 44 + 26;
-    /* Step 67: the Hooks page now prints five lines, so the block has to fit
-     * through note_y+68.  The guard used to stop at +46 (two lines); widening
-     * it to +88 still leaves 28 px of clearance above the footer at bh-40. */
-    if (note_y + 88 < by + bh - 46)
+    /* Step 92: the note band sits between the last row and the footer.  With
+     * eight rows it is 374..428 - three lines at 18 px - so the Hooks page
+     * prints three lines instead of five, and the LV frame histogram preview
+     * that used to be drawn here is gone: it needed 56 px below y=348 and
+     * there is no longer a place for it that does not sit on top of a row.
+     * The histogram is a menu entry of its own now, which is a better place
+     * for it than a thumbnail inside a diagnostic page. */
+    int note_y = row0 + MP_ITEMS * MP_ROW_H + 14;
+    if (note_y + 54 < by + bh - 46)
     {
-        bmp_fill(COLOR_GRAY(12), bx, note_y - 12, bw, 1);
+        bmp_fill(COLOR_GRAY(12), bx, note_y - 10, bw, 1);
 
-        if (mp_sel == 2)
+        if (mp_sel == 5)
         {
             if (!lv)
                 bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
@@ -1735,31 +1781,20 @@ static void mp_draw(void)
                            "%d lines   pitch %d   flips %d   type %d",
                            lvp_lines, lvp_pitch, lvp_flips, (int) lvp_type);
         }
-        else if (mp_sel == 4)
+        else if (mp_sel == 7)
         {
-            /* Step 66: the hook layer, on one screen.  Three lines say whether
-             * the seams fired at all - a zero next to "ovr" or "named" is the
-             * signature of a hook that was installed and matched nothing,
-             * which is the failure this port kept hitting. */
+            /* Step 66/92: the hook layer, on one screen.  A zero next to "ovr"
+             * or "named" is the signature of a hook that was installed and
+             * matched nothing, which is the failure this port kept hitting. */
             bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
-                       "tasks %d   switches %d   by addr %d   by name %d",
+                       "tasks %d  switches %d  by addr %d  by name %d",
                        ml_hook_task_count(), (int) ml_hook_task_switches(),
                        (int) ml_hook_get(HK_OVERRIDE), (int) ml_hook_get(HK_NAMED));
-            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 20,
-                       "gui events %d   keys %d   props %d   lv reads %d",
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 18,
+                       "gui %d  keys %d  props %d  lv %d",
                        (int) ml_hook_get(HK_GUI_EVT), (int) ml_hook_get(HK_GUI_KEY),
                        (int) ml_hook_get(HK_PROP), (int) ml_hook_get(HK_LV));
-            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 40,
-                       "newest: %s  %x",
-                       ml_hook_task_name(ml_hook_task_count() - 1),
-                       (unsigned int) ml_hook_task_entry(ml_hook_task_count() - 1));
-
-            /* Step 67: the scene predicates the menu trigger depends on, read
-             * live.  The erase key opens the menu only when gui_state is IDLE;
-             * if this line never leaves 0 the guard is wrong for this body and
-             * has to be built on DISPLAY_IS_ON / lv instead.  All four are
-             * already used elsewhere in this file, so they are in scope. */
-            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 60,
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 36,
                        "state %d  guimode %d  disp %d  lv %d",
                        (int) gui_state, (int) CURRENT_GUI_MODE,
                        (int) DISPLAY_IS_ON, (int) lv);
@@ -1767,9 +1802,6 @@ static void mp_draw(void)
         else
             bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
                        mp_item_note[mp_sel]);
-
-        if (mp_sel == 2 && lvp_state == 1)
-            lvp_draw_hist(bx + 26, by + bh - 132, bw - 52, 56);
     }
 
     int foot_y = by + bh - 40;
@@ -1972,9 +2004,28 @@ int bringup_menu_demo_key(unsigned int key)
         {
             /* Step 70: Overlay and Zebra now drive the real ML draw switches.
              * The old code only flipped mp_overlay, a label nothing consumed,
-             * which is why pressing INFO over "Overlay" did nothing on screen. */
+             * which is why pressing INFO over "Overlay" did nothing on screen.
+             *
+             * Step 92: rows 2..4 join them.  All five are ML draw flags; none
+             * of them is a Canon property, a DIGIC register or a task
+             * notification, so the whole column is on the safe side of the
+             * line that Err 70 sits on the other side of. */
+            extern int bringup_config_dirty;
+
             if (mp_sel == 0) bringup_set_gdraw(!bringup_get_gdraw());
             else if (mp_sel == 1) bringup_toggle_zebra();
+            else if (mp_sel == 2) bringup_set_peaking(!bringup_get_peaking());
+            else if (mp_sel == 3)
+            {
+                /* hist_draw is a mode, not a flag: 0 off, 1 luma, 2 rgb. */
+                hist_draw = (hist_draw == 0) ? 1 : (hist_draw == 1) ? 2 : 0;
+                bringup_config_dirty = 1;
+            }
+            else if (mp_sel == 4)
+            {
+                falsecolor_draw = falsecolor_draw ? 0 : 1;
+                bringup_config_dirty = 1;
+            }
             /* Step 74: wipe the stale overlay immediately.  Once global_draw
              * goes 0 the livev task parks in while(!zebra_should_run()) and
              * never erases the pixels it already drew, which is why the user
