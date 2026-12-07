@@ -279,7 +279,14 @@ THUMB_FN(0xFE1B1690,  dump_file)            // UNVERIFIED - mid-function
 THUMB_FN(0xFE465806,  call)                 // UNVERIFIED - mid-function
 THUMB_FN(0xFE52B6AA,  SetHPTimerNextTick)   // UNVERIFIED - mid-function
 THUMB_FN(0xFE46D864,  CancelTimer)          // UNVERIFIED - mid-function
-NSTUB(   0xFE54B4AA,  mpu_recv)             // UNVERIFIED - points at a string
+/* Step 85: REMOVED.  0xFE54B4AA lands inside "StartLnFirmUpdatingApp
+ * CreateDialogBox(%#x)" - pure ASCII, confirmed by the live STUBS.TXT byte
+ * dump (74/74 windows matched ROM1.BIN at base 0xFE000000).  Nothing in this
+ * build calls it, and a symbol that points at data is a landmine for any
+ * future feature, so the entry is gone rather than merely commented.
+ * If MPU logging is ever needed, re-locate the real function with
+ * tools/rom_xref.py and re-add it with a verified address. */
+/* NSTUB(   0xFE54B4AA,  mpu_recv) */
 THUMB_FN(0xFE323B9E,  mpu_send)             // UNVERIFIED - mid-function
 THUMB_FN(0xFE19E390,  smemShowFix)          // UNVERIFIED - mid-function
 THUMB_FN(0xFE3339D8,  sysmem_info)          // UNVERIFIED - tiny ARM block

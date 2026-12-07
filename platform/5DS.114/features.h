@@ -817,6 +817,14 @@
 
 #define FEATURE_SHOW_SHUTTER_COUNT
 
+/* Step 85 - first incremental group after returning to the step 75 baseline.
+ * All three are read-only / draw-only: they never write Canon state, so they
+ * cannot disturb the menu task or the storage tasks.  Verified to compile
+ * against the 12-macro baseline before being added. */
+#define FEATURE_SHOW_FREE_MEMORY
+#define FEATURE_SHOW_CPU_USAGE
+#define FEATURE_SHOW_CMOS_TEMPERATURE
+
 #define FEATURE_SCREENSHOT
 
 // We can't yet rely on image capture.  Cam crashes due to null pointer,
@@ -837,6 +845,11 @@
  */
 #define FEATURE_GLOBAL_DRAW
 #define FEATURE_ZEBRA
+/* Step 85: focus peaking lives in src/zebra.c and needs only
+ * FEATURE_GLOBAL_DRAW plus the LV frame pointer (fixed at steps 74/75).  It
+ * reads the LV frame and draws on the OSD layer - no Canon state is written,
+ * which is why it is the first feature added back. */
+#define FEATURE_FOCUS_PEAK
 /* FEATURE_ZEBRA_FAST is the hardware DIGIC highlight-zebra path (direct
  * EngDrvOut to 0xC0F140cc + alter_bitmap_palette_entry, which lives behind
  * FEATURE_COLOR_SCHEME). 5DS is DIGIC6 and neither the color-scheme palette

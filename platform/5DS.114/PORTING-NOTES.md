@@ -1862,3 +1862,95 @@ Note this rollback temporarily removes the 79-feature set, the UHS-I /
 single-SD / SD-overclock diagnostics and all introspection.  Nothing was
 lost: every change is in git history and can be re-applied selectively once
 the menu is stable again.  Step 84 is **not yet verified on the body**.
+
+---
+
+## 11.14 Step 85 - baseline confirmed, first feature group added back
+
+**The rollback worked.**  On-camera photo (2026-12-07 20:38) shows LiveView
+running with ML's histogram in the top-right corner, no Err 70, and the
+`Error loading 'ML/MODULES/5DS_114.sym': File does not exist` line that the
+test made visible.  So step 75's 12-macro build is a working baseline on
+this body - the first time since step 76 that the menu has been confirmed
+good.
+
+**The sym error is a side effect of the rollback, not a fault.**  The module
+files were renamed to `.step83` to avoid a stale symbol table.  Fixing it
+also produced a useful measurement: **step 75 original and the freshly built
+step 84 differ in only 26 bytes out of 320256 (0.008%)** - 15 short ranges,
+all in the header / version-string area (`0x75`..`0x9e`, `0x3b972`, `0x4e2fc`).
+The code section is byte-identical, therefore **symbol addresses are
+identical** and `5DS_114.step84.sym` can be dropped in as-is.  The card now
+carries it and the loader line is gone.
+
+**First feature group (deliberately minimal).**  Selection rule: read-only
+or draw-only, no Canon state written, no new stub, no `CONFIG_MOVIE` /
+`CONFIG_RAW_*` / `CONFIG_PROP_REQUEST_CHANGE` dependency.  That keeps the
+menu task and the storage tasks untouched - the two things that broke at
+step 76.
+
+| feature | where | why it is safe |
+|---|---|---|
+| `FEATURE_FOCUS_PEAK` | `src/zebra.c` | reads the LV frame, draws on the OSD layer; needs only `FEATURE_GLOBAL_DRAW` + the LV frame pointer (fixed at steps 74/75) |
+| `FEATURE_SHOW_FREE_MEMORY` | `src/mem.c` | read-only RAM accounting |
+| `FEATURE_SHOW_CPU_USAGE` | `src/tasks.c`, `src/shoot.c` | read-only scheduler counters |
+| `FEATURE_SHOW_CMOS_TEMPERATURE` | `src/debug.c` | read-only prop |
+
+`src/mem.c` only `#undef`s `FEATURE_SHOW_FREE_MEMORY` under
+`CONFIG_INSTALLER`, which is not defined here, so it stays on.
+
+**One landmine removed.**  `mpu_recv = 0xFE54B4AA` is deleted from
+`stubs.S`.  The step 82 live dump proved it lands inside
+`"StartLnFirmUpdatingApp CreateDialogBox(%#x)"` - pure ASCII.  Nothing in
+this build referenced it (`src/log-d678.c`'s uses are all inside `#if 0`),
+and the link resolves cleanly, so removal costs nothing and prevents a
+future feature from jumping into string data.  The 13 other candidate
+corrections in `STUB_FIXES.TXT` are deliberately **not** applied: the step 75
+build works, so the stubs it actually calls are correct, and blindly
+re-pointing the rest would risk breaking working code for no gain.
+
+**Build:** main firmware **330048 B** (step 75 was 320256 B; +9792 B is the
+focus-peaking and info-display code), full-file u32 XOR = 0, sym 1234 lines
+with `focus_peaking_*` present and no `introspect_run`.  Module phase still
+stops at the known missing `rst2html` (environment only).
+
+**On the card (2026-12-07 20:56):**
+
+| card path | size | MD5 | role |
+|---|---|---|---|
+| `autoexec.bin` | 330048 B | `a772fefd7194877b6cb3922056f80445` | step 85, ACTIVE, XOR=0 |
+| `autoexec.step75.bin` | 320256 B | `133db1467f1d27813657fca2db02a784` | step 75 original, FALLBACK, XOR=0 |
+| `ML/MODULES/5DS_114.sym` | - | `fac1cbb5f99e1641ef041d47f00fb4d7` | step 85 sym |
+
+Rollback is a single rename: `autoexec.step75.bin` -> `autoexec.bin`.
+No module `.mo` is present, so the symbol table has nothing to resolve and
+cannot cause a boot failure either way.
+
+**Feature roadmap (each group is one boot, one variable):**
+
+| group | contents | gate | risk |
+|---|---|---|---|
+| 1 (done) | focus peak, free memory / CPU / CMOS readouts | none | very low |
+| 2 | `FEATURE_LEVEL_INDICATOR` (zebra.c), LV display presets, anamorphic/defishing preview | `FEATURE_GLOBAL_DRAW` | low |
+| 3 | exposure family: ISO / shutter / aperture / WB / HDR bracketing | **`CONFIG_BRINGUP_PROP_WRITE`** - starts writing Canon properties | medium-high; this is the switch step 76 had on when the menu broke |
+| 4 | intervalometer, bulb timer, trap focus, motion detect | group 3 + shutter control | medium |
+| 5 | REC indicator, movie logging, bitrate | **`CONFIG_MOVIE`** (not defined yet) | medium-high |
+| 6 | RAW / MLV | EDMAC + RAW backend (not ported) | highest |
+
+Group 3 is the interesting experiment: `CONFIG_PROP_REQUEST_CHANGE` is
+currently `#undef`'d (line ~812), and step 76's build had it enabled via
+`CONFIG_BRINGUP_ALL_FEATURES_TRIAL`.  If enabling it alone reproduces the
+unreachable menu / Err 70, that pins the step 76 regression on
+`prop_request_change` (0xFE465CE2) rather than on the feature count - a much
+more actionable result.
+
+**On "re-capture introspection if something is missing":** nothing is
+missing for groups 1-4.  `PROPS.TXT` (128 events / 63 IDs), `HOOKS.TXT`
+(52 gates, 41 tasks), `MEMXREF.TXT` (630 pointers / 392 labelled targets),
+`STUBS.TXT` (74 live windows, 74/74 matching ROM) and `STUB_VERDICT.md`
+cover UI, exposure, timing and focus work.  Groups 5-6 (movie / RAW) are the
+only ones that would need new data, because `mvr_config`, the EDMAC channel
+table and the RAW frame layout have no symbols in `ROM1.BIN` - that is a
+future, separate collection task, not something to do now.
+
+Step 85 is **not yet verified on the body**.
