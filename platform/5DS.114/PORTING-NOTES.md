@@ -2414,3 +2414,151 @@ Two lessons, and the second is the expensive one.
    actually showed.  `MAGIC.CFG` proved the build was current; the photo proved
    the menu was the wrong one.  Asking "what do you see on screen" one round
    earlier would have saved three builds.
+
+## 11.19 Step 90 — six markers, so the next failure names itself
+
+### 11.19.1 What the last boot log actually said
+
+`B2.TXT` from the tester's last session opens with `ML 5DS 1.1.4 s88`.  That
+single line is worth recording, because it retroactively settles three
+arguments at once:
+
+- The boot-log channel works.  The tag is written by `boot_post_init_task()`
+  before any display code runs, so it cannot be a drawing artefact.
+- Step 88 was on the body and running.  It was not "the s7x build" in the sense
+  of "the flash did not take" — it was a current build whose badge the tester
+  could not see.
+- Therefore the badge's absence was never about the badge.  Step 89 found the
+  real reason (the wrong menu was open), and the log confirms the premise
+  rather than the conclusion.
+
+The same log carries `0D task_max=0x00000077` (the DIGIC 6 `task_max` shim from
+step 86 resolving to 119 tasks) and `05d menu_init ok`, so `menu_init()` — and
+with it `gui_sem` and `menu_task` — was reached on that boot.
+
+Then the tail:
+
+```
+PB count=0x00000023
+PB  key =0x00000037
+...
+PB  key =0x0000000D
+PB  key =0x0000000D
+...
+```
+
+`PB` is `bringup_menu_key_note()`, which runs inside `gmt_hook_0` — that is,
+**only for keys `handle_buttons()` declined to consume**.  Twenty-three entries,
+and `0x0D` (the erase key) among them, many times over.  In a build with the
+bridge compiled in, a TRASH press in LiveView should never appear in that list:
+`handle_ml_menu_erase()` returns 0, the takeover loop `continue`s, and
+`gmt_hook_0` is never reached.  Every `PB key =0x0000000D` is therefore a
+direct measurement of the step 88 defect — the erase key travelling straight
+past ML to Canon and to the bring-up panel.
+
+That is as far as a post-hoc log can take us.  It says the event escaped; it
+cannot say where it would have stopped had the bridge been present.
+
+### 11.19.2 The problem with a one-line fix
+
+Step 89 is a preprocessor condition and two integer literals.  If it is still
+wrong, the next boot is indistinguishable from the previous three: a body that
+works, a screen showing something other than the menu, and a tester who has to
+photograph it before anyone learns anything.
+
+Three rounds of that is enough.  So the path from key press to `menu_open()`
+now has six markers, and each gap between them names a distinct fault.
+
+The markers are plain stores into a static array (`mmt_ev[16]` in `menu.c`),
+written by whichever task is running at that instant — the GUI task for the
+first four, `menu_task` for the last two.  No card access, no allocation, no
+locks, nothing that can stall a button press.  The flush happens in the same
+parked task that already writes the key, hook and property dumps
+(`init.c`, the `(tick & 1) == 0` block), so it inherits a mechanism that has
+been running since step 62.
+
+### 11.19.3 The markers and what each gap means
+
+| Marker | Written at | Meaning |
+|---|---|---|
+| `0x600` | `handle_buttons()` first call | the bridge is compiled in **and** reachable |
+| `0x601` | `handle_buttons()`, `!ml_started` | bridge ran, ML had not finished loading |
+| `0x100\|gui_state` | `handle_ml_menu_erase()` entry | erase key arrived; low byte is Canon's GUI state |
+| `0x200` | before `give_semaphore(gui_sem)` | ML decided to open/close the menu |
+| `0x210` | joystick variant of the same | (diagnostic only) |
+| `0x501` | `menu_task` past its `ml_started` gate | the task exists and reached its loop |
+| `0x500` | `menu_task` after `take_semaphore` | the task woke on the semaphore |
+| `0x300` | `menu_open()` entry | drawing should now happen |
+| `0x400` | `menu_close()` entry | menu toggled off |
+
+Read as a decision table:
+
+- **no `MM` lines at all** — the bridge did not run.  `CONFIG_BRINGUP_MENU_BRIDGE`
+  is off again, or the takeover loop is not the one compiled in.  (This is the
+  step 84 failure mode, and it now announces itself.)
+- **`0x601` and nothing else** — `ml_started` never became 1; `menu_task` is
+  still in `while (!ml_started) msleep(100)`.
+- **`0x100` but no `0x200`** — `gui_state` was not `GUISTATE_IDLE` and ML was
+  not showing its menu.  Canon was busy (playback, Canon's own menu).  This is
+  *correct* behaviour, not a fault, and the low byte says which state it was.
+- **`0x200` but no `0x501`** — the semaphore was given to a task that was never
+  created, i.e. `menu_init()` did not run in this build.
+- **`0x501` but no `0x500`** — the task is alive but never woke; the semaphore
+  is not the one it is waiting on.
+- **`0x500` but no `0x300`** — `menu_open()` returned early on `menu_shown`
+  already being 1, i.e. the menu thinks it is already open.
+- **`0x300` and a blank screen** — the event path is complete and the drawing
+  layer is the problem.  That is a different investigation entirely, and this
+  is the point of the whole exercise: it is now possible to say so without a
+  photograph.
+
+### 11.19.4 `build_id` was wrong for step 89, and how it was fixed properly
+
+Step 89's binary embedded `a6fb142` — step 88's closing commit — because it was
+built before step 89 was committed.  Steps 87 and 88 patched this with a
+follow-up "record the rebuilt hash" commit, which works but leaves the firmware
+pointing at a commit that is not the one it was built from.
+
+For step 90 the order was reversed: commit the source first (`693248b`), then
+build.  The binary now embeds `693248b`, which is exactly `HEAD`, so no
+follow-up commit is needed and the tag in `version.bin` is a real pointer.
+That should be the rule from here on — commit, then build, then copy.
+
+### 11.19.5 Build result
+
+| Item | Value |
+|---|---|
+| `autoexec.bin` | **350368 B**, MD5 `8fce40efeab316501730b2b5b1a3433f`, XOR = 0 ✅ |
+| `build_id` | `693248b dev` (= `HEAD`) |
+| strings | `ML 5DS 1.1.4 s90` @ 0x043E3F, `MM count` @ 0x044535, `MM  ev ` @ 0x04453E |
+| `MAKE_EXIT` | 2 (modules stage, `rst2html` missing — unchanged, harmless) |
+
+Card state:
+
+| Card path | Size | MD5 | Role |
+|---|---|---|---|
+| `autoexec.bin` | 350368 | `8fce40ef…` | step 90, enabled |
+| `autoexec.step90.bin` | 350368 | `8fce40ef…` | same file |
+| `autoexec.step89.bin` | 350048 | `113426ac…` | fallback 1 |
+| `autoexec.step89a.bin` | 350048 | `113426ac…` | same as above (pre-sync build) |
+| `autoexec.step88.bin` | 349856 | `8712df97…` | fallback 2 |
+| `autoexec.step87.bin` | 349664 | `37f7077a…` | fallback 3 |
+| `autoexec.step75.bin` | 320256 | `133db146…` | fallback 4 (confirmed good) |
+
+### 11.19.6 Verification checklist
+
+1. Power on with the card in.  Bottom right of the LiveView frame should read
+   `ML 5DS 1.1.4 s90`.
+2. **Short press the erase key.**  This should now open the real Magic Lantern
+   menu — icon tabs across the top (Audio / Expo / Overlay / Movie / …), and
+   `s90` in the footer's bottom right corner.
+3. Press the **RATE** key.  The five-row bring-up panel (Overlay / Zebra /
+   LV frame / Key codes / Hooks) should still open.  It is the fallback now, not
+   the front door.
+4. Inside the ML menu, go to **Debug** and look for `Tasks`, `GUI events` and
+   `Build badge`.
+5. Switch to movie mode and check for Err 70.
+
+If step 2 still fails, the card goes back to the PC and `B2.TXT` now answers the
+question by itself: find the `MM` block and match it against §11.19.3.  No
+photograph needed.
