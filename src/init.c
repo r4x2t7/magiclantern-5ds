@@ -1343,21 +1343,32 @@ static void my_big_init_task()
          * budget before anyone has pressed a key. */
         ml_alive_ticks = tick;
 
-        /* Step 81: run the runtime introspection payload ONCE, ~30 s after
-         * boot (step 80 used tick==4 / 20 s).  Needs neither the Debug menu
-         * nor ML/MODULES/5DS_114.sym.  Moved later so the tester has time to
-         * get into stills mode and switch LiveView on before the snapshot.
-         * Card I/O is now buffered in src/property.c, so the dump is a few
-         * writes instead of 800+ : step 80's dense per-line writes in FHD
-         * ALL-I movie mode produced Err 70 / black LV on the first on-camera
-         * run (all five files still landed intact).  Only once, so it does
-         * not rewrite five files every 5 s.  The bench menu entry can re-run
-         * it later for a different camera state. */
+        /* Step 82: run the runtime introspection payload ONCE, ~30 s after
+         * boot (step 80 used tick==4 / 20 s, step 81 tick==6).  Needs neither
+         * the Debug menu nor ML/MODULES/5DS_114.sym, which matters because the
+         * tester currently cannot open the ML menu at all.
+         *
+         * Err 70 on step 80 AND step 81 is NOT a card-I/O problem: step 81
+         * buffered ~800 writes down to 5 and the error stayed.  The other
+         * thing those two builds share is introspect_run() painting two
+         * bmp_printf lines into the current VRAM from a parked task (the
+         * "Done: ...TXT" seen top-left); in non-LV mode that VRAM belongs to
+         * Canon's GUI.  Step 82 removes BOTH screen writes entirely - the
+         * dump is now silent - and adds GUI.TXT + STUBS.TXT so one boot
+         * yields as much runtime data as possible.  Still only once, and the
+         * bench menu entry can re-run it for a different camera state.
+         *
+         * If Err 70 survives a silent dump, the next bisect step is to gate
+         * this out entirely (CONFIG_BRINGUP_NO_AUTO_INTROSPECT) and rely on
+         * the manual menu only; by then the culprit is likely the 10 bad
+         * UNVERIFIED stubs, not the dump. */
+        #ifndef CONFIG_BRINGUP_NO_AUTO_INTROSPECT
         if (tick == 6)
         {
             extern void introspect_run(void);
             introspect_run();
         }
+        #endif
 
         /* Step 62/66: write out what the dispatch hook collected, from this
          * task rather than from the scheduler.  Only when it changed, so a

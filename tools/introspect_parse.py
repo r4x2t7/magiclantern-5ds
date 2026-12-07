@@ -31,7 +31,15 @@ import os
 import re
 import sys
 
-ROM_BASE = 0xFE0A0000
+# Step 82: calibrated from the firmware's own absolute string pointers.
+# tools/rom_xref.py counted literal-pool hits for each candidate base:
+#   0xFE000000 -> 4329 hits   <-- correct
+#   0xFE0A0000 ->  377 hits   (was used through step 81 - WRONG, off by 0xA0000)
+#   0xFF000000 ->  139, 0xFC000000 -> 171, 0xF8000000 -> 493
+# ROM1.BIN file offset X maps to VA 0xFE000000 + X.  The old value was the
+# firmware ENTRY point, not the load base; it silently shifted every ROM
+# byte lookup, which is why step 80/81 reported "0 known stub matches".
+ROM_BASE = 0xFE000000
 ROM_SIZE = 32 * 1024 * 1024
 ROM_LO = 0xFE000000
 ROM_HI = 0xFF000000

@@ -178,6 +178,22 @@ static void gmt_hook_other(void *ev)
     if (f) f(ev);
 }
 
+/* Step 82: export the raw GUI event counters to the introspection payload.
+ * The B2.TXT dumper above only logs changes; the introspection dump wants a
+ * full snapshot (which event types arrived, and the last payload), because
+ * "ML menu will not open in non-LV mode" is most likely a GUI-event routing
+ * problem rather than a drawing problem.  Read-only, no card I/O here. */
+void bringup_gui_event_snapshot(unsigned int * counts, unsigned int * last4, int max)
+{
+    for (int i = 0; i < max && i < GMT_NFUNCS; i++)
+    {
+        counts[i] = gmt_evt_n[i];
+        for (int j = 0; j < 4; j++) last4[i * 4 + j] = gmt_evt_last[i][j];
+    }
+}
+
+int bringup_gui_event_slots(void) { return GMT_NFUNCS; }
+
 int bringup_gui_event_dump(void)
 {
     static unsigned int seen[GMT_NFUNCS][4];

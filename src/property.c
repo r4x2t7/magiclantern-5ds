@@ -20,6 +20,7 @@
 #include "property.h"
 #include "bmp.h"
 #include "ml-hooks.h"
+#include "intro_stubs.h"      /* step 82: generated ROM stub sanity table */
 
 #ifdef CONFIG_DIGIC_678X
 #include "property_whitelist.h"
@@ -49,7 +50,10 @@ static void * global_token = NULL;
  * there is what once stalled the body.
  */
 #ifdef CONFIG_BRINGUP_PROP_WATCH
-#define PW_N 32
+/* Step 82: 32 -> 128.  step 80/81 saw 233 prop notifications but only kept
+ * the last 32; with buffered card writes the extra 96 rows cost one extra
+ * flush, so keep a much wider window for the offline prop/name analysis. */
+#define PW_N 128
 
 struct pw_entry
 {
@@ -745,6 +749,62 @@ static void intro_hexdump(FILE * f, const char * label, uint32_t addr, int n)
     }
 }
 
+/* Step 82: verify every ROM stub address against the bytes actually mapped
+ * in the running camera.  This is the on-camera counterpart of finsig/bindiff
+ * and needs no reference firmware: a real Thumb-2 function entry starts with
+ * a PUSH (2D E9 / B5xx / 2D ED), an ARM entry with E9 2D / E1 A0 C0 0D,
+ * while an address that lands inside ASCII text or zeros is a guaranteed
+ * crash when called.  Pure reads from Canon's own ROM mapping. */
+static void intro_stub_scan(FILE * f)
+{
+    intro_put(f, "# addr name kind unverified first16 verdict\n");
+    for (int i = 0; i < INTRO_STUB_N; i++)
+    {
+        uint32_t a = intro_stub_list[i].addr;
+        const uint8_t * p = (const uint8_t *) a;
+        char hex[64];
+        int o = 0;
+        for (int j = 0; j < 16; j++)
+            o += snprintf(hex + o, sizeof(hex) - o, "%02X", p[j]);
+
+        int printable = 0;
+        for (int j = 0; j < 16; j++)
+            if (p[j] >= 32 && p[j] < 127) printable++;
+
+        const char * verdict;
+        if (p[0] == 0x2D && p[1] == 0xE9) verdict = "THUMB_PUSH_W";
+        else if (p[1] == 0xB5 || p[1] == 0xB4) verdict = "THUMB_PUSH";
+        else if (p[2] == 0x2D && p[3] == 0xE9) verdict = "ARM_STMFD";
+        else if (p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0) verdict = "ZERO_BAD";
+        else if (printable >= 13) verdict = "ASCII_BAD";
+        else verdict = "UNKNOWN_CHECK";
+
+        intro_putf(f, "0x%08X %s %s %d %s %s\n",
+                   a, intro_stub_list[i].name, intro_stub_list[i].kind,
+                   intro_stub_list[i].unverified, hex, verdict);
+    }
+    intro_putf(f, "# total %d stubs\n", INTRO_STUB_N);
+}
+
+/* Step 82: full GUI event snapshot - which event types are reaching ML at
+ * all, and the last payload.  Directly answers "the ML menu won't open". */
+static void intro_gui(FILE * f)
+{
+    extern void bringup_gui_event_snapshot(unsigned int *, unsigned int *, int);
+    extern int bringup_gui_event_slots(void);
+    unsigned int counts[16], last4[64];
+    int n = bringup_gui_event_slots();
+    if (n > 16) n = 16;
+    for (int i = 0; i < 16; i++) counts[i] = 0;
+    for (int i = 0; i < 64; i++) last4[i] = 0;
+    bringup_gui_event_snapshot(counts, last4, n);
+    intro_put(f, "# slot count last_param last_arg last_obj last_type\n");
+    for (int i = 0; i < n; i++)
+        intro_putf(f, "%d %d 0x%08X 0x%08X 0x%08X 0x%08X\n",
+                   i, counts[i], last4[i*4+0], last4[i*4+1],
+                   last4[i*4+2], last4[i*4+3]);
+}
+
 /* Sweep the DryOS object pool for words pointing into Canon ROM.  This is
  * the "other kind of decompilation": no disassembler, just live vtables and
  * callback pointers that map data structures straight to ROM code. */
@@ -845,23 +905,35 @@ void introspect_run(void)
     };
 
     uint32_t t0 = (uint32_t) get_ms_clock();
-    bmp_printf(FONT_MONO_20, 0, 40, "Introspection dump -> B:/ ...");
+    /* Step 82: NO screen drawing.  Step 80/81 painted two bmp_printf lines
+     * here ("Introspection dump -> B:/ ..." and "Done: ...TXT" top-left).
+     * In non-LV mode the BMP VRAM belongs to Canon's GUI; writing into it
+     * from a parked task is the best explanation for the Err 70 + "ML menu
+     * won't open" that persisted after card I/O was buffered down to 5 writes.
+     * The dump is now completely silent on screen - files on B:/ are the
+     * only output. */
 
     /* ---- manifest ---------------------------------------------------- */
     FILE * m = intro_create("INTRO.TXT");
     intro_put(m,
-        "ML 5DS runtime introspection payload (step 81)\n"
+        "ML 5DS runtime introspection payload (step 82)\n"
         "READ-ONLY. Auto once ~30 s after boot, or Debug menu. No registers written.\n"
-        "Step 81: buffered card writes, unsigned-printf bug fixed.\n"
-        "Parsed by tools/introspect_parse.py -> INTRO_SUMMARY.md\n\n");
+        "Step 82: no bmp_printf (GUI-safe), ROM base corrected to 0xFE000000,\n"
+        "         prop ring 32->128, wider pointer sweep, ROM offsets inlined.\n"
+        "Parsed by tools/introspect_parse.py -> INTRO_SUMMARY.md\n"
+        "Cross-referenced by tools/rom_xref.py -> ROM_XREF_REPORT.md\n\n");
     intro_putf(m, "t_ms=%d\n", t0);
     intro_putf(m, "A:/=%d  B:/=%d\n", is_dir("A:/"), is_dir("B:/"));
-    intro_putf(m, "ROM1 base=0xFE0A0000 size=0x02000000 (32 MB, already dumped)\n");
-    intro_putf(m, "ROM pointer range for MEMXREF.TXT: 0xFE000000..0xFEFFFFFF\n\n");
+    intro_putf(m, "ROM1 load base=0xFE000000 size=0x02000000 (32 MB, already dumped)\n");
+    intro_putf(m, "ROM1 firmware_entry=0xFE0A0000 (file offset 0x000A0000)\n");
+    intro_putf(m, "ROM pointer range for MEMXREF.TXT: 0xFE000000..0xFEFFFFFF\n");
+    intro_putf(m, "file_offset = ROM_TARGET - 0xFE000000\n\n");
     intro_put(m,
         "Files:\n"
         "  PROPS.TXT    prop notification event stream (seq / id / value / ascii)\n"
         "  HOOKS.TXT    hook counters, sampled task table, 52 overlay gates\n"
+        "  GUI.TXT      GUI event type counters + last payload (menu diagnosis)\n"
+        "  STUBS.TXT    first 16 bytes at each of 74 ROM stubs, live verdict\n"
         "  MEMXREF.TXT  RAM->ROM pointers from DryOS object pool (live vtables)\n"
         "  MEMIDX.TXT   64-byte hexdumps around live LV frame / vram pointers\n\n"
         "Caveats:\n"
@@ -869,6 +941,8 @@ void introspect_run(void)
         "    passive event ring, not a full property-space scan.\n"
         "  - MEMXREF.TXT candidates are raw words, not verified code entry\n"
         "    points; resolve them against ROM1.BIN offline.\n"
+        "  - STUBS.TXT ASCII_BAD / ZERO_BAD entries are stubs that WILL crash\n"
+        "    when called; re-locate them offline with tools/rom_xref.py.\n"
         "  - All paths are B:/ because SHOOTING_CARD defaults to A:/ CF here.\n");
     intro_close(m);
 
@@ -896,6 +970,16 @@ void introspect_run(void)
         intro_putf(f, "%s = 0x%08X\n", gate_name[i], g[i]);
     intro_close(f);
 
+    /* ---- GUI event routing (step 82: why the ML menu won't open) ------ */
+    f = intro_create("GUI.TXT");
+    intro_gui(f);
+    intro_close(f);
+
+    /* ---- ROM stub sanity, checked against the LIVE mapping ------------ */
+    f = intro_create("STUBS.TXT");
+    intro_stub_scan(f);
+    intro_close(f);
+
     /* ---- live function pointers --------------------------------------- */
     f = intro_create("MEMXREF.TXT");
     intro_memxref(f);
@@ -915,7 +999,7 @@ void introspect_run(void)
                g[48], g[49], g[50], g[51]);
     intro_close(f);
 
-    bmp_printf(FONT_MONO_20, 0, 65, "Done: INTRO/PROPS/HOOKS/MEMXREF/MEMIDX.TXT");
-    msleep(500);
+    /* Step 82: deliberately no on-screen "Done" banner (see comment above).
+     * Confirmation is the five files on B:/ plus the B2.TXT heartbeat. */
 }
 
