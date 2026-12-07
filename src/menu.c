@@ -2380,7 +2380,15 @@ static void submenu_key_hint(int x, int y, int fg, int bg, int chr)
 static void menu_clean_footer()
 {
     int h = 50;
-    if (is_menu_active("Help")) h = font_med.height * 3 + 2;
+    /* Step 87: the Help page gained the build tag as its first line, so the
+     * footer it lives in has to be one line taller or the top line is clipped
+     * by the menu list above it. */
+    if (is_menu_active("Help"))
+#ifdef ML_BUILD_TAG
+        h = font_med.height * 4 + 2;
+#else
+        h = font_med.height * 3 + 2;
+#endif
     int bgu = MENU_BG_COLOR_HEADER_FOOTER;
     bmp_fill(bgu, 0, 480-h, 720, h);
 }
@@ -6102,6 +6110,23 @@ menu_help_go_to_selected_entry(
 
 static void menu_show_version(void)
 {
+#ifdef ML_BUILD_TAG
+    /* Step 87: the build tag goes first, in the largest line, because it is
+     * the one thing that distinguishes today's six builds from each other.
+     * build_version is the date ("2026-12-07.5DS.114"), which is identical
+     * for every build made on the same day and therefore useless for telling
+     * a successful flash from a silent no-op. */
+    big_bmp_printf(FONT(FONT_MED, 60, MENU_BG_COLOR_HEADER_FOOTER),  10,  480 - font_med.height * 4,
+        "%s\n"
+        "Magic Lantern version: %s\n"
+        "Git commit: %s\n"
+        "Built on %s by %s.",
+        ML_BUILD_TAG_FULL,
+        build_version,
+        build_id,
+        build_date,
+        build_user);
+#else
     big_bmp_printf(FONT(FONT_MED, 60, MENU_BG_COLOR_HEADER_FOOTER),  10,  480 - font_med.height * 3,
         "Magic Lantern version: %s\n"
         "Git commit: %s\n"
@@ -6110,6 +6135,7 @@ static void menu_show_version(void)
         build_id,
         build_date,
         build_user);
+#endif
 }
 
 struct longpress

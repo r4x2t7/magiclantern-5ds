@@ -2104,3 +2104,113 @@ bisect that costs two minutes of compile time each:
 
 - **86a** = Debug menu only (5 features, all read-only)
 - **86b** = Display + Playback (12 features, all draw/remap only)
+
+---
+
+## 11.16 Step 87 — the build tag, because "same as last time" is not a test result
+
+### 11.16.1 The problem this solves
+
+The report on step 86 was: *"booted, same as the previous version"*.  That is
+the sixth flash in a row whose outcome had to be inferred rather than read,
+because **nothing on the camera says which build is running**:
+
+- `build_version` is `"2026-12-07.5DS.114"` — the *date*.  Every build made
+  today has the same one.  It cannot distinguish step 85 from step 86 from
+  step 87.
+- The version page exists (`menu_show_version()`, menu.c:6103) but it only
+  appears when the **Help** menu is active, which is three keypresses deep —
+  and is unreachable at all in exactly the failure mode this port keeps
+  hitting (menu will not open).
+- `build_id` (`c5ece33 dev`) is a commit hash, accurate but not readable at a
+  glance and not stable while work is uncommitted.
+
+So the step number is now a first-class string, and it is drawn where it can
+be seen without entering anything.
+
+### 11.16.2 Three places, one macro
+
+`platform/5DS.114/features.h`:
+
+```c
+#define ML_BUILD_TAG      "s87"
+#define ML_BUILD_TAG_FULL "ML 5DS 1.1.4 " ML_BUILD_TAG
+```
+
+**Bump `ML_BUILD_TAG` on every build.**  It is the only reliable way to tell a
+successful flash from a silent no-op — the card can hold four `autoexec*.bin`
+files and the body gives no other feedback.
+
+| Where | What it shows | When |
+|---|---|---|
+| LiveView frame, bottom right | `ML 5DS 1.1.4 s87` | first 10 s of LV (default), or always |
+| ML menu → Debug → **Build badge** | the full tag, and the on/off/always switch | always |
+| ML menu → Help | tag on its own first line, above version / commit / build date | when Help is open |
+
+### 11.16.3 Why it hangs off `draw_ml_topbar()`
+
+The badge is drawn from `draw_ml_topbar()` (lens.c:666), which is reached from
+`update_lens_display(1,0)` at `zebra.c:4329` — the loop that already refreshes
+the LV info bar every 100 iterations.  Two properties follow, both wanted:
+
+1. **It rides a path that is already proven.**  `bmp_printf` on the OSD layer
+   has worked since step 36; no new drawing primitive is introduced.
+2. **It is independent of `lvinfo`.**  It deliberately does *not* register as
+   an lvinfo item.  Its job is to be readable when something else is broken,
+   so it must not depend on item layout, priority, or the per-item menu
+   switches.  If the badge is missing but the menu opens, the OSD path is
+   fine and something narrower is wrong; if the badge is missing *and* the
+   menu is gone, the OSD path itself is the finding.
+
+### 11.16.4 Default is 10 seconds, not "always"
+
+Step 42 already established the rule for this body: in shooting mode every
+corner of the 5DS frame is taken by Canon's own furniture, and a permanent
+block reads as a rendering fault rather than as an overlay.  So the default is
+`1` = draw for the first 10 s after LiveView starts, which is long enough to
+read the tag and confirm the flash and short enough not to be in the way.
+
+`ml_badge` is a normal config int (`CONFIG_INT("ml.badge", ml_badge, 1)`), so
+the Debug menu row has three states: `off` / `first 10s of LV` / `always`.
+Use `always` while bisecting.
+
+Placement is `y = 480 - font_small.height - 1`, right-aligned.  That band is
+empty unless the free-space indicator is on, and when it is, the two stack
+rather than overlap (the indicator sits at y=452).
+
+### 11.16.5 Small collateral fix
+
+`menu_clean_footer()` sized the footer as `font_med.height * 3 + 2` for the
+Help page.  The tag adds a fourth line, so the height is now `* 4 + 2` under
+`ML_BUILD_TAG`; without that the tag would be clipped by the menu list.
+
+### 11.16.6 Build result
+
+| Item | Value |
+|---|---|
+| `autoexec.bin` | **349664 B** (+480 over step 86), MD5 `635ffe282c0c760d8614d420ec048758`, XOR = 0 ✅ |
+| `5DS_114.sym` | 1272 lines, MD5 `97849f12780206bf0f74bd31c8e8c549` |
+| strings in image | `ML 5DS 1.1.4 s87` @ 0x0444B1, `Build badge` @ 0x044F4C, `first 10s of LV` @ 0x044F95, `ml.badge` @ 0x04719C |
+| `MAKE_EXIT` | 2 — modules only, `rst2html` missing, unchanged |
+
+Card state:
+
+| Card path | Size | MD5 | Role |
+|---|---|---|---|
+| `autoexec.bin` | 349664 | `635ffe28…` | step 87, enabled |
+| `autoexec.step87.bin` | 349664 | `635ffe28…` | same file |
+| `autoexec.step86.bin` | 349184 | `cda21838…` | fallback 1 |
+| `autoexec.step85.bin` | 330048 | `a772fefd…` | fallback 2 |
+| `autoexec.step75.bin` | 320256 | `133db146…` | fallback 3 (confirmed good) |
+
+### 11.16.7 What step 86 established
+
+The step 86 report was "same as the previous version", i.e. **no regression
+from adding 17 features at once** — menu opens, no Err 70.  Combined with step
+85 (4 features, also clean), that is 21 features added back over the step 75
+baseline with no change in behaviour, and it retires the hypothesis that step
+76 broke because "79 features was too many".
+
+The remaining difference between step 76 and step 86 is now narrow, and it is
+exactly the three filters in 11.15.1.  Group 3 (`CONFIG_PROP_REQUEST_CHANGE`)
+is therefore the prime suspect and the next thing worth one flash.

@@ -663,11 +663,59 @@ void free_space_show_photomode()
     );
 }
 
+#ifdef ML_BUILD_TAG
+/* Step 87: which build is on the card, drawn on the LiveView frame.
+ *
+ * Deliberately independent of lvinfo: this must appear even when every lvinfo
+ * item is disabled, mis-configured or fails to lay out, because its whole job
+ * is to be readable when something else is broken.  It is a plain bmp_printf
+ * on the OSD layer - the one drawing primitive this port has proven since
+ * step 36 - so if the badge is missing, the OSD path itself is gone and that
+ * is the finding.
+ *
+ * Default is "10 s after LiveView starts", not "always": the step 42 notes
+ * already established that in shooting mode every corner of the 5DS frame is
+ * occupied by Canon's own furniture, so a permanent block reads as a rendering
+ * fault.  Ten seconds is long enough to read the tag and confirm the flash,
+ * and short enough not to be in the way.  Set the Debug menu entry to "always"
+ * while bisecting, or to "off" to get rid of it entirely.
+ *
+ * Bottom right, one small-font line above the frame edge: that band is empty
+ * unless the free-space indicator is on, and when it is, the two stack rather
+ * than overlap (that one sits at y=452). */
+CONFIG_INT("ml.badge", ml_badge, 1);   /* 0 = off, 1 = first 10 s, 2 = always */
+
+void draw_build_badge()
+{
+    if (!ml_badge) return;
+    if (gui_menu_shown()) return;
+    if (!get_global_draw()) return;
+
+    static int badge_started = 0;
+    if (ml_badge == 1)
+    {
+        if (!badge_started) badge_started = get_ms_clock();
+        if (get_ms_clock() - badge_started > 10000) return;
+    }
+
+    const char * s = ML_BUILD_TAG_FULL;
+    int w = bmp_string_width(FONT_SMALL, s);
+    bmp_printf(
+        SHADOW_FONT(FONT_SMALL),
+        720 - w - 3, 480 - (int)font_small.height - 1,
+        "%s", s
+    );
+}
+#endif
+
 void draw_ml_topbar()
 {
     if (!get_global_draw()) return;
     
     lvinfo_display(1,0);
+#ifdef ML_BUILD_TAG
+    draw_build_badge();
+#endif
 }
 
 static volatile int lv_focus_requests = 0;

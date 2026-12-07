@@ -370,6 +370,14 @@ int expo_value_rounding_ok(int raw, int is_aperture);
 void draw_ml_topbar();
 void draw_ml_bottombar();
 
+/* Step 87: the build tag, drawn from draw_ml_topbar() so it rides the OSD
+ * refresh this port already has.  Defined only when the platform supplies
+ * ML_BUILD_TAG (5DS does, see platform/5DS.114/features.h). */
+#ifdef ML_BUILD_TAG
+void draw_build_badge();
+extern int ml_badge;            /* 0 = off, 1 = first 10 s of LV, 2 = always */
+#endif
+
 // half shutter
 void SW1(int v, int wait);
 

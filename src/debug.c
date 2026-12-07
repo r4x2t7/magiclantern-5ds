@@ -1182,6 +1182,18 @@ static struct menu_entry debug_menus[] = {
         .help = "Raw property display (read-only)",
     },
 #endif
+#ifdef ML_BUILD_TAG
+    {
+        /* Step 87: first entry the tester should look at after a flash.  The
+         * value is drawn on the LiveView frame; this row says which build it
+         * is and controls how long it stays. */
+        .name = "Build badge",
+        .priv = &ml_badge,
+        .max = 2,
+        .choices = CHOICES("off", "first 10s of LV", "always"),
+        .help = "Build: " ML_BUILD_TAG_FULL ". Shown bottom right on the LV frame.",
+    },
+#endif
 };
 
 #if CONFIG_DEBUGMSG

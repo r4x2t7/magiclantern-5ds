@@ -1,3 +1,19 @@
+/* Step 87 (2026-12-07) - BUILD TAG.
+ *
+ * Every other identifier in this file says what the firmware can do; none of
+ * them says *which build is on the card*.  After six flashes that all looked
+ * identical on the body, that is the one piece of information the tester kept
+ * asking for: "is this the new one or the old one?".  build_version alone does
+ * not answer it - it reads "2026-12-07.5DS.114", i.e. the date, which is the
+ * same for every build made today.
+ *
+ * So the step number is a first-class string here.  It is drawn on the
+ * LiveView frame (bottom right, "ML s87"), on the ML menu Help page, and it is
+ * the first thing to check after a flash.  BUMP THIS ON EVERY BUILD - it is
+ * the only reliable way to tell a successful flash from a silent no-op. */
+#define ML_BUILD_TAG "s87"
+#define ML_BUILD_TAG_FULL "ML 5DS 1.1.4 " ML_BUILD_TAG
+
 /* Step 76 master switch.  Defined at the very top so the
  * CONFIG_PROP_REQUEST_CHANGE gate at line ~785 can see it; the feature-set
  * include itself is at the bottom of the file.  Undefine this one macro to
