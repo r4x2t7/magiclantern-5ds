@@ -244,6 +244,7 @@ extern int bringup_get_zebra(void);
  * bmp.c is included early and both of them pull in drawing code this file
  * already has its own copy of. */
 extern void bringup_set_peaking(int v);
+extern void bringup_set_falsecolor(int v);
 extern int bringup_get_peaking(void);
 extern int hist_draw;           /* 0 off, 1 luma, 2 rgb  (histogram.c) */
 extern int falsecolor_draw;     /* 0 off, 1 on             (falsecolor.c) */
@@ -2498,8 +2499,11 @@ int bringup_menu_demo_key(unsigned int key)
             }
             else if (mp_sel == 4)
             {
-                falsecolor_draw = falsecolor_draw ? 0 : 1;
-                bringup_config_dirty = 1;
+                /* Step 97: false colour goes through a setter, because
+                 * zebra_draw is static in zebra.c and because the two share
+                 * one draw slot upstream - enabling one has to disable the
+                 * other or the switch that was just pressed looks broken. */
+                bringup_set_falsecolor(!falsecolor_draw);
             }
             /* Step 74: wipe the stale overlay immediately.  Once global_draw
              * goes 0 the livev task parks in while(!zebra_should_run()) and

@@ -5278,6 +5278,16 @@ void bringup_set_gdraw(int v)
 void bringup_toggle_zebra(void)
 {
     zebra_draw = zebra_draw ? 0 : 1;
+
+    /* Step 97: zebra and false colour share one draw slot in the hiprio task -
+     * `if (falsecolor_draw) draw_false_downsampled(); else
+     * draw_zebra_and_focus();` - so switching zebra on while false colour is
+     * on produces a working switch and an unchanged screen.  That reads as
+     * "zebra is broken", which is the report this whole step is about.  The
+     * 拍摄 page and the 功能 page must agree, so the exclusion lives here as
+     * well as in bringup_ctl_step_value(). */
+    if (zebra_draw) falsecolor_draw = 0;
+
     bringup_config_dirty = 1;
 }
 
@@ -5303,6 +5313,19 @@ void bringup_set_peaking(int v)
 }
 
 int bringup_get_peaking(void) { return focus_peaking; }
+
+/* Step 97: false colour is a global in falsecolor.c, so bmp.c could flip it
+ * directly - but it must not flip it alone.  Zebra and false colour share one
+ * draw slot in the hiprio task, so the pair has to move together, and the
+ * variable that has to move with it (zebra_draw) is static here. */
+void bringup_set_falsecolor(int v)
+{
+    int next = v ? 1 : 0;
+    if (falsecolor_draw == next) return;
+    falsecolor_draw = next;
+    if (next) zebra_draw = 0;
+    bringup_config_dirty = 1;
+}
 
 /* ---- Step 97: the 功能 page's control table ------------------------------
  *
