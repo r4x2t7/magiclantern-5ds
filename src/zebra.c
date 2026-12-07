@@ -5330,6 +5330,7 @@ enum
     BCTL_ZEBRA = 0,
     BCTL_ZHI,
     BCTL_ZLO,
+    BCTL_ZCS,
     BCTL_PEAK,
     BCTL_PEAKC,
     BCTL_PEAKT,
@@ -5358,9 +5359,9 @@ const char * bringup_ctl_label(int i)
 {
     static const char *n[BCTL_COUNT] =
     {
-        "斑马纹", "上限", "下限", "对焦峰值", "峰值颜色", "阈值",
-        "伪彩",   "伪彩板", "直方图", "波形",  "点测光", "保存",
-        "测速"
+        "斑马纹", "上限", "下限", "斑马色", "对焦峰值", "峰值颜色",
+        "阈值",   "伪彩", "伪彩板", "直方图", "波形",     "点测光",
+        "保存",   "测速"
     };
     return (i >= 0 && i < BCTL_COUNT) ? n[i] : "";
 }
@@ -5374,6 +5375,7 @@ static int * bringup_ctl_ptr(int i)
         case BCTL_ZEBRA: return &zebra_draw;
         case BCTL_ZHI:   return &zebra_level_hi;
         case BCTL_ZLO:   return &zebra_level_lo;
+        case BCTL_ZCS:   return &zebra_colorspace;
         case BCTL_PEAK:  return &focus_peaking;
         case BCTL_PEAKC: return &focus_peaking_color;
         case BCTL_PEAKT: return &focus_peaking_pthr;
@@ -5394,6 +5396,10 @@ static int bringup_ctl_max(int i)
     {
         case BCTL_ZHI:
         case BCTL_ZLO:   return 100;
+        /* 0 = luma, 1 = RGB clipping.  Upstream's third value, 2
+         * ("LumaFast"), needs FEATURE_ZEBRA_FAST - the DIGIC hardware zebra
+         * register - which this body does not have, so it is not offered. */
+        case BCTL_ZCS:   return 1;
         case BCTL_PEAKC: return 7;
         case BCTL_PEAKT: return 20;
         case BCTL_FCPAL: return 5;
@@ -5446,6 +5452,12 @@ void bringup_ctl_value(int i, char *out, int outsz)
     if (i == BCTL_HIST)
     {
         snprintf(out, outsz, "%s", v == 2 ? "RGB" : (v ? "亮度" : "关"));
+        return;
+    }
+
+    if (i == BCTL_ZCS)
+    {
+        snprintf(out, outsz, "%s", v == 1 ? "RGB" : "亮度");
         return;
     }
 

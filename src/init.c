@@ -1046,6 +1046,7 @@ static void sd_bench_run(void)
             return;
         }
         int t0 = get_ms_clock();
+        long long wrote = 0;
         for (int i = 0; i < chunks; i++)
         {
             if (FIO_WriteFile(f, buf, chunk) != chunk)
@@ -1053,12 +1054,15 @@ static void sd_bench_run(void)
                 boot_log_hex("BS write short at", (unsigned int) i);
                 break;
             }
+            wrote += chunk;
         }
         FIO_CloseFile(f);
         int dt = get_ms_clock() - t0;
         boot_log_hex("BS write ms", (unsigned int) dt);
-        if (dt > 0)
-            sd_bench_wr_x10 = (int)(((long long) chunks * chunk * 10000 / 1024 / 1024) / dt);
+        /* Divide by what actually landed, not by what was asked for: a card
+         * that fills up halfway must not report twice its real speed. */
+        if (dt > 0 && wrote > 0)
+            sd_bench_wr_x10 = (int)((wrote * 10000 / 1024 / 1024) / dt);
     }
 
     /* --- read --- */
