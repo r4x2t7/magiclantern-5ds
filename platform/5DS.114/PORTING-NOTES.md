@@ -2282,17 +2282,17 @@ exists, and the card can be read from any PC without touching the camera.
 
 | Item | Value |
 |---|---|
-| `autoexec.bin` | **349856 B**, MD5 `ff745ab71b32ceb6dab1f69b741c0291`, XOR = 0 ✅ |
+| `autoexec.bin` | **349856 B**, MD5 `8712df973ca0b7c712c2c7f591a05be9`, XOR = 0 ✅ |
 | `5DS_114.sym` | 1274 lines |
-| `build_id` | `f65d0be dev` |
+| `build_id` | `e6f6767 dev` |
 | strings | `ML 5DS 1.1.4 s88` @ 0x043C6F; the string `s87` is gone from the image |
 
 Card state:
 
 | Card path | Size | MD5 | Role |
 |---|---|---|---|
-| `autoexec.bin` | 349856 | `ff745ab7…` | step 88, enabled |
-| `autoexec.step88.bin` | 349856 | `ff745ab7…` | same file |
+| `autoexec.bin` | 349856 | `8712df97…` | step 88, enabled |
+| `autoexec.step88.bin` | 349856 | `8712df97…` | same file |
 | `autoexec.step87.bin` | 349664 | `37f7077a…` | fallback 1 |
 | `autoexec.step86.bin` | 349184 | `cda21838…` | fallback 2 |
 | `autoexec.step75.bin` | 320256 | `133db146…` | fallback 3 (confirmed good) |
