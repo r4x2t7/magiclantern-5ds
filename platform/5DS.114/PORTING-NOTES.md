@@ -3756,9 +3756,12 @@ struct read.
 
 ```
 autoexec.bin   376064 B
-md5            f3839ae6294834a54fce8e8ae1bb0302
+md5            99bb91b631c25ba478d9ea62f7175b12  (the binary on the card)
 XOR            0x00000000
-build id       143f251 dev
+build id       61f9f35 dev                       (the code commit; the two
+                                                  commits after it touch only
+                                                  this file, so the binary is
+                                                  still current)
 build tag      s98
 CJK font       152 glyphs / 13376 B / 22x22
 ```
