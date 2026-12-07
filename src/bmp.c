@@ -1995,17 +1995,32 @@ int bringup_menu_demo_key(unsigned int key)
     /* Menu closed: the erase key opens it, but only where Canon would have
      * nothing to do with that key itself.  Both numbers are logged so the next
      * hardware run says whether gui_state actually moves on this body - if it
-     * never leaves 0 the guard has to be built on something else. */
-    if (key == 0x0D)
+     * never leaves 0 the guard has to be built on something else.
+     *
+     * STEP 89 - THE ERASE KEY NOW BELONGS TO OFFICIAL ML.
+     *
+     * This panel was claiming TRASH (0x0D) and returning 1, which swallowed
+     * the event.  Official ML's handle_ml_menu_erase() also wants exactly
+     * BGMT_TRASH, and the port's GUI loop never called handle_buttons() at
+     * all, so between the two of them the real menu was unreachable in every
+     * build from step 64 to step 88.  The tester pressed TRASH, got this
+     * five-row bring-up panel, and reasonably reported "still an s7x build"
+     * - which is what the 2026-12-07 21:33 photo shows.
+     *
+     * The bridge in gui.c now hands type-0 events to handle_buttons() first,
+     * so official ML gets TRASH before this function is even reached.  This
+     * panel moves to RATE (0x21), which ML does not use for the menu, and
+     * stays as a fallback in case the official menu cannot draw. */
+    if (key == 0x21)                                /* RATE: bring-up panel */
     {
-        boot_log_hex("GB trash st", (unsigned int) gui_state);
-        boot_log_hex("GB trash gm", (unsigned int) CURRENT_GUI_MODE);
+        boot_log_hex("GB rate st", (unsigned int) gui_state);
+        boot_log_hex("GB rate gm", (unsigned int) CURRENT_GUI_MODE);
         if (gui_state == GUISTATE_IDLE)
         {
             mp_open();
             return 1;
         }
-        boot_log("GB trash passed to Canon");
+        boot_log("GB rate passed to Canon");
     }
 
     return 0;

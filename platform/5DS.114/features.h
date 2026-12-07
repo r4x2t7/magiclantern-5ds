@@ -17,8 +17,35 @@
  * (MAGIC.CFG on the card carried its commit hash 16112be), but its badge was
  * invisible because the "first 10 s of LV" window had already expired by the
  * time anyone looked.  Hence the extra channels and the "always" default. */
-#define ML_BUILD_TAG "s88"
+#define ML_BUILD_TAG "s89"
 #define ML_BUILD_TAG_FULL "ML 5DS 1.1.4 " ML_BUILD_TAG
+
+/* Step 89 (2026-12-07, 21:35) - THE OFFICIAL MENU, AT LAST.
+ *
+ * The tester's photo IMG_20261207_213356.jpg shows what pressing the erase key
+ * actually opens: a five-row panel titled "ML 5DS / firmware 1.1.4 / bring-up
+ * port" with Overlay / Zebra / LV frame / Key codes / Hooks.  That is
+ * bringup_menu_demo_key() in bmp.c - the step 55 bring-up panel - not the real
+ * Magic Lantern menu.  It has been the only menu this port could reach since
+ * step 64, and the reason is a two-part accident:
+ *
+ *   1. CONFIG_BRINGUP_GUI_TASK_TAKEOVER replaces gui_main_task with
+ *      ml_gui_main_task(), which dispatches straight into Canon's GMT table
+ *      and never calls ML's handle_buttons().  handle_ml_menu_erase() (TRASH
+ *      opens the ML menu), handle_ml_menu_keys() and every FEATURE_* key
+ *      handler therefore never ran.
+ *   2. The one bridge that would fix that was guarded by
+ *      CONFIG_BRINGUP_ALL_FEATURES_TRIAL - the step 76 master switch - which
+ *      step 84 turned off when the port went back to the step 75 baseline.
+ *      Undefining it silently took the official menu with it.
+ *
+ * On top of that the bring-up panel claims TRASH itself and returns 1, so even
+ * with the bridge in place the two would fight over the same key.
+ *
+ * This switch turns the bridge on WITHOUT the 79-feature set and WITHOUT
+ * property writes, so the one variable under test is "does the official menu
+ * work".  The bring-up panel moves to RATE as a fallback. */
+#define CONFIG_BRINGUP_MENU_BRIDGE
 
 /* Step 76 master switch.  Defined at the very top so the
  * CONFIG_PROP_REQUEST_CHANGE gate at line ~785 can see it; the feature-set

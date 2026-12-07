@@ -2304,3 +2304,113 @@ Card state:
 read as a firmware fact and been wrong; the boot log has never once been
 wrong, because it is written by the firmware itself before anything else can
 interfere.
+
+---
+
+## 11.18 Step 89 — the menu the tester has been pressing for is the wrong menu
+
+### 11.18.1 The photo settles it
+
+`IMG_20261207_213356.jpg` (2026-12-07 21:33) shows the screen that the erase
+key actually opens:
+
+```
+ML 5DS    firmware 1.1.4    bring-up port
+  Overlay                     on
+  Zebra                       on
+  LV frame                    read
+  Key codes                   assured
+  Hooks                       41 tasks
+INFO: ML overlays master on/off (Global Draw).
+SET next   INFO toggle   Q/MENU close        last key 0xFFFFFFF9
+```
+
+That is `bringup_menu_demo_key()` / `mp_draw()` in `src/bmp.c` — the step 55
+bring-up panel.  It is **not** the Magic Lantern menu.  The tester has been
+reporting "still an s7x build" and was right every time: from step 64 until
+now, that five-row panel was the only menu this port could reach.
+
+The previous section's reading of `MAGIC.CFG` was correct but irrelevant: the
+firmware *was* current, and its menu *was* the wrong one.  Both things were
+true at once.
+
+### 11.18.2 Why the real menu was unreachable
+
+Two independent causes, each sufficient on its own:
+
+1. **`CONFIG_BRINGUP_GUI_TASK_TAKEOVER` replaces `gui_main_task()`.**  The
+   port's `ml_gui_main_task()` in `src/gui.c` receives Canon's events and
+   dispatches them straight into the copied `GMT_FUNCTABLE`.  It never calls
+   ML's `handle_buttons()`.  So `handle_ml_menu_erase()` (TRASH opens the ML
+   menu), `handle_ml_menu_keys()` (MENU/SET/arrows) and every `FEATURE_*` key
+   handler have been **dead code** in every build since step 59.
+
+2. **The only bridge back was inside the step 76 master switch.**
+   `src/gui.c` had the `handle_buttons()` call wrapped in
+   `#ifdef CONFIG_BRINGUP_ALL_FEATURES_TRIAL`, and step 84 undefined that macro
+   to return to the step 75 baseline.  Undefining it silently removed the
+   official menu as well — with no compile error, no warning and no log line.
+
+And on top of both, `bringup_menu_demo_key()` claims `0x0D` (TRASH) and returns
+1, swallowing the event.  Even with the bridge restored, the panel and the real
+menu would have fought over the same key.
+
+This also explains step 76 retroactively.  Step 76 was the only build that ever
+had the bridge enabled, and it was also the build where "the menu will not
+open".  With the demo panel claiming TRASH *and* the bridge handing TRASH to
+`handle_ml_menu_erase()`, the two UIs were racing for one key — a much better
+explanation than "79 features was too many", which steps 85/86 had already
+falsified.
+
+### 11.18.3 What changed
+
+| File | Change |
+|---|---|
+| `features.h` | new `CONFIG_BRINGUP_MENU_BRIDGE`, independent of the feature set and of `CONFIG_PROP_REQUEST_CHANGE` |
+| `gui.c` | bridge guard is now `#if defined(CONFIG_BRINGUP_MENU_BRIDGE) \|\| defined(CONFIG_BRINGUP_ALL_FEATURES_TRIAL)` |
+| `bmp.c` | bring-up panel moved from TRASH (0x0D) to **RATE (0x21)**; log labels `GB trash st/gm` → `GB rate st/gm` |
+
+The panel is kept, not deleted: if the official menu cannot draw, RATE still
+gets the tester a working five-row menu.  That is the difference between a
+failed experiment and a bricked session.
+
+### 11.18.4 What is now verifiable
+
+`menu_init()` is called from `init.c:1228` and `B2.TXT` has carried
+`05d menu_init ok` all along.  `menu_task` is created at `menu.c:5930` and
+`gui_sem` at `menu.c:5553`.  `gui_state` defaults to 0 = `GUISTATE_IDLE`, which
+is the value `handle_ml_menu_erase()` requires, so the TRASH guard passes even
+if `PROP_GUI_STATE` never fires on this body.  Everything the official menu
+needs was already live; only the event never arrived.
+
+### 11.18.5 Build result
+
+| Item | Value |
+|---|---|
+| `autoexec.bin` | **350048 B**, MD5 `113426ac7fe3697d4a6d51274d59fe12`, XOR = 0 ✅ |
+| `build_id` | `a6fb142 dev` |
+| strings | `ML 5DS 1.1.4 s89` @ 0x043CFF, `GB rate st` @ 0x0456C3 |
+
+Card state:
+
+| Card path | Size | MD5 | Role |
+|---|---|---|---|
+| `autoexec.bin` | 350048 | `113426ac…` | step 89, enabled |
+| `autoexec.step89.bin` | 350048 | `113426ac…` | same file |
+| `autoexec.step88.bin` | 349856 | `8712df97…` | fallback 1 |
+| `autoexec.step87.bin` | 349664 | `37f7077a…` | fallback 2 |
+| `autoexec.step75.bin` | 320256 | `133db146…` | fallback 3 (confirmed good) |
+
+### 11.18.6 The lesson
+
+Two lessons, and the second is the expensive one.
+
+1. **A feature switch that also gates a *plumbing* fix is a trap.**  The
+   `handle_buttons()` bridge had nothing to do with the 79-feature set; it was
+   parked under that macro for convenience.  Turning off features turned off
+   the menu, and nothing in the build said so.
+2. **The tester's screenshots were right and my log reading was right, and I
+   still drew the wrong conclusion** because I never asked what the screen
+   actually showed.  `MAGIC.CFG` proved the build was current; the photo proved
+   the menu was the wrong one.  Asking "what do you see on screen" one round
+   earlier would have saved three builds.

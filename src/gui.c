@@ -275,7 +275,7 @@ void ml_gui_main_task()
             continue;
         }
 
-#ifdef CONFIG_BRINGUP_ALL_FEATURES_TRIAL
+#if defined(CONFIG_BRINGUP_MENU_BRIDGE) || defined(CONFIG_BRINGUP_ALL_FEATURES_TRIAL)
         /* Step 76: bridge the takeover GUI loop into upstream ML's button
          * handler.  This port replaced gui_main_task with its own loop that
          * dispatched straight into GMT_FUNCTABLE and never called
@@ -288,8 +288,20 @@ void ml_gui_main_task()
          * handle_buttons() returns 0 when ML consumed the event; we then skip
          * the GMT dispatch so the bring-up panel cannot also claim TRASH.
          * If it returns 1 (e.g. ml_started still 0), the original path still
-         * runs - so this bridge fails safe.  Undefine the trial macro to
-         * restore the step 75 key routing exactly. */
+         * runs - so this bridge fails safe.
+         *
+         * STEP 89: this used to hang off CONFIG_BRINGUP_ALL_FEATURES_TRIAL,
+         * which step 84 undefined - and that silently took the official menu
+         * with it.  Without the bridge nothing in this build can reach
+         * handle_ml_menu_erase(), so the only menu that ever opened was the
+         * five-row bring-up panel in bmp.c, which claims TRASH itself.  The
+         * tester was pressing the erase key, getting that panel, and
+         * correctly concluding the real menu did not exist.
+         *
+         * It is now an independent switch: the bridge is one variable, the
+         * feature set is another, and the property-write family is a third.
+         * Step 76 turned all three on at once, which is why its failure was
+         * never attributable. */
         if (event->type == 0 && !magic_is_off())
         {
             if (handle_buttons(event) == 0)
