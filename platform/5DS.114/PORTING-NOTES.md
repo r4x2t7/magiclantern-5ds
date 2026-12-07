@@ -1642,3 +1642,120 @@ Full-file u32 XOR = 0 (bootable).  `introspect_run` moved again
 `INTRO/PROPS/HOOKS/MEMXREF/MEMIDX.TXT` were removed from the card so the
 next run's output is unambiguous; expect **seven** `.TXT` files now
 (+ `GUI.TXT`, `+ STUBS.TXT`).  Step 82 is **not yet verified on the body**.
+
+---
+
+## 11.12 Step 83 - stop guessing, bisect the auto dump out
+
+**On-camera result (step 82, 2026-12-07 19:46, `logs/step82-oncamera-20261207-1946/`).**
+All SEVEN files landed cleanly, including the two new ones:
+`INTRO.TXT` (`t_ms=24424`, `A:/=0 B:/=1`, corrected ROM base text),
+`PROPS.TXT` (128 events / 63 distinct IDs, 246 notifications seen),
+`HOOKS.TXT` (`gui_evt 971`, `gui_key 94`, `prop 246`, `newtask 41`,
+`lv 0`), `GUI.TXT` (7 event slots, slot 2 = 564, slot 4 = 400),
+`STUBS.TXT` (74 live stub reads), `MEMXREF.TXT` (630 pointers / 392
+targets) and `MEMIDX.TXT`.  The silent dump worked exactly as designed.
+
+The tester reported: **TRASH did not open the ML menu, and switching to
+movie mode flapped the mirror two or three times before Err 70.**  At the
+dump instant `is_movie=0` and `lv=0`, i.e. the body was still in stills
+mode; the Err 70 happened *after* the mode switch.
+
+**Three root-cause hypotheses, all falsified.**  step 80 -> 81 removed
+~800 card writes down to 5 (symptom unchanged).  step 81 -> 82 removed
+both `bmp_printf` calls (symptom unchanged).  Two more suspects were
+checked and cleared offline: `GUISTATE_IDLE 4` only applies to
+`CONFIG_5DC` (5DS takes the `0` branch, matching the live `gui_state=0`),
+and every `mpu_recv` / MPU-logging call site in `src/log-d678.c` sits
+inside `#if 0` and is never compiled.
+
+**The decisive evidence is the git history, not another guess.**  Comparing
+`2a8e20e` (step 79, the last build that could open the ML menu) with
+`468a876` (step 80) gives 7 files, **955 insertions and zero deletions**:
+
+```
+ README.en.md                      |  54 +++
+ README.md                         |  43 +++
+ modules/bench/bench.c             |  31 +++
+ platform/5DS.114/PORTING-NOTES.md | 100 ++++
+ src/init.c                        |  14 ++
+ src/property.c                    | 277 +++++++
+ tools/introspect_parse.py         | 436 +++++++
+```
+
+`property.c`'s 277 lines are inert unless called, `bench.c` only runs after
+the menu is open, and the rest is docs/tooling.  The **only new runtime
+behaviour** is the 14 lines in `init.c`: the parked task calling
+`introspect_run()` at tick 4 (later tick 6).  Steps 80, 81 and 82 all
+changed the *inside* of that function and never removed *the call*.  That
+is the single uncontrolled variable shared by all three Err 70 boots.
+The leading mechanism is FIO card I/O and/or the 512 KB RAM sweep running
+from a parked task's context at a fixed moment after boot, colliding with
+Canon's storage/GUI tasks.
+
+**Step 83 therefore changes exactly one thing**: `features.h` defines
+`CONFIG_BRINGUP_NO_AUTO_INTROSPECT`, which compiles the `tick == 6` call
+out.  `introspect_run()` stays linked (`0x001F0660` in the sym) so
+`Debug -> Benchmarks -> Runtime Introspection` still works manually once
+the menu is reachable.  Verified with
+`arm-none-eabi-nm -u build/init.o`: **no `introspect_run` reference left**.
+Nothing else was touched - no stub edits, no new data files, no feature
+changes - so this boot is a clean A/B against step 79.
+
+**Offline results from the step 82 data (no camera needed).**
+
+`tools/stub_verdict.py` (new) reclassifies the 74 live stub reads,
+because the on-camera `UNKNOWN_CHECK` verdict is deliberately
+conservative and wrongly flagged valid code:
+
+| verdict | count |
+|---|---|
+| `OK` (Thumb / Thumb-2 prologue at +0) | 41 |
+| `ARM_VENEER` (`LDR PC,[PC,#-4]` import thunk - valid) | 13 |
+| `NEEDS_CHECK` (no prologue at +0, one nearby) | 12 |
+| `UNKNOWN` (no prologue in a +/-64 B window) | 6 |
+| `MISALIGNED` (epilogue at +0) | 1 |
+| `ASCII_BAD` (**confirmed broken**) | 1 |
+
+- **74 / 74 live byte windows MATCH `ROM1.BIN`**, 0 DIFF - an independent
+  confirmation that the `0xFE000000` load base fixed in 11.11 is right.
+- The single confirmed broken stub is `mpu_recv = 0xFE54B4AA`, whose bytes
+  are `696E6741707020437265617465446961` = `"ingApp CreateDia"` - pure
+  ASCII.  It is not called by this build, but calling it would jump into
+  data.
+- `STUB_FIXES.TXT` lists 13 candidate address corrections found by
+  searching a +/-64 B ROM window for the nearest real prologue, e.g.
+  `CancelTimer 0xFE46D864 -> 0xFE46D868 (+4)`, `mpu_send -> +22`,
+  `GetFirstChunkFromSuite -> +2`.  These are **candidates, not applied**;
+  applying them would change a second variable and spoil the bisect.
+- `tools/rom_xref.py` on the step 82 `MEMXREF.TXT`: 3492 anchored
+  strings, 236 DIGIC-6 reference names, 53 with ROM anchors, **392/392
+  live targets labelled**.  Reports: `ROM_XREF_REPORT.md`,
+  `STUB_CANDIDATES.TXT`, `STUB_VERDICT.md`, `INTRO_SUMMARY.md`.
+
+**How to read the next boot (the actual experiment).**
+
+| outcome | conclusion | next step |
+|---|---|---|
+| TRASH opens the ML menu AND no Err 70, in stills and in movie mode | the parked-task auto dump was the cause | re-introduce introspection only as a manual, GUI-context action; never from the parked task |
+| menu still will not open, or Err 70 still appears | the call was innocent; the cause is earlier (step 76 `CONFIG_BRINGUP_ALL_FEATURES_TRIAL` / the 79-feature set / movie mode itself) | revert to the step 79 feature baseline, then add features back in groups |
+
+**Note on the key:** 5DS uses the plain `BGMT_TRASH` branch in
+`menu.c` (`handle_buttons` -> `give_semaphore(gui_sem)`), not the 500 ms
+long-press variants behind `CONFIG_850D` / `CONFIG_EOSM`.  A short press
+should work.  `HOOKS.TXT` shows `gui_key 94`, so key events do reach the
+ML hook - the menu task is not being released, which fits the "parked
+task holds a Canon resource" theory.
+
+**Assets (flashed to the card 2026-12-07 19:57):**
+
+| File | Size | MD5 |
+|---|---|---|
+| `autoexec.step83.bin` | 445984 B | `5e53a67efe88fbe5e185aad0b0de15c4` |
+| `5DS_114.step83.sym` | 35312 B | `7a303e1626981a19bb1a7587132f4885` |
+| `bench.step83.mo` | 29332 B | `9abdb774c491c5c024ace4509f6ea0c9` |
+
+Full-file u32 XOR = 0 (bootable).  Stale `INTRO/PROPS/HOOKS/GUI/STUBS/
+MEMXREF/MEMIDX.TXT` were removed from the card: **this build should
+produce NO new .TXT files at all**.  That absence is itself a signal that
+the auto dump is gone.  Step 83 is **not yet verified on the body**.

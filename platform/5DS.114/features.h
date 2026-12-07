@@ -4,6 +4,17 @@
  * return the port to the step 75 (12-macro) build. */
 #define CONFIG_BRINGUP_ALL_FEATURES_TRIAL
 
+/* Step 83 bisect.  git shows step79 -> step80 changed only 7 files, all
+ * additions, and the ONLY new runtime behaviour was the parked task calling
+ * introspect_run() at tick 4 (later tick 6).  Steps 80, 81 and 82 all
+ * produced Err 70 on the body even though the dump internals changed
+ * completely (800 writes -> 5 buffered writes -> no screen painting):
+ * the CALL is the variable, not its contents.  Step 79 (no auto dump)
+ * could still open the ML menu.  Disable the automatic call entirely;
+ * introspect_run() stays compiled in and remains callable from
+ * Debug -> Benchmarks -> Runtime Introspection once the menu works. */
+#define CONFIG_BRINGUP_NO_AUTO_INTROSPECT
+
 #define FEATURE_VRAM_RGBA
 
 /* CreateRecursiveLock (stub 0xFE7A9250) faults during boot on this port, and
