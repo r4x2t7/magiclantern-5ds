@@ -1,19 +1,23 @@
 /* Step 76 master switch.  Defined at the very top so the
  * CONFIG_PROP_REQUEST_CHANGE gate at line ~785 can see it; the feature-set
  * include itself is at the bottom of the file.  Undefine this one macro to
- * return the port to the step 75 (12-macro) build. */
-#define CONFIG_BRINGUP_ALL_FEATURES_TRIAL
+ * return the port to the step 75 (12-macro) build.
+ *
+ * STEP 84 (2026-12-07): DISABLED.  Four on-camera boots (80/81/82/83) all
+ * ended in "ML menu will not open" + Err 70 when switching to movie mode.
+ * Card-I/O volume, bmp_printf screen painting, GUISTATE_IDLE, MPU hooks and
+ * the parked-task auto dump were each falsified in turn.  The last build the
+ * tester confirmed as "no problem" is step 75 (12 FEATURE_* macros, LV OSD
+ * only).  Step 76 raised that to the full 79-feature upstream set and the
+ * menu was never re-confirmed afterwards.  Return to that known-good set
+ * first; features can be added back in groups once the menu is stable. */
+/* #define CONFIG_BRINGUP_ALL_FEATURES_TRIAL */
 
-/* Step 83 bisect.  git shows step79 -> step80 changed only 7 files, all
- * additions, and the ONLY new runtime behaviour was the parked task calling
- * introspect_run() at tick 4 (later tick 6).  Steps 80, 81 and 82 all
- * produced Err 70 on the body even though the dump internals changed
- * completely (800 writes -> 5 buffered writes -> no screen painting):
- * the CALL is the variable, not its contents.  Step 79 (no auto dump)
- * could still open the ML menu.  Disable the automatic call entirely;
- * introspect_run() stays compiled in and remains callable from
- * Debug -> Benchmarks -> Runtime Introspection once the menu works. */
-#define CONFIG_BRINGUP_NO_AUTO_INTROSPECT
+/* Step 84: runtime introspection has been removed entirely from the firmware
+ * (src/init.c, src/property.c, src/gui.c, modules/bench/bench.c reverted to
+ * step 79; src/intro_stubs.h deleted).  The three successful on-camera dumps
+ * already provided everything needed offline.  No further data collection
+ * is required from the tester. */
 
 #define FEATURE_VRAM_RGBA
 

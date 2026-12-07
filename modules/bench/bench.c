@@ -18,13 +18,6 @@
 extern void peaking_benchmark();
 extern void menu_benchmark();
 
-/* Step 80: core-side runtime introspection payload (src/property.c).  It is
- * not a module symbol we call into a module - it is the other way round: core
- * exposes introspect_run() and this module merely provides the menu entry.
- * Core writes the files to B:/ itself, from the separate task that
- * run_in_separate_task creates, so no card I/O ever happens on a GUI hook. */
-extern void introspect_run(void);
-
 /* fixme: how to use multiple files without exporting a bunch of symbols from the module? */
 #include "card_bench.c"
 #include "mem_bench.c"
@@ -78,22 +71,6 @@ static struct menu_entry bench_menu[] =
                         .priv = card_bufsize_benchmark_task,
                         .help = "Experiment for finding optimal write buffer sizes.",
                         .help2 = "Results saved in BENCH.LOG."
-                    },
-                    MENU_EOL,
-                },
-            },
-            {
-                .name        = "Runtime Introspection",
-                .select        = menu_open_submenu,
-                .help = "Dump live runtime state to B:/ for offline reverse engineering.",
-                .children =  (struct menu_entry[]) {
-                    {
-                        .name = "Introspection dump (5DS)",
-                        .select = run_in_separate_task,
-                        .priv = introspect_run,
-                        .help = "Exports INTRO/PROPS/HOOKS/MEMXREF/MEMIDX.TXT to B:/.",
-                        .help2 = "Read-only. Run after boot settled, never during Canon startup (Err 70).",
-                        .shidden = 1,   /* 5DS/5DSR with an SD card only */
                     },
                     MENU_EOL,
                 },
@@ -229,14 +206,6 @@ static unsigned int bench_init()
          * and calls fio_malloc(), which returns NULL here.  Never expose it
          * on this body. */
         twocard_init();
-    }
-
-    /* Step 80: the introspection payload always writes to B:/ explicitly,
-     * so it needs the SD card.  No CF card required (and SHOOTING_CARD
-     * defaults to A:/ here, which is precisely why core uses B:/ paths). */
-    if (is_5ds && sd_present)
-    {
-        bench_menu_show("Introspection dump (5DS)");
     }
 
     menu_add("Debug", bench_menu, COUNT(bench_menu));

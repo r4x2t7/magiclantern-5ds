@@ -1759,3 +1759,106 @@ Full-file u32 XOR = 0 (bootable).  Stale `INTRO/PROPS/HOOKS/GUI/STUBS/
 MEMXREF/MEMIDX.TXT` were removed from the card: **this build should
 produce NO new .TXT files at all**.  That absence is itself a signal that
 the auto dump is gone.  Step 83 is **not yet verified on the body**.
+
+---
+
+## 11.13 Step 84 - stop debugging, return to the last confirmed-good binary
+
+**On-camera result (step 83, 2026-12-07 20:18, `logs/step83-oncamera-20261207-2018/`).**
+Card MD5 `5e53a67efe88fbe5e185aad0b0de15c4` confirmed the step 83 build was
+really flashed, and **zero** `INTRO/PROPS/HOOKS/GUI/STUBS/MEMXREF/MEMIDX.TXT`
+were produced - the parked-task auto dump was genuinely compiled out.  The
+tester still reported: **TRASH does not open the ML menu and Err 70 remains.**
+That falsifies the fifth and last introspection-related hypothesis.
+
+`B2.TXT` from this boot is the last free diagnostic (it is the always-on
+heartbeat log, not introspection) and it narrows the failure further:
+
+- `PB count=0x00000030` / 22 distinct `PB key` values including `0x1D` -
+  48 key presses reached ML's hook.  Key delivery is not the problem.
+- `H key=0x000000B5` (181), `H gui=0x000009A5` (2469), `H prop=0x00000122`
+  (290) - GUI events keep arriving; `menu_task` simply never gets released.
+- `0T end:...` lines are **not** crashed tasks: they come from
+  `src/init.c:1061` `boot_log_pair("0T end:", task->name)` in the task
+  override loader, i.e. normal boot logging.
+- `OVL.TXT`: `should_run=0`, `draw_call=0`, `draw_pass=0`,
+  `shouldrun_hit=4`, `lv=0` - the overlay gate decided not to draw, which
+  matches a body that never entered LiveView during this boot.
+
+**Five falsified hypotheses (all mine, in order):** card I/O volume
+(80 -> 81), `bmp_printf` into Canon GUI VRAM (81 -> 82), `GUISTATE_IDLE=4`
+(CONFIG_5DC only) / `log-d678.c` MPU hooks (all inside `#if 0`), the
+parked-task `introspect_run()` call itself (82 -> 83), and by extension every
+variant of the introspection payload.  `git diff 2a8e20e..22bbd23` is
+6 runtime files / 569 insertions / 1 deletion; reverting all of them still
+would not touch `features.h`'s `CONFIG_BRINGUP_ALL_FEATURES_TRIAL`.
+
+**Method change: no more hypothesis-driven patches.**  The last build the
+tester confirmed with "no problem" is **step 75** (`1b5826e`, 12 `FEATURE_*`
+macros, LV OSD only).  Step 76 raised that to the 79-feature upstream set
+and the menu was never re-confirmed afterwards; steps 77-83 were all built
+on top of that unverified base.  `features.h` documents the intended escape
+hatch at the very top: *"Undefine this one macro to return the port to the
+step 75 (12-macro) build."*
+
+**Step 84 therefore does three things, and then stops:**
+
+1. `features.h`: `CONFIG_BRINGUP_ALL_FEATURES_TRIAL` is commented out, and
+   the step 83 `CONFIG_BRINGUP_NO_AUTO_INTROSPECT` bisect switch is removed.
+   `src/init.c`, `src/property.c`, `src/gui.c` and `modules/bench/bench.c`
+   are reverted to `2a8e20e` (step 79); `src/intro_stubs.h` is deleted.
+   **No introspection code remains in the firmware at all.**  The offline
+   tools under `tools/` stay in the tree for the data already collected.
+2. `platform/5DS.114/consts.h`: `ARROW_MODE_TOGGLE_KEY "RATE"` was added by
+   step 76 and does not exist at step 75.  With the full feature set off,
+   `FEATURE_ARROW_SHORTCUTS` is undefined and `src/menuindex.c:129` raises
+   `#error Please remove unused definition of ARROW_MODE_TOGGLE_KEY`.  The
+   define is now scoped to `CONFIG_BRINGUP_ALL_FEATURES_TRIAL ||
+   FEATURE_ARROW_SHORTCUTS`, which is also correct if the full set returns.
+3. Rebuild verification: main firmware is **320256 B - exactly the same size
+   as the original step 75 image**, full-file u32 XOR = 0, sym has 1233 lines
+   and **no `introspect_run`**.  The module phase still stops at the known
+   missing `rst2html` (environment-only, main firmware unaffected).
+
+**What is actually on the card (2026-12-07 20:30):** NOT the freshly built
+step 84 image, but the **verbatim original step 75 binary**, so the body runs
+the exact bytes the tester already approved:
+
+| card path | size | MD5 | purpose |
+|---|---|---|---|
+| `autoexec.bin` | 320256 B | `133db1467f1d27813657fca2db02a784` | step 75 original, ACTIVE, XOR=0 |
+| `autoexec.step84.bin` | 320256 B | `ab9dc1043f769e135eaebb073e944aaa` | freshly built, no introspection, FALLBACK, XOR=0 |
+| `ML/MODULES/5DS_114.sym.step83` | - | - | disabled (was step 83 sym) |
+| `ML/MODULES/bench.mo.step83` | - | - | disabled (was step 83 bench) |
+
+Module files were renamed to `.step83` so no `.mo` / `.sym` is present:
+step 75 predates these modules, and a mismatched symbol table is one more
+avoidable variable.  `B2.TXT` / `OVL.TXT` remain (tiny always-on heartbeat,
+overwritten each boot); no `INTRO/PROPS/HOOKS/GUI/STUBS/MEMXREF/MEMIDX.TXT`
+exist on the card.
+
+**Introspection is closed.**  Three on-camera boots already delivered more
+than enough offline material: 7 `.TXT` formats, 128-event prop ring, 41
+named tasks, 630 RAM->ROM pointers (392 labelled targets), 74 live stub
+byte windows (74/74 matching `ROM1.BIN`, confirming the `0xFE000000` load
+base), 1 confirmed-broken stub (`mpu_recv`) and 13 candidate corrections.
+`tools/introspect_parse.py`, `rom_xref.py`, `stub_verdict.py` and
+`gen_intro_stubs.py` remain as offline tools.  **The tester is no longer
+asked to collect data on a boot.**
+
+**Next boot is a single yes/no check, with no data to bring back:**
+
+1. Stills mode, power on, wait only a few seconds (no 30/40 s dump window
+   exists any more).
+2. Short-press TRASH -> does the ML menu open?
+3. Switch to movie mode -> any mirror flapping / Err 70?
+
+| outcome | conclusion |
+|---|---|
+| menu opens, no Err 70 | step 76's 79-feature set (or one of its DIGIC 6 backends) broke the menu; add features back in small groups, verifying the menu after each group |
+| menu still will not open | the cause predates step 76 or is environmental (card, config, body state); next move is a clean `ML/SETTINGS/MAGIC.CFG` and a card reformat, not another firmware patch |
+
+Note this rollback temporarily removes the 79-feature set, the UHS-I /
+single-SD / SD-overclock diagnostics and all introspection.  Nothing was
+lost: every change is in git history and can be re-applied selectively once
+the menu is stable again.  Step 84 is **not yet verified on the body**.

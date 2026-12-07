@@ -195,5 +195,12 @@ extern int winsys_bmp_dirty_bit_neg;
 
 /* Step 76: FEATURE_ARROW_SHORTCUTS uses this as menu help text only (no
  * key code).  5D3 uses "RATE"; the 5Ds has the same rating button.  The
- * shortcut behaviour itself still needs a run on the body to confirm. */
+ * shortcut behaviour itself still needs a run on the body to confirm.
+ *
+ * Step 84: this line did not exist at step 75.  With the full feature set
+ * disabled, FEATURE_ARROW_SHORTCUTS is undefined and menuindex.c raises
+ * #error "Please remove unused definition of ARROW_MODE_TOGGLE_KEY".
+ * Keep it scoped to the full-feature build that actually needs it. */
+#if defined(CONFIG_BRINGUP_ALL_FEATURES_TRIAL) || defined(FEATURE_ARROW_SHORTCUTS)
 #define ARROW_MODE_TOGGLE_KEY "RATE"
+#endif
