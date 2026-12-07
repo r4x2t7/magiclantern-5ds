@@ -81,6 +81,31 @@ Display test / Key codes` 及右侧数值，当前项左侧 2px 黄色标记、�
 | 自建 bring-up 菜单 → 官方 `Overlay` 菜单体系 | 未桥接（下一步，被 GUI 事件注入禁令挡着） |
 | EDMAC / RAW / MLV / 双 ISO / 音频 | 还没有 |
 | 大分区 / exFAT | 还没有 |
+| **UHS-I 高速 SD 卡（5D3 没有的硬件）** | **已识别，见 step 77** |
+| **双卡分条写入 `card spanning` 白名单接入 5DS/5DSR** | 已预埋，等 RAW 后端 |
+| **CF + SD 双卡带宽实测（写 `UHS.TXT`）** | 已加，待上机跑一次 |
+
+### Step 77：5DS 的高速 SD 卡，是 5D3 没有的
+
+5D3 的 SD 槽是老规格（约 20 MB/s，不支持 UHS-I），5DS / 5DS R 的 SD 槽是
+**UHS-I SDR104**（实测约 79–95 MB/s）。`ROM1.BIN` 里有完整的固件证据：
+`"SD initialize end speed=%d clock=%d UHS=%d"`、`SddomUHSSetAccessMode`、
+`_SwitchSDR50_SD` / `_SwitchSDR104_SD`、`SetUHSMod` / `IsUHS`。
+
+这带出一个上游 ML 的真实遗漏：`mlv_lite` 的 `card spanning`（把一条 RAW 流
+分条同时写到 `A:/` CF 和 `B:/` SD）只对 `5D3 / 7D2` 开放 —— 偏偏 5D3 的 SD
+太慢几乎没收益，而 SD 够快的 5DS 反而被排除。step 77 把 5DS/5DSR 接进这个
+判定，并在 `Debug → Benchmarks → Card Benchmarks` 加了
+`UHS-I dual-card probe (5DS)`：分别测 CF 单写、SD 单写、双卡并发，结果写进
+卡上的 `UHS.TXT`。**下次上机插一张 UHS-I SD 卡跑一次，就能拿到这台机器的
+真实聚合带宽**，而不是纸面估算。
+
+需要说清楚的边界：即使双卡分条到约 210 MB/s，8K UHD 12bit 24p 仍需
+1194 MB/s（差约 5.7 倍），而且固件里根本没有 4K/8K 输出模式、LV 缓冲是
+降采样过的。所以 **8K 连续视频依然不可行**。这个优势真正兑现的地方是
+1080p 高帧率 RAW、50MP RAW 连拍/延时的写入余量，以及未来的双卡分条录制。
+`CONFIG_RAW_LIVEVIEW` 还没移植，`mlv_lite` 目前仍不能录 —— 这次是接好接口，
+不是声称功能已可用。完整账目见 PORTING-NOTES §11.4 / §11.6。
 
 ## 四个故障，四个根因
 

@@ -51,6 +51,14 @@ static struct menu_entry bench_menu[] =
                         .shidden = 1,   /* only appears if you have two cards inserted */
                     },
                     {
+                        .name = "UHS-I dual-card probe (5DS)",
+                        .select = run_in_separate_task,
+                        .priv = uhs_dualcard_benchmark_task,
+                        .help = "CF alone / SD alone / both at once; writes UHS.TXT.",
+                        .help2 = "Uses a safe DMA buffer, not the 5D3-only 0x50000000 source.",
+                        .shidden = 1,   /* shown only when both cards are present */
+                    },
+                    {
                         .name = "Buffer R/W benchmark (5 min)",
                         .select = run_in_separate_task,
                         .priv = card_benchmark_task_full,
@@ -179,14 +187,29 @@ static unsigned int bench_init()
 {
     int cf_present = is_dir("A:/");
     int sd_present = is_dir("B:/");
-    
+
+    /* Step 77: on 5DS / 5DS R the SD slot is UHS-I, which is exactly the
+     * hardware card spanning was written for.  Expose our safe dual-card
+     * probe there.  Upstream's "CF+SD write benchmark" is deliberately NOT
+     * shown on this body: it writes from the literal 0x50000000 (a DIGIC 5
+     * address that is not a verified buffer on DIGIC 6) and would either
+     * fault or write garbage.  The new probe uses fio_malloc instead. */
+    int is_5ds = is_camera("5DS", "*") || is_camera("5DSR", "*");
+
     if (cf_present && sd_present)
     {
-        twocard_init();
+        if (is_5ds)
+        {
+            bench_menu_show("UHS-I dual-card probe (5DS)");
+        }
+        else
+        {
+            twocard_init();
+        }
     }
-    
+
     menu_add("Debug", bench_menu, COUNT(bench_menu));
-    
+
     return 0;
 }
 

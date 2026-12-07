@@ -94,6 +94,35 @@ Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NO
 | Home-grown bring-up menu → upstream `Overlay` menu tree | not bridged yet (next, blocked by the GUI-event injection ban) |
 | EDMAC / RAW / MLV / dual ISO / audio | not yet |
 | Large partitions / exFAT | not yet |
+| **UHS-I high-speed SD slot (not present on 5D3)** | **identified, step 77** |
+| **`card spanning` gate extended to 5DS/5DSR** | wired, awaiting RAW backend |
+| **CF + SD dual-card bandwidth probe (writes `UHS.TXT`)** | added, pending a card run |
+
+### Step 77 — the fast SD card the 5D3 does not have
+
+The 5D3's SD slot is legacy (~20 MB/s, no UHS-I); the 5Ds / 5Ds R SD slot is
+**UHS-I SDR104** (~79-95 MB/s measured).  `ROM1.BIN` carries the firmware
+proof: `"SD initialize end speed=%d clock=%d UHS=%d"`,
+`SddomUHSSetAccessMode`, `_SwitchSDR50_SD` / `_SwitchSDR104_SD`,
+`SetUHSMod` / `IsUHS`.
+
+That exposes a real gap in upstream ML: `mlv_lite`'s `card spanning` (striping
+one RAW stream across `A:/` CF and `B:/` SD) is gated to `5D3 / 7D2` — the 5D3
+whose SD is too slow to benefit, while the 5Ds, whose SD is fast enough, is
+excluded.  Step 77 adds 5DS/5DSR to that gate and adds
+`UHS-I dual-card probe (5DS)` under `Debug → Benchmarks → Card Benchmarks`:
+CF alone, SD alone, both concurrently, with results saved to `UHS.TXT` on the
+card.  **Insert a UHS-I SD card and run it once on the next hardware session**
+to get this body's real aggregate bandwidth instead of an estimate.
+
+To be explicit about the limit: even striped to ~210 MB/s, 8K UHD 12-bit 24p
+needs 1194 MB/s (~5.7x short), the firmware has no 4K/8K output mode at all,
+and the LV buffer is already downscaled.  **8K continuous video remains
+impossible.**  What the fast SD does buy is headroom for high-frame-rate
+1080p RAW, 50 MP RAW burst/timelapse writes, and future striped recording.
+`CONFIG_RAW_LIVEVIEW` is not ported, so `mlv_lite` still cannot record — this
+wires up the interface, it does not claim the feature works.  Full accounting:
+PORTING-NOTES §11.4 / §11.6.
 
 ## Four faults, four causes
 

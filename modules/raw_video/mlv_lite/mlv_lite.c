@@ -107,6 +107,22 @@ static int cam_5d3 = 0;
 static int cam_5d3_113 = 0;
 static int cam_5d3_123 = 0;
 
+/* Step 77 (2026-12-07): 5DS / 5DS R are the ONLY dual-slot bodies whose
+ * SD slot is UHS-I.  Upstream gated card spanning to 5D3 + 7D2, but the 5D3
+ * SD slot is ~20 MB/s (no UHS-I) while the 5DS SD slot runs SDR104 (~90 MB/s
+ * measured), so spanning is worth *more* here than on the 5D3 it was written
+ * for.  ROM1.BIN confirms the hardware: "SD initialize end speed=%d clock=%d
+ * UHS=%d", sdclkGetACSettingForUHSEnable, SddomUHSSetAccessMode,
+ * _SwitchSDR50_SD / _SwitchSDR104_SD, SetUHSMod / IsUHS.
+ *
+ * NOTE: this is a runtime gate only.  On 5DS.114, CONFIG_RAW_LIVEVIEW /
+ * CONFIG_RAW_PHOTO are still disabled (no EDMAC / RAW buffer backend yet), so
+ * mlv_lite itself is hidden and cannot record.  The gate is wired now so the
+ * feature is ready the moment the RAW backend lands; it changes no behaviour
+ * on any other camera. */
+static int cam_5ds = 0;
+static int cam_5dsr = 0;
+
 /**
  * resolution (in pixels) should be multiple of 16 horizontally (see http://www.magiclantern.fm/forum/index.php?topic=5839.0)
  * furthermore, resolution (in bytes) should be multiple of 8 in order to use the fastest EDMAC flags ( http://magiclantern.wikia.com/wiki/Register_Map#EDMAC ),
@@ -4515,12 +4531,23 @@ static unsigned int raw_rec_init()
     cam_5d3_123 = is_camera("5D3",  "1.2.3");
     cam_5d3 = (cam_5d3_113 || cam_5d3_123);
 
+    /* Step 77: UHS-I dual-slot bodies.  Use "*" for the firmware version so
+     * the gate survives a Canon update (only 5DS.114 / 5DSR.112 are ported
+     * today, but card spanning is a hardware property, not a 1.1.4 quirk). */
+    cam_5ds  = is_camera("5DS",  "*");
+    cam_5dsr = is_camera("5DSR", "*");
+
     // Only enable card spanning if dual slot cam,
     // and both SD and CF cards are present.
     //
     // FIXME this is fairly horrible logic and should be changed when we
     // expose cam properties directly to modules.
-    if ((cam_5d3 || cam_7d2)
+    //
+    // Step 77: added 5DS / 5DS R.  Both are CONFIG_DUAL_SLOT and both have a
+    // UHS-I SD slot (SDR104), so A: (CF, UDMA7) + B: (SD, UHS-I) can actually
+    // be striped.  See the note next to cam_5ds above for the RAW-backend
+    // caveat - the menu entry stays hidden on this port until that lands.
+    if ((cam_5d3 || cam_7d2 || cam_5ds || cam_5dsr)
         && (is_dir("A:/") && is_dir("B:/"))
        )
     {

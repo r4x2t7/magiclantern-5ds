@@ -1015,7 +1015,7 @@ APSH APSC HIGH HIGH_H HIGH_C DZOOM TA10 ...
 8K output path in the display/recording pipeline at all — the top mode is
 FHD (1080p).  Canon's own movie spec for this body tops out at 1080/30.
 
-**Bandwidth.**  Uncompressed 12-bit RAW:
+**Bandwidth, single card.**  Uncompressed 12-bit RAW:
 
 | Format | @24 fps | @30 fps |
 |---|---|---|
@@ -1023,20 +1023,53 @@ FHD (1080p).  Canon's own movie spec for this body tops out at 1080/30.
 | 8192×4320 (DCI 8K) | 1274 MB/s (10.2 Gbps) | 1593 MB/s (12.7 Gbps) |
 | 8688×5792 (full sensor) | 1812 MB/s (14.5 Gbps) | 2264 MB/s (18.1 Gbps) |
 
-The 5Ds writes to CF (UDMA 7, ~160 MB/s sustained) or SD UHS-I
-(~100 MB/s).  8K/24 needs **~8×** the fastest card, and Canon's H.264
-encoder here is not exposed to ML for realtime compression.  ML's RAW video
-on 5D3 already saturates a fast CF card at *1080p*; there is no headroom.
-Dual DIGIC 6 adds processing parallelism, not external I/O bandwidth.
+The 5Ds writes to CF (UDMA 7, ~101 MB/s measured average, ~120 peak) **or**
+SD UHS-I (~79 MB/s average, ~90-95 peak).  8K/24 needs ~12x the CF and ~15x
+the SD.  Canon's H.264 encoder here is not exposed to ML for realtime
+compression.
+
+**Bandwidth, both cards striped (step 77 correction).**  The paragraph above
+originally said "~8x the fastest card" and silently assumed a single card.
+That was incomplete: ML has `card spanning` (two `raw_video_rec_task`s writing
+`A:/` and `B:/` concurrently, `measured_write_speed` summing both), and this
+body is a `CONFIG_DUAL_SLOT` camera.  More importantly, **the 5Ds is the only
+dual-slot ML target whose SD slot is UHS-I** — the 5D3's SD slot is ~20 MB/s
+(no UHS-I), so spanning on a 5D3 tops out near 120+20 = ~140 MB/s, while the
+5Ds can reach ~120+90 = ~210 MB/s in theory (~170-190 MB/s realistically
+under concurrent load).  That is a genuine ~1.5x advantage over the 5D3.
+
+It still does not reach 8K: 1194 / 210 = **~5.7x short**, and that is before
+the sensor readout and ROM limits below.  What it *does* unlock is real:
+
+| Workload | Need | 5Ds single CF | 5Ds striped CF+UHS-I SD |
+|---|---|---|---|
+| 1080p 14-bit 24p RAW | 87 MB/s | fits | comfortable |
+| 1080p 10-bit 60p RAW | 156 MB/s | no | fits |
+| 4K UHD 12-bit 24p RAW | 299 MB/s | no | no (~1.4x short) |
+| 8K UHD 12-bit 24p RAW | 1194 MB/s | no | no (~5.7x short) |
+| 50 MP RAW still, 1 fps | ~60 MB/s | fits | faster burst / no buffer stall |
+
+**ROM evidence for the UHS-I claim** (not just a spec sheet).  `ROM1.BIN`
+contains the SD controller's UHS path:
+`"SD initialize end speed=%d clock=%d UHS=%d"`,
+`sdclkGetACSettingForUHSEnable`, `SddomUHSSetAccessMode`,
+`SddomUHSSetCurrentLimit`, `SddomUHSTuningSamplingPoint`,
+`_SwitchSDR50_SD` / `_SwitchSDR104_SD`, `SetUHSMod` / `IsUHS`, and
+`"SDXC invalid speed class ERR!"`.  SDR104 is the UHS-I 104 MB/s bus mode.
 
 **Readout.**  ML reads the LV buffer, which Canon downscales before it
 reaches the display/recording path.  There is no ML-accessible full-pixel
 8K stream.  `mvr_config` / `MOV_OPT` (the structures ML would need for any
-bitrate/resolution hacking) have zero hits in this ROM.
+bitrate/resolution hacking) have zero hits in this ROM, and the VramController
+mode table tops out at FHD60P/FHD30P/720P60P/VGA30P — no 4K or 8K output
+mode exists.  Striping two cards changes the storage ceiling, not the sensor
+or the display pipeline.
 
-**Conclusion:** 8K *continuous video* is not achievable on this body by porting
-ML features.  It is not a missing switch; it is absent from the firmware's
-output modes and ~8× beyond the storage interface.
+**Conclusion (unchanged, but for a sharper reason):** 8K *continuous video*
+is not achievable on this body by porting ML features.  Even with both fast
+cards striped it is ~5.7x beyond the storage interface, and the firmware has
+no 8K output path at all.  The UHS-I SD slot is nonetheless a real, 5D3-free
+advantage worth using — see §11.6.
 
 ### 11.5 What actually exploits the 50 MP sensor
 
@@ -1057,4 +1090,83 @@ video.  Reachable ML-side goals, in order:
 
 Prerequisites for 3–4 are EDMAC + RAW buffer reverse engineering, which is
 still the last block on the porting list.
+
+### 11.6 Step 77 — the UHS-I SD slot (5D3 does not have this)
+
+Prompted by a hardware observation from the user: *"5D3 doesn't support
+high-speed SD, but ours does."*  That is correct and it exposes a real gap in
+upstream ML, not just a spec-sheet difference.
+
+**Hardware.**  Both bodies are dual-slot (CF UDMA7 + SD).  The 5D3's SD slot
+is legacy (~20 MB/s, no UHS-I).  The 5Ds / 5Ds R SD slot is UHS-I (SDR104,
+~79 MB/s average / ~90-95 peak).  Canon's own 5DS support page confirms
+"compatible with UHS-I cards", and `ROM1.BIN` carries the full UHS driver
+strings quoted in §11.4.
+
+**The upstream gap.**  `modules/raw_video/mlv_lite/mlv_lite.c` implements
+`card spanning` — two writer tasks striping one MLV stream across `A:/` and
+`B:/` — but gates it with:
+
+```c
+if ((cam_5d3 || cam_7d2) && (is_dir("A:/") && is_dir("B:/")))
+    is_card_spanning_possible = 1;
+```
+
+So the feature was enabled on the 5D3, whose SD slot is *too slow to benefit*,
+and disabled on the 5Ds, whose SD slot is the only one fast enough to make
+striping worthwhile.  Step 77 adds runtime detection for `5DS` / `5DSR`
+(`is_camera(..., "*")`, so a firmware update does not silently disable it)
+and includes them in the gate.  The menu entry stays hidden on this port:
+`CONFIG_RAW_LIVEVIEW` / `CONFIG_RAW_PHOTO` are still off, so `mlv_lite` has no
+RAW backend and cannot record yet.  This is preparation, not a claim that RAW
+video works — the EDMAC work in §11.5 item 3 is the actual blocker.
+
+**Why the stock CF+SD benchmark cannot be used to verify it.**  Upstream's
+`twocard_benchmark_task()` writes from the literal `0x50000000`, a DIGIC 5
+address.  On this DIGIC 6 body that is not a verified readable buffer, and
+`FIO_WriteFile()` does not remap arbitrary pointers (`src/fio-ml.c:663` only
+flushes caches and forces `UNCACHEABLE`).  It also calls `fio_malloc()`, which
+returns NULL here — `src/module.c:66` documents that every allocator reports
+a zero-sized DMA pool on this body, which is why the symbol table load
+originally reported "File too large".  Running it would produce garbage or
+fault.
+
+**What step 77 adds instead** (`modules/bench/card_bench.c`, `bench.c`):
+
+- A `UHS-I dual-card probe (5DS)` entry in `Debug → Benchmarks → Card
+  Benchmarks`, shown only when both `A:/` and `B:/` are present and the body
+  is a 5DS/5DSR.  On non-5DS bodies the original `CF+SD write benchmark`
+  is still shown, so no other platform changes behaviour.
+- A static 128 KB DMA buffer (no allocation, no hard-coded address), written
+  256 times per card per phase (32 MB).  Three phases: CF alone, SD alone,
+  both concurrently.  `FIO_WriteFile()` handles the cache/UNCACHEABLE
+  conversion itself.
+- Results printed on screen **and** saved to `UHS.TXT` on the ML card, so the
+  numbers survive without a screenshot:
+
+```
+ML 5DS UHS-I dual-card sustained write probe
+block=128 KB  loops=256  => 32 MB per card per phase
+CF alone      : ...
+SD alone      : ...        (UHS-I SDR104)
+CF concurrent : ...
+SD concurrent : ...
+AGGREGATE     : ... MB/s   <- card_spanning ceiling
+8K UHD 12b 24p needs 1194.0 MB/s => ... x short
+1080p 14b 24p needs   87.1 MB/s => fits / does not fit
+```
+
+**Next hardware run.**  Insert a UHS-I SD card in `B:/` alongside the CF in
+`A:/`, run the probe once, and read `UHS.TXT` on the PC.  That replaces the
+estimated ~210 MB/s ceiling in §11.4 with a measured number — the decisive
+input for deciding whether finishing the RAW backend is worth it.  As with
+all card I/O on this port, it must be user-triggered after boot; nothing here
+runs during Canon's startup window (Err 70, §2.3).
+
+**Build note.**  `modules/bench` builds cleanly with the ARM cross toolchain
+(`bench.mo`, 26308 B).  The module-string generator wants `python-docutils`
+for `rst2html`, which is absent on this machine; the generated
+`build/module_strings.h` was produced from the module's own `README.rst`
+metadata so the `.mo` could be linked.  Installing `python-docutils` removes
+that workaround.
 
