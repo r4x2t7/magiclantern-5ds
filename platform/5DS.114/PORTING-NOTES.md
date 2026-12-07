@@ -3299,3 +3299,140 @@ Two more things the dump settles:
 This is also the lesson for the method: `ovl_bvram_null` was counted and
 `bvram_mirror` was not, and the uncounted guard was the broken one.  A counter
 per guard, not per function.
+
+---
+
+## 11.25 Step 96 - the 功能 tab, and what 5D3 actually does differently
+
+### 11.25.1 The question, and the uncomfortable answer
+
+`魔灯里边这么多功能你才给我做这么点` and `移植半天把咱们自己做的当时测试用菜单了`
+are the same complaint from two directions.  The answer is neither "the
+features are hard" nor "the menu is scaffolding":
+
+**The features were already there.  There was no way to see them.**
+
+`menu_init()` runs on this body - `init.c` logs `05d menu_init ok` - and every
+subsystem registers its entries with `menu_add()` from an `INIT_FUNC`:
+
+| | count |
+|---|---|
+| `menu_add()` call sites | 59 |
+| distinct top-level menus | 16 |
+| menus | Overlay, Expo, Movie, Focus, Shoot, Audio, Debug, Prefs, Tweaks, Display, VRAM, Config, Scripts, Modules, Help, Movie Tweaks |
+
+Every switch behind every one of them - zebra levels, HDR bracketing, interval
+timers, follow focus, MLU, silent picture, deflick, dual ISO, the whole Expo
+family - is a `CONFIG_INT`/`CONFIG_CHOICE` global that already exists in RAM
+on the camera.  This panel showed five toggles because five is what somebody
+typed into `mp_row_name[][]`, not because the firmware had five.
+
+### 11.25.2 How ML's menu is built (and why that helps us)
+
+`struct menu_entry` (menu.h) is a **descriptor**, not code:
+
+```c
+struct menu_entry {
+    const char * name;
+    void * priv;            /* usually pointer to the int32 holding the setting */
+    int min, max;
+    const char ** choices;  /* pickbox */
+    menu_select_func select;/* called on SET */
+    menu_update_func update;/* called before display */
+    struct menu_entry * children;   /* submenu */
+    const char * help, * help2;
+    ...
+};
+```
+
+`menu_draw()` in menu.c walks that data and paints it in upstream's style.
+Nothing about the *data* is upstream-specific.  So the port can walk the same
+list and paint it in ours - which is exactly `菜单还是用咱们的` plus
+`功能照搬`.  `menu_get_root()` already existed in menu.c, so the bridge needed
+no new plumbing at all.
+
+### 11.25.3 What 5D3 has that this port does not
+
+The LV difference is not in `zebra.c` - that file is shared.  It is five
+switches in `platform/5D3.113/internals.h` that `5DS.114` has commented out:
+
+| Config | 5D3 | 5DS | What it buys |
+|---|---|---|---|
+| `CONFIG_CAN_REDIRECT_DISPLAY_BUFFER` | on | off | ML can point the display at its own processed buffer |
+| `CONFIG_CAN_REDIRECT_DISPLAY_BUFFER_EASILY` | on | off | redirect by writing `YUV422_LV_BUFFER_DISPLAY_ADDR` alone |
+| `CONFIG_DISPLAY_FILTERS` | on | off | in-LV filters - how 5D3 does focus peaking and false colour |
+| `CONFIG_LV_FOCUS_INFO` | on | off | focus distance readout |
+| `CONFIG_RAW_LIVEVIEW` | on | off | raw zebra / raw histogram / spotmeter in raw units |
+| `CONFIG_PROP_REQUEST_CHANGE` | on | off | the whole exposure-write family |
+
+So 5D3 draws its LV overlays by **redirecting the frame through a filter**.
+This port cannot, and draws into the OSD layer instead.  That is a legitimate
+alternative, not a workaround - and with the step 95 mirror fix it should
+finally produce pixels.  Display filters are a later optimisation: they need
+`CONFIG_CAN_REDIRECT_DISPLAY_BUFFER`, which needs a verified
+`YUV422_LV_BUFFER_DISPLAY_ADDR` - and the LV probe already has one,
+`0x7F81E800`, confirmed in `OVL.TXT`.
+
+### 11.25.4 The exposure family is blocked twice on DIGIC 6
+
+Worth recording because it is not obvious from 5D3:
+
+1. `CONFIG_PROP_REQUEST_CHANGE` is `#undef` in `5DS.114/features.h`.
+2. Even when defined, DIGIC 678X routes every write through
+   `is_prop_allowed()` (property.c:454), which scans
+   `prop_write_allow[]` - and `platform/5DS.114/property_whitelist.h` ships
+   that array **empty**.
+
+5D3 has no `property_whitelist.h` at all: on DIGIC 5 the flag is all-or-
+nothing.  On DIGIC 6 an empty allow-list means *no write ever happens*, no
+matter what the flag says.  Unlocking Expo is therefore a two-part change, and
+each property has to be justified individually - writing a wrong-length
+property is how a port bricks a body.
+
+### 11.25.5 Step 96 implementation
+
+- `MP_TABS` 3 → 4, fourth tab `功能`, `mp_row_count[3] = 0` (variable length).
+- `mp_draw()` routes tab 3 to `mp_draw_features()` and rejoins at the footer.
+- Level 0 lists the sixteen menus with their entry counts; level 1 lists one
+  menu's entries with values.
+- Value column: `>` for a submenu, `choices[v]` for a pickbox, otherwise the
+  raw int32.
+- LEFT/RIGHT page, SET moves, INFO descends / comes back. Both levels scroll.
+- Footer and note band switch to ASCII on this page, because the labels being
+  browsed are upstream's English ones.
+- Font regenerated: 132 glyphs, 11616 B.
+
+**Read-only.** A `.select` callback is arbitrary code, and on this body the
+ones behind Expo reach `prop_request_change()`.  Reading a value is one int32
+through a pointer already in RAM; changing one can reach the property system.
+Step 96 shows the inventory; step 97 will be allowed to edit a named,
+whitelisted subset of it.
+
+Defensive because this data has never been walked on this body: a menu may
+have no children, an entry may have no `.priv`, and `.choices` is a bare
+`const char *[]` whose only length bound is `.max` - anything that cannot be
+bounded is printed as a number rather than indexed.
+
+### 11.25.6 Build result
+
+| Item | Value |
+|---|---|
+| `autoexec.bin` | **369472 B** |
+| MD5 | `a230d6aa15a2787ff248a744db343e6d` |
+| XOR32 | 0 |
+| `build_id` | `8fc049e` (= HEAD) |
+| font | 22×22, 132 glyphs, 11616 B |
+| strings | `ML 5DS 1.1.4 s96` |
+
+### 11.25.7 Card state after this session
+
+| File | Build | Purpose |
+|---|---|---|
+| `Z:/autoexec.bin` | **step95** | the one-variable test: does the mirror fix light up zebra / peaking / false colour |
+| `Z:/autoexec.step96.bin` | step96 | staged; adds the 功能 tab on top of step 95 |
+| `Z:/autoexec.step9{3,4}.bin` | older | fallbacks |
+| `Z:/ML/MODULES/bench.mo.step95` | - | staged, inert; renamed so the loader ignores it |
+
+`autoexec.bin` is deliberately **step 95, not step 96**.  Two variables in one
+flash is the mistake this port has already paid for twice; if step 95 turns the
+overlays on, that is a clean result, and step 96 is then a separate question.
