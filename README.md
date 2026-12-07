@@ -124,7 +124,16 @@ step 78 修的正是这个：我把 `Debug → Benchmarks → Card Benchmarks` �
 prop `PROP_CARD_SELECT` 在运行时改成实际卡槽 —— 这个 prop 在本移植上
 **从未上机验证过**。如果只插 SD 卡而它仍显示 `A`，说明剩余空间、文件
 编号、间隔拍摄都指向一张不存在的 CF 卡，需要单独修 `fio-ml.c`。
-完整账目见 PORTING-NOTES §11.4 / §11.6 / §11.7。
+完整账目见 PORTING-NOTES §11.4 / §11.6 / §11.7 / §11.8。
+
+**关于 SD 超频**：上游 ML 真有 `sd_clock` 模块（5D3 上能把 20 MB/s 的 SD 槽
+超到 160–240 MHz），但它是 DIGIC 4/5 专用：靠 `patch_hook_function`（5DS 上
+是 `WEAK_FUNC(ret_0)` 空壳）、硬编码 `0xFF...` 函数地址和 `0xC04006xx`
+MMIO 寄存器。5DS 是 DIGIC 6，ROM 里连 `sd_setup_mode` 都零命中，用的是
+`Sddom*` 驱动栈；而且 SD 本来就跑在 UHS-I 顶格 SDR104（208 MHz）。所以
+**没加、也不能照搬** —— 盲目写时钟寄存器会打到未知外设。step 79 做的是
+只读诊断：`UHS.TXT` 会算「实测 / 104 MB/s 总线」达成率，低于 60% 才值得
+去逆向 `SddomChangeClockSpeed`，否则瓶颈在卡，超频没意义。
 
 ## 四个故障，四个根因
 

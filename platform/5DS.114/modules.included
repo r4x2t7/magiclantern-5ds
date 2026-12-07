@@ -1,3 +1,16 @@
 # Module names in this file will be included in the cam magiclantern.zip
 bench
 file_man
+
+# NOTE (step 79): sd_clock (SD UHS overclocking) is deliberately NOT included.
+# modules/sd_clock/sd_uhs.c is DIGIC 4/5 only.  It hooks sd_setup_mode at
+# hard-coded 0xFF........ ROM addresses and writes the 0xC04006xx SD
+# controller MMIO registers.  On this body (DIGIC 6 / D678X):
+#   - patch_hook_function is a WEAK_FUNC(ret_0) stub; there is no cache-hack
+#     patching implementation (src/patch.c has no strong definition).
+#   - 0xC04006xx belongs to different hardware; blind writes could hit any
+#     peripheral.
+#   - ROM1.BIN has ZERO hits for sd_setup_mode / SD_ReConfiguration; the SD
+#     stack here is SddomUHS* / sdclk* / GetSpd instead.
+# Loading it would do nothing at best, or corrupt unrelated registers at
+# worst.  See PORTING-NOTES 11.8 for the full feasibility analysis.

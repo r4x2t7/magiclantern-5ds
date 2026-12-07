@@ -146,7 +146,19 @@ measurement, it does not claim the feature works.
 **never verified on this port**.  If only an SD card is inserted and it still
 says `A`, free space, file numbers and the intervalometer all target a
 non-existent CF card and `fio-ml.c` needs a separate fix.  Full accounting:
-PORTING-NOTES §11.4 / §11.6 / §11.7.
+PORTING-NOTES §11.4 / §11.6 / §11.7 / §11.8.
+
+**SD overclocking:** upstream ML really does have `sd_clock` (on the 5D3 it
+pushes the 20 MB/s SD slot to 160-240 MHz), but it is DIGIC 4/5 only: it needs
+`patch_hook_function` (a `WEAK_FUNC(ret_0)` stub on the 5DS), hard-coded
+`0xFF...` ROM addresses and the `0xC04006xx` MMIO block. This body is DIGIC 6;
+`sd_setup_mode` has zero hits in the ROM and the stack is `Sddom*` instead.
+The SD slot already runs SDR104 at the UHS-I ceiling (208 MHz). So it is
+**not added and must not be copied** — blind clock-register writes would hit
+unknown hardware. Step 79 adds a read-only verdict instead: `UHS.TXT`
+computes measured / 104 MB/s bus utilisation; only below 60 percent is it
+worth reverse-engineering `SddomChangeClockSpeed`, otherwise the card is the
+bottleneck and overclocking buys nothing.
 
 ## Four faults, four causes
 

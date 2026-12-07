@@ -537,9 +537,45 @@ static void uhs_card_benchmark_task()
         /* ratio x10: (1194.0 MB/s) / (agg/10 MB/s) * 10 = 119400/agg */
         my_fprintf(log, "8K UHD 12b 24p (1194.0 MB/s) : %d.%d x short\n",
                    agg ? (119400/agg)/10 : 0, agg ? (119400/agg)%10 : 0);
+
+        /* ---- SD clock / overclock feasibility (step 79) ------------------
+         * Read-only analysis.  SDR104's 104 MB/s is a BUS figure; real
+         * sustained writes land at 60-85 MB/s because of protocol overhead,
+         * NAND write amplification and controller scheduling.  If this body
+         * measures well below ~60 percent of the bus, it is worth reverse
+         * engineering SddomChangeClockSpeed / GetSpd to check whether Canon
+         * locked the clock below 208 MHz.  If it is >=60 percent, the
+         * bottleneck is the card, not the clock, and overclocking buys
+         * almost nothing.
+         *
+         * Upstream's sd_clock.mo is NOT usable here (DIGIC 6 / D678X):
+         * patch_hook_function is a WEAK_FUNC(ret_0) stub, its 0xC04006xx
+         * MMIO registers belong to DIGIC 5 hardware, and this ROM has zero
+         * hits for sd_setup_mode / SD_ReConfiguration.  Never write clock
+         * registers on this body without locating the Sddom functions first.
+         * ---------------------------------------------------------------- */
+        int bus_pct = sd_alone ? sd_alone * 100 / 1040 : 0;
+        my_fprintf(log, "\n-- SD clock / overclock feasibility --\n");
+        my_fprintf(log, "SDR104 bus theoretical : 104.0 MB/s (208 MHz x 4 bit)\n");
+        my_fprintf(log, "Measured / bus         : %d percent (60-80 is normal)\n", bus_pct);
+        my_fprintf(log, "Verdict                : %s\n",
+                   (sd_alone && bus_pct < 60)
+                       ? "clock/driver suspect - worth pursuing SddomChangeClockSpeed"
+                       : "card/protocol bound - overclocking has little headroom");
+        my_fprintf(log, "Upstream sd_clock.mo   : NOT APPLICABLE on DIGIC 6\n");
+        my_fprintf(log, "  needs patch_hook_function (weak ret_0 here) and 0xC04006xx MMIO;\n");
+        my_fprintf(log, "  ROM has no sd_setup_mode / SD_ReConfiguration.\n");
+        my_fprintf(log, "5DS SD stack in ROM1.BIN (VA = 0xFE0A0000 + file offset):\n");
+        my_fprintf(log, "  FE392E94  SD initialize end speed/clock/UHS log\n");
+        my_fprintf(log, "  FE392F24  SddomUHSSetAccessMode / SddomChangeClockSpeed\n");
+        my_fprintf(log, "  FE3A2B40  GetSpd / SetUHSMod / IsUHS debug commands\n");
+        my_fprintf(log, "  FE330834  sdclkGetACSettingForUHSEnable\n");
+        my_fprintf(log, "  FE3A48E4  _SwitchSDR104_SD\n");
+        my_fprintf(log, "Next: xref these to callable funcs, then add a read-only\n");
+        my_fprintf(log, "SD clock/mode probe. Never write clock regs before that.\n");
         FIO_CloseFile(log);
     }
 
     y += 10;
-    bmp_printf(FONT_MONO_20, 0, y, "Saved to %s", logpath);
+    bmp_printf(FONT_MONO_20, 0, y, "Saved to %s (SD OC verdict inside)", logpath);
 }

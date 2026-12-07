@@ -1283,3 +1283,73 @@ not a resolution leap.
 after boot, and read `B:/UHS.TXT` on a PC.  Check the `shooting_card` line.
 Steps 75/76/77/78 all remain unverified on the body.
 
+### 11.8 Step 79 — SD overclocking: upstream has it, but not for DIGIC 6
+
+Prompted by: *"You didn't count SD card overclocking. Did we add it?"*  Short
+answer: **no**, and unlike step 77 this is not a gate we forgot to open — the
+upstream module cannot work on this body at all.
+
+**Upstream does have it.**  `modules/sd_clock/sd_uhs.c` ("Experimental SD UHS
+overclocking") is in `modules/Makefile`'s `ML_MODULES` list.  It exposes
+`Prefs → SD Overclock` with OFF / 160 / 192 / 240 MHz presets, forces SDR104
+by patching `sd_set_function`, and writes a table of SD controller MMIO
+registers (`0xC0400600` .. `0xC0400628`).  It produces real gains on DIGIC 5
+bodies whose SD slot defaults to 48/96 MHz — 5D3, 6D, 70D, 100D, 650D, 700D,
+EOS M.  That is the classic "the 5D3's SD is slow, overclock it" hack.
+
+**Why it is not (and must not be) enabled on the 5DS.**
+
+1. **It is not packaged.**  `platform/5DS.114/modules.included` lists only
+   `bench` and `file_man`; neither that file nor `modules.hidden` mentions
+   `sd_clock`.  Step 79 added an explicit comment there so a later port does
+   not add it by reflex.
+2. **No hook mechanism.**  Its `patch_hook_function` is declared
+   `WEAK_FUNC(ret_0) int patch_hook_function(...)` with the comment *"D678X
+   cams don't provide this symbol, it's for cache hack patching, which they
+   don't have."*  `src/patch.c` has no strong definition on this port.  5DS is
+   `CONFIG_DIGIC_VI` / D678X, so every hook is a no-op.
+3. **Wrong hardware addresses.**  `sd_uhs_init()` only assigns hook addresses
+   for DIGIC 4/5 bodies (`0xFF47B4C0` etc.).  There is no 5DS branch, so all
+   addresses stay 0.  Its `uhs_regs[]` `0xC04006xx` MMIO block belongs to the
+   DIGIC 5 SD controller; blind writes on DIGIC 6 would hit unrelated
+   peripherals.
+4. **Different driver stack.**  `ROM1.BIN` has **zero hits** for
+   `sd_setup_mode` / `SD_ReConfiguration`.  The 5DS SD stack is
+   `SddomUHSSetAccessMode`, `SddomChangeClockSpeed`,
+   `SddomUHSTuningSamplingPoint`, `sdclkGetACSettingForUHSEnable`,
+   `SetUHSMod` / `IsUHS`, `_SwitchSDR50_SD` / `_SwitchSDR104_SD`.
+5. **Already at the top UHS-I grade.**  Those 160/192/240 MHz presets raise
+   bodies that ship at 48/96 MHz.  The 5DS already negotiates SDR104 (208 MHz,
+   104 MB/s bus, the UHS-I ceiling).  Overshooting to 240 MHz is +15 percent
+   theoretical, needs 1.8 V signalling and CMD19 tuning redone, and the
+   measured bottleneck is the card/protocol, not the clock.  This is the
+   exact opposite of the 5D3 case: the 5D3's 20 MB/s came from *not having
+   UHS-I at all*, so overclocking there had something to fix.
+
+**What step 79 does instead.**  `UHS.TXT` now records a read-only feasibility
+verdict: bus utilisation = measured / 104 MB/s, with 60-80 percent flagged as
+normal SDR104 behaviour and <60 percent flagged as "clock/driver suspect —
+worth pursuing `SddomChangeClockSpeed`".  No register is written.  It also
+lists the ROM string virtual addresses for the next reverse-engineering pass
+(`VA = 0xFE0A0000 + file offset`):
+
+| VA | String |
+|---|---|
+| `0xFE392E94` | `SD initialize end speed=... clock=... UHS=...` |
+| `0xFE392F24` | `SddomUHSSetAccessMode`, `SddomChangeClockSpeed`, `SddomUHSTuningSamplingPoint` |
+| `0xFE3A2B40` | `GetSpd`, `SetUHSMod`, `IsUHS` debug commands |
+| `0xFE330834` | `sdclkGetACSettingForUHSEnable` |
+| `0xFE3A48E4` | `_SwitchSDR104_SD` |
+
+The `SD initialize end speed/clock/UHS` log string is the prize: if Canon
+prints a clock well below 208 MHz on this body, there is real headroom; if it
+prints 208 MHz, overclocking is a dead end.  Finding callable addresses for
+`GetSpd` / `IsUHS` via xref is the next offline reverse-engineering task.  A
+read-only SD clock/mode probe can then be added to `UHS.TXT`.  **Writing
+clock registers before that is off the table** — this port's standing rule is
+no unverified hardware poking (Err 70 / data corruption, §2.3).
+
+**Verdict.**  Not added, not forgotten, and not safe to add by copying the
+DIGIC 5 module.  The fast SD advantage is already real without it (§11.7).
+Steps 75/76/77/78/79 all remain unverified on the body.
+
