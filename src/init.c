@@ -921,7 +921,7 @@ void boot_log_hex(const char *label, unsigned int v)
 static void ovl_dump(void)
 {
     extern void bringup_overlay_gates(uint32_t *g);
-    uint32_t g[59];
+    uint32_t g[66];
     bringup_overlay_gates(g);
 
     /* Step 74 logged the LV frame addresses and the luma gate inputs.
@@ -934,7 +934,7 @@ static void ovl_dump(void)
     /* Step 93 adds the six counters that sit between "the gate said yes" and
      * "draw_zebra_and_focus() was called" - the stretch the 2026-12-07 card
      * narrowed the zebra bug down to. */
-    static const char *name[59] = {
+    static const char *name[66] = {
         "global_draw", "zebra_draw", "lv", "lv_paused",
         "lv_disp_mode", "gui_state", "gui_mode", "display_on",
         "bmp_is_on", "job_ready", "LVApp_dialog", "get_global_draw",
@@ -949,13 +949,15 @@ static void ovl_dump(void)
         "lv_pitch", "lv_width", "lv_height", "os_ex",
         "hist_total", "hist_bin0", "hist_bin127", "hist_peak",
         "loop_iter", "reached_draw", "lv_gate", "lv_fallback",
-        "mz_gate", "bvram_null", "zd_ok"
+        "mz_gate", "bvram_null", "zd_ok",
+        "mirror_ptr", "mirror_null", "mirror_ok", "falsecolor",
+        "peaking", "gate_false", "redraw_skip"
     };
 
     char line[96];
     char buf[6200];
     int len = 0;
-    for (int i = 0; i < 59; i++)
+    for (int i = 0; i < 66; i++)
     {
         int n = snprintf(line, sizeof(line), "%s = 0x%08X\n", name[i], g[i]);
         if (n < 0) n = 0;

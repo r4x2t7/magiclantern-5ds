@@ -220,6 +220,39 @@ volatile uint32_t ovl_lv_gate;       /* ...with lv != 0 (the upstream condition)
 volatile uint32_t ovl_lv_fallback;   /* ...with lv == 0, liveview_display_idle() stood in */
 volatile uint32_t ovl_mz_gate;       /* passes diverted into the magic-zoom branch */
 volatile uint32_t ovl_bvram_null;    /* draw_zebra_and_focus() found no bmp_vram */
+
+/* Step 95: the one gate that was never counted, and the one that mattered.
+ *
+ * draw_zebra_and_focus() bails out twice before it draws anything:
+ *
+ *     if (!bvram)        { ovl_bvram_null++; return 0; }   <- counted since 93
+ *     if (!bvram_mirror)            return 0;              <- counted now
+ *
+ * The second one had no counter, and platform/5DS.114/features.h defines
+ * CONFIG_BVRAM_MIRROR_SKIP, which makes bvram_mirror_init() return without
+ * allocating anything.  So bvram_mirror has been NULL on every build so far,
+ * and zebra, focus peaking and false colour have all been returning on that
+ * line before touching a pixel - while the histogram and the spotmeter, which
+ * never read the mirror, kept working.  That is the whole reported symptom.
+ *
+ * ovl_mirror_null counts the bails so the next card read confirms it instead
+ * of inferring it, and ovl_mirror_ok records whether the allocation ever
+ * succeeded (1) or is still missing (0). */
+volatile uint32_t ovl_mirror_null;   /* draw_zebra_and_focus() found no mirror */
+volatile uint32_t ovl_mirror_ok;     /* bvram_mirror was non-NULL at draw time */
+
+/* Step 95: the flicker counter.
+ *
+ * "LV 一会儿是 ML 的一会儿是佳能的" is the hiprio loop's !zebra_should_run()
+ * branch calling redraw().  redraw() is fake_simple_button(MLEV_REDRAW), i.e.
+ * a full screen wipe back to Canon's own OSD; the next time the gate opens the
+ * overlays come back.  zebra_should_run() is a *drawing* predicate built from
+ * Canon internals (gui_state, CURRENT_GUI_MODE, job_state_ready_to_take_pic,
+ * LiveViewApp_dialog) and it flaps; every flap used to cost a screen wipe plus
+ * a 500 ms sleep.  These two counters say how often the loop wanted to wipe
+ * and how often the wipe was skipped because LiveView was in fact still up. */
+volatile uint32_t ovl_gate_false;    /* !zebra_should_run() with LV still up */
+volatile uint32_t ovl_redraw_skip;   /* ...where the destructive redraw was skipped */
 volatile uint32_t ovl_zd_ok;         /* draw_zebras(): `zd` was true, body ran */
 
 #define ZEBRAS_IN_QUICKREVIEW (global_draw > 1)
@@ -1112,6 +1145,75 @@ extern void boot_log(const char *msg);
 extern void boot_log_hex(const char *label, unsigned int v);
 /* raw DryOS allocator - bypasses ML's __mem_malloc wrapper */
 extern void *_malloc(size_t size);
+/* The pool that actually serves a 518 KB request on this body.  bmp_init()
+ * takes its own 518400-byte OSD buffer from exactly this entry, one function
+ * above in bmp.c, and that allocation is known to succeed - it is the buffer
+ * the menu and the histogram draw into. */
+extern void *_AllocateMemory(size_t size);
+
+/* Step 95: allocate the BVRAM mirror from the pool that works.
+ *
+ * CONFIG_BVRAM_MIRROR_SKIP was added on the finding that "518400 B faults in
+ * both allocators during boot".  The finding was half right: _malloc() and
+ * __mem_malloc() do fail, because the DryOS pool is only ~800 KB in total and
+ * mem.c's entry already reserves 384 KB of it.  But bmp_init() needs the same
+ * 518400 bytes for the indexed OSD buffer and gets them - from _AllocateMemory,
+ * a different and much larger pool whose veneer at 0xFE3F4510 is a normal one.
+ * The mirror was simply asking the wrong allocator.
+ *
+ * This matters far beyond a missing buffer.  draw_zebra_and_focus() opens with
+ *
+ *     if (unlikely(!bvram_mirror)) return 0;
+ *
+ * so with the mirror NULL, zebra, focus peaking and false colour have never
+ * drawn a single pixel on any build so far.  The histogram and the spotmeter
+ * do not read the mirror, which is exactly why they were the only two things
+ * that worked.  Allocating it here is the fix for all three at once.
+ *
+ * Returns 1 if the mirror is now usable. */
+static int bvram_mirror_alloc(void)
+{
+    if (bvram_mirror_start) return 1;
+
+    #if defined(RSCMGR_MEMORY_PATCH_END)
+    {
+        extern unsigned int ml_reserved_mem;
+        bvram_mirror_start = (uint8_t*) (RESTARTSTART + ml_reserved_mem);
+    }
+    #else
+    boot_log_hex("07m3 want bytes", (unsigned int) BMP_VRAM_SIZE);
+
+    /* Primary: the pool bmp_init() already proves for this exact size. */
+    bvram_mirror_start = (void*) _AllocateMemory(BMP_VRAM_SIZE);
+    boot_log_hex("07m3a Amem got", (unsigned int) bvram_mirror_start);
+
+    /* Fallback: the old path, kept so a body where _AllocateMemory is not the
+     * right entry still has a second chance instead of losing the mirror. */
+    if (!bvram_mirror_start)
+    {
+        bvram_mirror_start = (void*) _malloc(BMP_VRAM_SIZE);
+        boot_log_hex("07m4 malloc got", (unsigned int) bvram_mirror_start);
+    }
+    #endif
+
+    if (!bvram_mirror_start)
+    {
+        /* The stock path loops on bmp_printf here, which cannot work before
+         * the VRAM params are set up - it faults instead of reporting. */
+        boot_log("07m5 mirror FAILED");
+        ovl_mirror_ok = 0;
+        return 0;
+    }
+
+    /* to keep the same addressing mode as with normal BMP VRAM - origin in
+     * 720x480 center crop */
+    bvram_mirror = bvram_mirror_start + BMP_HDMI_OFFSET;
+    boot_log_hex("07m6 bvram_mirror", (unsigned int) bvram_mirror);
+    bvram_mirror_clear();
+    boot_log("07m7 clear ok");
+    ovl_mirror_ok = 1;
+    return 1;
+}
 
 void bvram_mirror_init()
 {
@@ -1119,38 +1221,7 @@ void bvram_mirror_init()
     if (!bvram_mirror_start)
     {
         boot_log("07m2 start is null");
-        #ifdef CONFIG_BVRAM_MIRROR_SKIP
-        /* 518400 B faults in both allocators during boot; the mirror is not
-         * needed to get the main init chain through, so leave bvram_mirror
-         * NULL and move on.  Anything that draws will be revisited later. */
-        boot_log_hex("07m2b SKIP mirror, wanted", (unsigned int) BMP_VRAM_SIZE);
-        return;
-        #else
-        #if defined(RSCMGR_MEMORY_PATCH_END)
-        extern unsigned int ml_reserved_mem;
-        bvram_mirror_start = (uint8_t*) (RESTARTSTART + ml_reserved_mem);
-        #else
-        boot_log_hex("07m3 want bytes", (unsigned int) BMP_VRAM_SIZE);
-        /* __mem_malloc() faults on this 518 KB request while the same wrapper
-         * happily serves the 4-6 KB requests from _ml_cbr_init, so take the
-         * raw allocator here.  The mirror lives for the whole session and is
-         * never freed, so skipping memcheck bookkeeping costs us nothing. */
-        bvram_mirror_start = (void*) _malloc(BMP_VRAM_SIZE);
-        boot_log_hex("07m4 got", (unsigned int) bvram_mirror_start);
-        #endif
-        if (!bvram_mirror_start) 
-        {   
-            /* The stock path loops on bmp_printf here, which cannot work before
-             * the VRAM params are set up - it faults instead of reporting. */
-            boot_log("07m5 malloc FAILED - returning");
-            return;
-        }
-        // to keep the same addressing mode as with normal BMP VRAM - origin in 720x480 center crop
-        bvram_mirror = bvram_mirror_start + BMP_HDMI_OFFSET;
-        boot_log_hex("07m6 bvram_mirror", (unsigned int) bvram_mirror);
-        bvram_mirror_clear();
-        boot_log("07m7 clear ok");
-        #endif  /* CONFIG_BVRAM_MIRROR_SKIP */
+        bvram_mirror_alloc();
     }
     boot_log("07m8 done");
 }
@@ -1798,7 +1869,8 @@ draw_zebra_and_focus( int Z, int F )
 
     uint8_t * const bvram = bmp_vram_real();
     if (unlikely(!bvram)) { ovl_bvram_null++; return 0; }
-    if (unlikely(!bvram_mirror)) return 0;
+    if (unlikely(!bvram_mirror)) { ovl_mirror_null++; return 0; }
+    ovl_mirror_ok++;
     
     #ifdef FEATURE_ZEBRA
     draw_zebras(Z);
@@ -4218,21 +4290,73 @@ livev_hipriority_task( void* unused )
             if (!zebra_should_run())
             {
                 digic_zebra_cleanup();
-                if (lv && !gui_menu_shown()) redraw();
+
+                /* Step 95: "LV 一会儿是 ML 的一会儿是佳能的" is this line.
+                 *
+                 * redraw() is fake_simple_button(MLEV_REDRAW): a full wipe of
+                 * our OSD layer back to Canon's own drawing.  The branch is
+                 * entered whenever zebra_should_run() is false, but that is a
+                 * *drawing* predicate, not a "LiveView has ended" predicate -
+                 * it ANDs together Canon internals this port has never
+                 * verified (gui_state, CURRENT_GUI_MODE, mirror_down,
+                 * job_state_ready_to_take_pic, and LiveViewApp_dialog).  When
+                 * one of those flaps for a frame, the old code wiped the
+                 * screen, blocked in the loop below until the gate reopened,
+                 * then slept another 500 ms.  Overlays therefore came and
+                 * went at about 1 Hz - one moment ML, one moment Canon.
+                 *
+                 * The wipe is only correct when LiveView is genuinely over.
+                 * That question does not need any of Canon's GUI state: the
+                 * display is on and `lv` is set, or it is not.  So ask that,
+                 * and skip the wipe whenever LV is still up - the overlays
+                 * simply stay on screen until the next successful draw. */
+                if (DISPLAY_IS_ON && lv)
+                {
+                    ovl_gate_false++;
+                    if (!gui_menu_shown()) { ovl_redraw_skip++; }
+                    /* No destructive redraw while LiveView is still live. */
+                }
+                else
+                {
+                    if (!gui_menu_shown()) redraw();
+                }
+
                 #ifdef CONFIG_ELECTRONIC_LEVEL
                 if (lv) disable_electronic_level();
                 #endif
                 #ifdef CONFIG_RAW_LIVEVIEW
                 if (raw_flag) { raw_lv_release(); raw_flag = 0; }
                 #endif
-                while (!zebra_should_run()) 
+
+                /* Step 95: don't block for the whole excursion.  If LV is
+                 * still up this is a one-frame gate flap, so retry at the
+                 * loop's own rate instead of parking for 100 ms + 500 ms -
+                 * that parking is what made the flicker slow enough to see as
+                 * two distinct UIs rather than as a single dropped frame. */
+                if (!(DISPLAY_IS_ON && lv))
                 {
-                    msleep(100);
+                    while (!zebra_should_run())
+                    {
+                        msleep(100);
+                    }
+                    vram_params_set_dirty();
+                    zoom_overlay_triggered_by_focus_ring_countdown = 0;
+                    crop_set_dirty(10);
+                    msleep(500);
                 }
-                vram_params_set_dirty();
-                zoom_overlay_triggered_by_focus_ring_countdown = 0;
-                crop_set_dirty(10);
-                msleep(500);
+                else
+                {
+                    /* The non-blocking half of the same fix.  Skipping the
+                     * parking above removes every sleep from this path, so
+                     * without this line a flapping gate would turn the
+                     * highest-priority ML task into a 100 % CPU spin - and it
+                     * would starve the low-priority task that draws the
+                     * histogram, i.e. trade a flicker for a freeze.  20 ms is
+                     * two LV frames: fast enough that a one-frame flap is
+                     * invisible, slow enough to leave the CPU to the rest of
+                     * the overlay column. */
+                    msleep(20);
+                }
             }
             if (!zebra_should_run())
             {
@@ -4425,7 +4549,21 @@ uint32_t last_lv_overlays_mode = 0;
  * readout positioned from `os` would move with the fault and prove nothing.
  *
  * Drawn from the low-priority task because that is the one path this port has
- * proved can put pixels on the LV frame - the histogram arrives from here. */
+ * proved can put pixels on the LV frame - the histogram arrives from here.
+ *
+ * Step 95: line 3 is the one that decides whether any of the three "missing"
+ * overlays can ever draw at all.
+ *
+ *   mi  bvram_mirror address.  Zero means draw_zebra_and_focus() returns at
+ *       its second guard and zebra, peaking and false colour draw nothing -
+ *       which is what every build up to 94 did, because features.h defined
+ *       CONFIG_BVRAM_MIRROR_SKIP.  Non-zero means the mirror is live and the
+ *       three of them are actually running.
+ *   mn  ovl_mirror_null - bails on that guard (should stay at 0)
+ *   mo  ovl_mirror_ok   - passes through it (should climb)
+ *   fc  falsecolor_draw - non-zero diverts the whole hiprio draw branch away
+ *       from zebra/peaking, so a persisted 1 here would also explain a blank
+ *       screen even with a healthy mirror. */
 void bringup_lv_hud(void)
 {
     int f = FONT(FONT_SMALL, COLOR_YELLOW, COLOR_BLACK);
@@ -4438,6 +4576,11 @@ void bringup_lv_hud(void)
     bmp_printf(f, 8, 22, "os %d,%d %dx%d bm %d,%d %d,%d",
                os.x0, os.y0, os.x_ex, os.y_ex,
                bm2lv.sx, bm2lv.sy, bm2lv.tx, bm2lv.ty);
+
+    bmp_printf(f, 8, 36, "mi%x mn%u mo%u fc%d",
+               (unsigned)(uintptr_t) get_bvram_mirror(),
+               (unsigned) ovl_mirror_null, (unsigned) ovl_mirror_ok,
+               (int) falsecolor_draw);
 }
 #endif
 
@@ -5006,6 +5149,20 @@ void bringup_overlay_gates(uint32_t *g)
     g[56] = ovl_mz_gate;
     g[57] = ovl_bvram_null;
     g[58] = ovl_zd_ok;
+
+    /* Step 95: the guard that was never counted.  g[59] is the mirror
+     * address itself - zero means zebra, peaking and false colour are all
+     * returning before they draw.  g[60..63] separate "the mirror is missing"
+     * from "the mirror is fine and something else is wrong", and g[64..65]
+     * count the flicker: how often the hiprio loop wanted to wipe the screen
+     * while LiveView was still up, and how often the wipe was skipped. */
+    g[59] = (uint32_t)(uintptr_t) get_bvram_mirror();
+    g[60] = ovl_mirror_null;
+    g[61] = ovl_mirror_ok;
+    g[62] = (uint32_t) falsecolor_draw;
+    g[63] = (uint32_t) focus_peaking;
+    g[64] = ovl_gate_false;
+    g[65] = ovl_redraw_skip;
 }
 
 /* Step 74: RAM-only dirty handshake.  The GUI hook must never touch the card

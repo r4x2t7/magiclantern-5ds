@@ -1679,7 +1679,7 @@ static const char *mp_row_name[MP_TABS][MP_ROWS_MAX] =
 {
     { "叠加显示", "斑马纹", "对焦峰值", "直方图", "伪彩" },
     { "取景框",   "按键码", "钩子",     "版本" },
-    { "绘制",     "循环",   "到达",     "缓冲", "缺字" },
+    { "绘制",     "循环",   "到达",     "镜像", "缺字" },
 };
 
 static const int mp_row_count[MP_TABS] = { 5, 4, 5 };
@@ -1710,7 +1710,7 @@ static const char *mp_row_note[MP_TABS][MP_ROWS_MAX] =
         "叠加绘制被调用的次数。",
         "实时取景任务的循环次数。",
         "真正走到绘制那一行的次数。",
-        "取景缓冲为空的次数。",
+        "镜像为空则不画斑马纹与峰值。",
         "字库里找不到的字形个数。",
     },
 };
@@ -1890,7 +1890,13 @@ static void mp_draw_value(int tab, int row, int bx, int bw, int ry, int sel)
         if      (row == 0) snprintf(num, sizeof(num), "%u", (unsigned) ovl_draw_call);
         else if (row == 1) snprintf(num, sizeof(num), "%u", (unsigned) ovl_loop_iter);
         else if (row == 2) snprintf(num, sizeof(num), "%u", (unsigned) ovl_reached_draw);
-        else if (row == 3) snprintf(num, sizeof(num), "%u", (unsigned) ovl_bvram_null);
+        /* Step 95: the mirror address replaced the bvram_null count here.
+         * bvram_null has been 0 on every dump - bmp_vram_real() always
+         * resolved - while the mirror was NULL on every build because
+         * features.h skipped its allocation.  "有"/"无" is the one bit that
+         * decides whether zebra, peaking and false colour can draw at all,
+         * so it earns the row. */
+        else if (row == 3) txt = get_bvram_mirror() ? "有" : "无";
         else               snprintf(num, sizeof(num), "%u", (unsigned) ml_cn_missing);
     }
 
@@ -3655,9 +3661,18 @@ static void bmp_init(void* unused)
     boot_log("07b2 lock ok");
     ASSERT(bmp_lock)
 #endif
-    boot_log("07b3 bvram_mirror_init");
-    bvram_mirror_init();
-    boot_log("07b4 mirror ok");
+    /* Step 95: the mirror is allocated AFTER the indexed buffer below, not
+     * here.  Both requests are BMP_VRAM_SIZE (518400 B) and both now come
+     * from _AllocateMemory, the pool that serves this body's large blocks.
+     * Order matters: bmp_vram_indexed is the layer the menu, the histogram
+     * and every overlay actually draw into, so it must win the race for
+     * memory.  The mirror is the newer, optional request; if the pool can
+     * only serve one of them, the port degrades to exactly its step 94
+     * behaviour (no zebra, peaking or false colour) instead of losing the
+     * menu.  That is the correct way round for a body whose allocator is
+     * still only half mapped.
+     *
+     * The call itself lives at the end of this function, tagged 07b3. */
 #ifdef FEATURE_VRAM_RGBA
     boot_log_hex("07b5 BMP_VRAM_SIZE", (unsigned int) BMP_VRAM_SIZE);
 
@@ -3697,6 +3712,14 @@ static void bmp_init(void* unused)
     else
         ASSERT(1);
 #endif
+
+    /* Step 95: the mirror, second in line for memory - see the note above.
+     * Failure here is survivable and reported: ovl_mirror_ok stays 0, the
+     * 自省 page shows 镜像 = 无, and the three overlays that need it stay
+     * silent exactly as they did before this step. */
+    boot_log("07b3 bvram_mirror_init");
+    bvram_mirror_init();
+    boot_log("07b4 mirror ok");
 
     boot_log("07b7 _update_vram_params");
     _update_vram_params();

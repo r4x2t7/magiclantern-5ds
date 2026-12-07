@@ -17,7 +17,7 @@
  * (MAGIC.CFG on the card carried its commit hash 16112be), but its badge was
  * invisible because the "first 10 s of LV" window had already expired by the
  * time anyone looked.  Hence the extra channels and the "always" default. */
-#define ML_BUILD_TAG "s94"
+#define ML_BUILD_TAG "s95"
 #define ML_BUILD_TAG_FULL "ML 5DS 1.1.4 " ML_BUILD_TAG
 
 /* Step 91 (2026-12-07, 22:00) - STEP 89 REVERSED.  THE PANEL IS THE PRODUCT.
@@ -528,11 +528,35 @@
  * itself is a normal veneer (0xFE3F4510) and is still usable directly. */
 #define CONFIG_MEMINFO_STUBS_UNVERIFIED
 
-/* Both __mem_malloc() and raw _malloc() fault on the 518400-byte BVRAM mirror
- * request during boot, while 4-6 KB requests from _ml_cbr_init succeed - so the
- * problem is large-block allocation, not the wrapper's pool choice.  Skip the
- * mirror during bring-up and revisit it once the main init chain completes. */
-#define CONFIG_BVRAM_MIRROR_SKIP
+/* Step 95 (2026-12-08): the mirror is back, and it is the answer.
+ *
+ * The note that used to live here read "Both __mem_malloc() and raw _malloc()
+ * fault on the 518400-byte BVRAM mirror request during boot ... Skip the
+ * mirror during bring-up and revisit it once the main init chain completes."
+ * That skip is why zebra, focus peaking and false colour have never drawn a
+ * single pixel on any build through step 94.
+ *
+ * draw_zebra_and_focus() opens with two guards:
+ *
+ *     if (!bvram)        { ...; return 0; }      bvram was fine
+ *     if (!bvram_mirror)            return 0;    this one always fired
+ *
+ * The histogram and the spotmeter never read the mirror, which is exactly why
+ * they were the only two things that worked.  Everything the tester reported
+ * as missing - 斑马纹, 对焦峰值, 伪彩 - bails on that one line.
+ *
+ * The original diagnosis was half right.  _malloc() and __mem_malloc() do
+ * fail, but not because memory is short: the DryOS pool is only ~800 KB in
+ * total with 384 KB reserved by mem.c's entry, so a 518 KB block cannot come
+ * from there.  bmp_init() takes the same 518400 bytes for its own indexed OSD
+ * buffer and succeeds, from _AllocateMemory - a different, much larger pool
+ * reached through a normal veneer at 0xFE3F4510.  The mirror was asking the
+ * wrong allocator, one function away from the one that works.
+ *
+ * bvram_mirror_init() now uses _AllocateMemory first and _malloc second.  The
+ * switch below is gone rather than merely undefined so it cannot come back by
+ * accident; ovl_mirror_ok / ovl_mirror_null in OVL.TXT and the `mi` / `mn` /
+ * `mo` fields on the LV HUD report whether it took. */
 
 /* BISECT STEP 10 (2026-12-06, 15:10) - "one msleep, nothing else".
  *
