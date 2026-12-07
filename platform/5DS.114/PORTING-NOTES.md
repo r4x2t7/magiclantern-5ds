@@ -3252,3 +3252,50 @@ one bit that decides whether three features exist does.
    continuously present.  A brief dropout on half-press or menu open is
    expected; a ~1 Hz alternation is not.
 5. **自省 page.** 镜像 should read 有.
+
+### 11.24.9 Hardware confirmation - the card already contained the proof
+
+After step 95 was built and flashed, the card's `OVL.TXT` from the previous
+session (2026-12-07 23:08) was read.  It had been sitting there unread.  Three
+lines settle the question without another flash:
+
+```
+draw_pass   = 0x000002F0    752 entries past get_global_draw()
+bvram_null  = 0x00000000    bmp_vram_real() never failed
+zd_ok       = 0x00000000    draw_zebras() entered its body zero times
+```
+
+752 calls in, zero draws out.  Between `draw_pass++` and `draw_zebras()` there
+are exactly three statements:
+
+```c
+uint8_t * const bvram = bmp_vram_real();
+if (unlikely(!bvram)) { ovl_bvram_null++; return 0; }   /* counter: 0 */
+if (unlikely(!bvram_mirror)) return 0;                  /* no counter - it was this */
+```
+
+The alternative explanation - that `draw_zebras()` was reached but its own
+`zd` predicate was false every time - is ruled out by arithmetic.  `Z` is
+`k % 3 == 0` (or `k % 5` with peaking), so roughly a third to a fifth of 752
+calls pass it, and the dump shows every other input to `zd` already true:
+`zebra_draw = 1`, `luma_gate = 1`, `GD_recording = 0`.  `zd_ok` could not
+legitimately be 0.  The mirror guard ate all 752.
+
+Two more things the dump settles:
+
+- **The geometry is fine.**  `lv_frame_raw = lv_frame_disp = vram_lv_ptr =
+  lcd_422_ptr = fastrefresh_ptr = 0x7F81E800` - all five agree, so the step 73
+  alias fix is holding.  `lv_pitch = 0x5C0` (1472), `lv_width = 0x2E0` (736),
+  `lv_height = 0x1E0` (480): the LV buffer at that moment was 736x480, not
+  1920x1080, so `bm2lv` staying at the identity (sx = sy = 0x400, tx = ty = 0)
+  was correct, not a regression.  `hist_total = 0x15180` = 86400 = 720*480/4
+  confirms the histogram scanned the right area - which is why the tester said
+  the histogram was finally accurate.
+- **False colour is not the secondary cause.**  `MAGIC.CFG` on the card
+  contains exactly one line, `disp.mode.x = 199`.  There is no
+  `falsecolor_draw` key, so it is at its default 0 and the hiprio loop's
+  `else` branch was being taken normally.  The mirror is the sole cause.
+
+This is also the lesson for the method: `ovl_bvram_null` was counted and
+`bvram_mirror` was not, and the uncounted guard was the broken one.  A counter
+per guard, not per function.
