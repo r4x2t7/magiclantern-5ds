@@ -759,6 +759,22 @@ uint32_t ml_boot_bss_end;
 uint32_t ml_dryos_objs_start;
 uint32_t ml_dryos_objs_end;
 
+#ifdef CONFIG_5DS
+/* Step 86: FEATURE_SHOW_TASKS declares `extern unsigned int task_max;` and
+ * expects it to be a stub pointing at Canon's task-table size in RAM, the way
+ * 5D3.113/stubs.S has NSTUB(0x25114, task_max).  This port has no such address:
+ * the value is not a fixed global on DIGIC 6, it is a field of the cstart
+ * struct that boot-d678.c receives in r0, which is why nothing here ever
+ * needed the symbol until the task list menu was compiled.
+ *
+ * Rather than guess a RAM address, publish the measured field: boot-d678.c
+ * copies it out of that struct below, before any ML task exists, so by the
+ * time tasks.c reads it the number is Canon's own.  Definition lives here so
+ * the symbol exists exactly once in the 5DS link; other platforms keep their
+ * stubs. */
+uint32_t task_max;
+#endif
+
 static char boot_log_buf[BOOT_LOG_CAP];
 static int  boot_log_len;
 

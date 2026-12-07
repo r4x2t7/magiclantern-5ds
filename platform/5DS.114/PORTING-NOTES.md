@@ -1954,3 +1954,153 @@ table and the RAW frame layout have no symbols in `ROM1.BIN` - that is a
 future, separate collection task, not something to do now.
 
 Step 85 is **not yet verified on the body**.
+
+---
+
+## 11.15 Step 86 — second group: the read-only / draw-only half of the menus
+
+The tester confirmed step 75 is good ("this version is fine", IMG_20261207_203846.jpg:
+LV picture, ML histogram running top right, no Err 70) and asked to start
+porting whatever the collected data supports, re-capturing only what is
+genuinely missing.  Step 85 (focus peaking + memory/CPU/CMOS readouts) was the
+first group; this is the second.
+
+### 11.15.1 The selection rule, applied mechanically
+
+Rather than picking features by eye — which is what produced step 76's
+79-feature build and the unrecoverable regression — every one of the 79
+upstream features was put through three filters.  A feature is admitted only
+if **all three** hold:
+
+1. **It never calls `prop_request_change()`.**  Those are exactly the features
+   behind `CONFIG_PROP_REQUEST_CHANGE` in `all_features.h`, and writing a
+   Canon property through `0xFE465CE2` has never been verified on this body.
+   The whole family is group 3.
+2. **It never writes a DIGIC register through `EngDrvOut()`.**  Every
+   `0xC0F14xxx` address in `tweaks.c` — saturation `0xC0F140c4`, brightness /
+   contrast `0xC0F141B8`, display gain, the `0xC0F14080` palette block — is a
+   DIGIC 4/5 address inherited from 5D3.  DIGIC 6 moved that register file.
+   Writing a 5D3 register on a 5DS is a guess, and a wrong register write is
+   exactly the fault class that produces Err 70.  Held back:
+   `FEATURE_LV_SATURATION`, `FEATURE_LV_BRIGHTNESS_CONTRAST`,
+   `FEATURE_LV_CRAZY_COLORS`, `FEATURE_LV_DISPLAY_GAIN`,
+   `FEATURE_DIGIC_FOCUS_PEAKING`, `FEATURE_COLOR_SCHEME`.
+   (`_EngDrvOut` is not even in `stubs.S`, so `FEATURE_COLOR_SCHEME` would
+   also fail to link — see 11.15.3.)
+3. **It needs neither the RAW/EDMAC backend nor the audio backend.**  Neither
+   is ported.
+
+What survives is menus that only *read* Canon state and draw on ML's own OSD
+layer, plus ML-internal bookkeeping.  None of them can corrupt a Canon
+structure because none of them touch one.
+
+### 11.15.2 What went in (17 features)
+
+| Menu | Feature | What it does |
+|---|---|---|
+| Debug | `FEATURE_SHOW_TASKS` | task list with state, CPU%, stack |
+| Debug | `FEATURE_SHOW_GUI_EVENTS` | Canon GUI event stream, read-only |
+| Debug | `FEATURE_SHOW_IMAGE_BUFFERS_INFO` | image buffer pointers |
+| Debug | `FEATURE_SHOW_EDMAC_INFO` | EDMAC channel table, read-only |
+| Debug | `FEATURE_DONT_CLICK_ME` | page of harmless buttons |
+| Display | `FEATURE_CLEAR_OVERLAYS` | hide every overlay with one key |
+| Display | `FEATURE_OVERLAYS_IN_PLAYBACK_MODE` | overlays survive playback |
+| Display | `FEATURE_SCREEN_LAYOUT` | OSD origin/size for HDMI + LCD |
+| Display | `FEATURE_IMAGE_POSITION` | shift the OSD rectangle |
+| Display | `FEATURE_UPSIDE_DOWN` | flip the OSD |
+| Display | `FEATURE_LV_FOCUS_BOX_AUTOHIDE` | hide AF box after a timeout |
+| Display | `FEATURE_FLEXINFO` | focus distance / DOF / hyperfocal text |
+| Display | `FEATURE_STICKY_DOF` | keep DOF display after half-shutter |
+| Display | `FEATURE_STICKY_HALFSHUTTER` | keep half-shutter state visible |
+| Display | `FEATURE_WARNINGS_FOR_BAD_SETTINGS` | warn on conflicting settings |
+| Playback | `FEATURE_SET_MAINDIAL` | remap the scrollwheel |
+| Playback | `FEATURE_QUICK_ERASE` | one-key erase |
+
+That is 17 new macros; the build now carries 33 features in total (16 from
+steps 75/85 + 17 here).
+
+### 11.15.3 Two features were blocked by missing per-camera constants
+
+Both compile-failed for the same underlying reason: `platform/5DS.114/gui.h`
+has the button codes that were **actually observed on hardware** (MENU 6,
+INFO 7, Q 0x1d, SET 4/5, and `BGMT_PRESS_ZOOM_IN` 0x12), but the *release*
+codes for the magnify buttons were never seen, so they are still commented
+out.  `0x13` is already taken by `BGMT_PICSTYLE`, so "release = press + 1"
+cannot be assumed.
+
+| Feature | Missing | Consequence if forced |
+|---|---|---|
+| `FEATURE_QUICK_ZOOM` | `BGMT_UNPRESS_ZOOM_IN/OUT`, `IMGPLAY_ZOOM_LEVEL_ADDR`, `IMGPLAY_ZOOM_LEVEL_MAX` | wrong zoom steps, or zoom that never releases |
+| `FEATURE_MAGIC_ZOOM` | `BGMT_UNPRESS_ZOOM_IN` (`zebra.c:3313`) | Magic Zoom toggles on press **and** on release, i.e. net no-op |
+
+Fixing these needs **one more button dump**: press and release both magnify
+buttons while `B2.TXT` is logging.  `B2.TXT` already captured 168 events, but
+none of them came from the zoom rocker — the codes present are 0x50, 0x51,
+0x0D (auto-repeat), 0x37, 0x5D, 0x5F, 0x61, 0x62 and 0xFFFFFFF9.  This is the
+one concrete piece of data the port is short of, and it is a 30-second job on
+the body.
+
+### 11.15.4 `task_max` — a real symbol that does not exist on DIGIC 6
+
+`FEATURE_SHOW_TASKS` declares `extern unsigned int task_max;` and every other
+port satisfies it with a stub pointing at a fixed RAM global
+(`5D3.113/stubs.S`: `NSTUB(0x25114, task_max)`).  There is no such global on
+this body: the value is a **field of the cstart struct** that
+`boot-d678.c` receives in `r0`, which is why nothing here needed the symbol
+until the task list was compiled.  The link failed with
+`undefined reference to 'task_max'` from `tasks.c:288`.
+
+Rather than invent a RAM address, the measured field is published:
+
+- `src/init.c` — `uint32_t task_max;` under `#ifdef CONFIG_5DS`
+- `src/boot-d678.c` — `task_max = dryos->task_max;` right next to the existing
+  `ml_dryos_task_max = dryos->task_max;`
+
+Same source, so the task-list menu and the boot log can never disagree.  The
+symbol lands in ML's own BSS (`0x00234b94`), not in Canon's RAM.
+
+### 11.15.5 Correction to the group 5 entry in 11.14
+
+11.14 lists group 5 (REC indicator, movie logging, bitrate) as blocked on
+"`CONFIG_MOVIE` — not defined yet".  **That is wrong.**  `internals.h:38`
+already has `#define CONFIG_MOVIE`, and `CONFIG_LIVEVIEW` above it.  What is
+actually missing for the movie family is the *bitrate backend*
+(`src/bitrate-5d3.c` / `bitrate-6d.c` are per-camera, there is no 5DS one) and
+the `mvr_config` layout, not the feature gate.  `FEATURE_FPS_OVERRIDE` does
+have a per-camera file (`platform/5DS.114/fps-engio_per_cam.c`), so it is a
+genuine candidate once its register base is checked against 11.15.1 rule 2.
+
+### 11.15.6 Build result
+
+| Item | Value |
+|---|---|
+| `autoexec.bin` | **349184 B**, MD5 `cda21838f762570f763dad40d02b2a47`, XOR = 0 ✅ |
+| `5DS_114.sym` | 1270 lines (was 1234), MD5 `fadc903a9a1008f42923233ff8b2acac` |
+| size delta | step 75 320256 → step 85 330048 → step 86 349184 (+19136) |
+| introspection symbols | 0 (grep `introspect` on the sym: no hits) |
+| `MAKE_EXIT` | 2 — modules only, `rst2html` missing (`python-docutils`), unchanged since step 45 |
+
+**Not verified on the body.**  Card state:
+
+| Card path | Size | MD5 | Role |
+|---|---|---|---|
+| `autoexec.bin` | 349184 | `cda21838…` | step 86, enabled |
+| `autoexec.step86.bin` | 349184 | `cda21838…` | same file, named copy |
+| `autoexec.step85.bin` | 330048 | `a772fefd…` | fallback 1 |
+| `autoexec.step75.bin` | 320256 | `133db146…` | fallback 2 (confirmed good) |
+
+Rollback is a single rename.
+
+### 11.15.7 What this build is actually testing
+
+Two things at once, which is one too many — but they are cheap to separate:
+
+1. **Does the menu still open?**  If yes, "too many features" was never the
+   step 76 problem, and group 3 can be attacked stub by stub.
+2. **Does Err 70 stay away when switching to movie mode?**  Same conclusion.
+
+If it *does* regress, the 17 features split cleanly in half for a 2-build
+bisect that costs two minutes of compile time each:
+
+- **86a** = Debug menu only (5 features, all read-only)
+- **86b** = Display + Playback (12 features, all draw/remap only)

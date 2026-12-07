@@ -864,6 +864,84 @@
 #define FEATURE_VECTORSCOPE
 
 /* ===========================================================================
+ * STEP 86 (2026-12-07) - second group: the read-only / draw-only half of the
+ * Display, Debug and Playback menus.
+ *
+ * Selection rule, applied mechanically to all 79 upstream features rather than
+ * picked by eye.  A feature is admitted only if all three hold:
+ *
+ *   (a) it never calls prop_request_change() - i.e. it never *writes* a Canon
+ *       property.  Those all sit behind CONFIG_PROP_REQUEST_CHANGE and stay
+ *       off; that family is group 3.
+ *   (b) it never writes a DIGIC register through EngDrvOut().  Every
+ *       0xC0F14xxx address in tweaks.c (saturation 0xC0F140c4, brightness /
+ *       contrast 0xC0F141B8, display gain, the 0xC0F14080 palette block) is a
+ *       DIGIC 4/5 address inherited from 5D3.  DIGIC 6 moved that register
+ *       file; writing the old address on this body is a guess, and a wrong
+ *       register write is exactly the class of fault that produces Err 70.
+ *       So FEATURE_LV_SATURATION, FEATURE_LV_BRIGHTNESS_CONTRAST,
+ *       FEATURE_LV_CRAZY_COLORS, FEATURE_LV_DISPLAY_GAIN,
+ *       FEATURE_DIGIC_FOCUS_PEAKING and FEATURE_COLOR_SCHEME are all held
+ *       back until the register base is measured.
+ *   (c) it needs neither the RAW/EDMAC backend nor the audio backend, neither
+ *       of which is ported.
+ *
+ * What is left is menus that only read Canon state and draw on ML's own OSD
+ * layer, plus ML-internal bookkeeping (task list, GUI event log, buffer info,
+ * screen layout).  None of them can corrupt a Canon structure because none of
+ * them touch one.
+ *
+ * This group is also the experiment for the step 76 regression.  If the menu
+ * still opens and there is no Err 70, then "79 features at once" was not the
+ * problem - the property-write family was - and group 3 can be attacked one
+ * stub at a time instead of one feature at a time.
+ * ======================================================================== */
+
+/* --- Debug menu: pure read-only displays -------------------------------- */
+#define FEATURE_SHOW_TASKS              /* task list + stack + CPU            */
+#define FEATURE_SHOW_GUI_EVENTS         /* Canon GUI event stream, read-only  */
+#define FEATURE_SHOW_IMAGE_BUFFERS_INFO /* image buffer pointers, read-only   */
+#define FEATURE_SHOW_EDMAC_INFO         /* EDMAC channel table, read-only     */
+#define FEATURE_DONT_CLICK_ME           /* menu page of harmless buttons      */
+
+/* --- Display menu: draws on the OSD layer only -------------------------- */
+#define FEATURE_CLEAR_OVERLAYS          /* hide every overlay with one key    */
+#define FEATURE_OVERLAYS_IN_PLAYBACK_MODE
+#define FEATURE_SCREEN_LAYOUT           /* OSD origin/size for HDMI + LCD     */
+#define FEATURE_IMAGE_POSITION
+#define FEATURE_UPSIDE_DOWN
+/* Step 86: FEATURE_MAGIC_ZOOM held back - same root cause as QUICK_ZOOM below.
+ * zebra.c:3313 needs BGMT_UNPRESS_ZOOM_IN to tell a "zoom released" from a
+ * "zoom pressed" so Magic Zoom does not toggle twice.  platform/5DS.114/gui.h
+ * has BGMT_PRESS_ZOOM_IN (0x12, verified on hardware) but the release code was
+ * never observed, and 0x13 is already BGMT_PICSTYLE, so press+1 cannot be
+ * assumed.  One extra button dump while pressing the magnify buttons settles
+ * it; until then Magic Zoom would toggle on press and again on release. */
+/* #define FEATURE_MAGIC_ZOOM */
+#define FEATURE_LV_FOCUS_BOX_AUTOHIDE
+#define FEATURE_FLEXINFO                /* focus distance / DOF / hyperfocal text */
+#define FEATURE_STICKY_DOF
+#define FEATURE_STICKY_HALFSHUTTER
+#define FEATURE_WARNINGS_FOR_BAD_SETTINGS
+
+/* --- Playback menu: ML-side scrollwheel remap, no Canon writes ---------- */
+#define FEATURE_SET_MAINDIAL
+/* Step 86: FEATURE_QUICK_ZOOM held back.  It needs four per-camera constants
+ * that this port's consts.h does not have and that cannot be guessed:
+ *   BGMT_PRESS_ZOOM_IN / BGMT_UNPRESS_ZOOM_IN / BGMT_PRESS_ZOOM_OUT /
+ *   BGMT_UNPRESS_ZOOM_OUT   - the Canon button-event codes for the zoom
+ *                             rocker (0xe / 0xf on 100D, 1100D, 1300D; not
+ *                             necessarily the same on DIGIC 6)
+ *   IMGPLAY_ZOOM_LEVEL_ADDR - the RAM address of Canon's playback zoom
+ *                             counter, found by disassembling GuiImageZoomDown
+ *   IMGPLAY_ZOOM_LEVEL_MAX  - the number of zoom steps
+ * Compiling it produced exactly those four errors.  Needs one on-camera
+ * button dump (B2.TXT already logs the raw codes) plus a ROM xref, so it moves
+ * to a later group instead of being stubbed with 5D3 values. */
+/* #define FEATURE_QUICK_ZOOM */
+#define FEATURE_QUICK_ERASE
+
+/* ===========================================================================
  * STEP 74 (2026-12-07, offline while the battery charges) - "fix the data,
  * not the drawing".
  *

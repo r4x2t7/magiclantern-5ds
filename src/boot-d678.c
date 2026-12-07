@@ -230,6 +230,16 @@ static void my_create_init_task(struct dryos_init_info *dryos, uint32_t init_tas
     ml_dryos_objs_start = dryos->sys_objs_start;
     ml_dryos_objs_end   = dryos->sys_objs_end;
 
+#ifdef CONFIG_5DS
+    /* Step 86: tasks.c (FEATURE_SHOW_TASKS) reads a plain `task_max` symbol.
+     * Other ports get it from a stub pointing at a fixed RAM global; here the
+     * number only exists as this struct field, so the measured value is copied
+     * into the symbol init.c defines.  Same source as ml_dryos_task_max above,
+     * so the task list and the boot log can never disagree. */
+    extern uint32_t task_max;
+    task_max = dryos->task_max;
+#endif
+
     /* The same two symbols read here, before DryOS has run and before any GOT
      * fixup can have taken place, and again from init.c after the handover.
      * Comparing the pairs tells us whether the image really runs at its link
