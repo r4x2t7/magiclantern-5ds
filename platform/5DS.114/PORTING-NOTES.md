@@ -2188,17 +2188,17 @@ Help page.  The tag adds a fourth line, so the height is now `* 4 + 2` under
 
 | Item | Value |
 |---|---|
-| `autoexec.bin` | **349664 B** (+480 over step 86), MD5 `635ffe282c0c760d8614d420ec048758`, XOR = 0 ✅ |
+| `autoexec.bin` | **349664 B** (+480 over step 86), MD5 `37f7077ae979056605c1bf03b0387298`, XOR = 0 ✅ |
 | `5DS_114.sym` | 1272 lines, MD5 `97849f12780206bf0f74bd31c8e8c549` |
-| strings in image | `ML 5DS 1.1.4 s87` @ 0x0444B1, `Build badge` @ 0x044F4C, `first 10s of LV` @ 0x044F95, `ml.badge` @ 0x04719C |
+| strings in image | `ML 5DS 1.1.4 s87` @ 0x0444B1, `16112be` @ 0x000075, `Build badge` @ 0x044F4C, `first 10s of LV` @ 0x044F95, `ml.badge` @ 0x04719C |
 | `MAKE_EXIT` | 2 — modules only, `rst2html` missing, unchanged |
 
 Card state:
 
 | Card path | Size | MD5 | Role |
 |---|---|---|---|
-| `autoexec.bin` | 349664 | `635ffe28…` | step 87, enabled |
-| `autoexec.step87.bin` | 349664 | `635ffe28…` | same file |
+| `autoexec.bin` | 349664 | `37f7077a…` | step 87, enabled |
+| `autoexec.step87.bin` | 349664 | `37f7077a…` | same file |
 | `autoexec.step86.bin` | 349184 | `cda21838…` | fallback 1 |
 | `autoexec.step85.bin` | 330048 | `a772fefd…` | fallback 2 |
 | `autoexec.step75.bin` | 320256 | `133db146…` | fallback 3 (confirmed good) |
