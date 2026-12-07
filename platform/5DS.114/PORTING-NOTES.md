@@ -3622,3 +3622,164 @@ CJK font       145 glyphs / 12760 B / 22x22
    `BS write ms` / `BS read ms` / `BS wr x10` / `BS rd x10`.
 7. The 自省 page's third note line shows `zwords` / `zbuf` / `zd` live, which
    is the same evidence without pulling the card.
+
+---
+
+## 11.27 step 98 (2026-12-08) - "还是不行" gets an answer that does not need the menu
+
+### 11.27.1 What step 97 was up against
+
+The report after step 97 was the same three words as before it: **还是不行**.
+That is not a lot to work with, and step 97 had already removed the one cause
+the evidence pointed at - every overlay was drawing into the RGBA layer while
+`refresh_yuv_from_rgb()` rebuilt that layer from the indexed surface 50 times a
+second, so the pixels were painted and then thrown away.
+
+With that fixed, the counters on the 自省 page (`zwords`, `zbuf`, `zd`) and
+`OVL.TXT` on the card answer "did the draw run".  They cannot answer the next
+question, which is the one that actually matters:
+
+> is *anything* this firmware paints reaching the LCD?
+
+Every previous step has answered that question by inference - from counters,
+from a card dump, from a photograph of a screen that showed nothing.  Step 98
+answers it by painting something that cannot be mistaken for a subject.
+
+### 11.27.2 叠加自检 - a block that is either there or not
+
+`bringup_draw_selftest()` in `zebra.c` paints a 200x120 block at (60,60):
+solid red fill, 2 px white border, yellow diagonal, 2 px per row.  It runs
+**outside** the false-colour / zebra either-or and outside every threshold
+gate, so no condition belonging to another feature can suppress it.  It reads
+no sensor, evaluates no luma test and touches no Canon structure beyond
+`bmp_vram_overlay()`.
+
+It is **on at boot** and expires after 30 seconds.  That is deliberate: the
+tester powers the body on, enters LiveView, and either sees a red block in the
+upper left or does not - no menu, no card pull, no ambiguity.  After 30 s it
+clears itself and the panel can arm it again from 工具.
+
+Two details that are not obvious:
+
+* **Both buffers are written.**  `draw_zebras()` paints `BP = MP = color` and
+  `little_cleanup()` restores every pixel where `BP != MP`.  A self-test that
+  wrote only the visible buffer would be erased by the very next zebra pass -
+  which is precisely the "it drew and then it vanished" symptom this port kept
+  reporting.  `ovl_paint_both()` writes both.
+* **`bmp_fill()` is not used for the rectangle.**  It clamps a pixel short of
+  the right and bottom edges.  On a test pattern a missing edge reads as a
+  rendering fault rather than as a bug in the test.
+
+If the block appears: the pipeline is sound and every missing feature is a gate
+inside its own draw function - the next step is thresholds, not geometry.
+If it does not appear: nothing else in `zebra.c` can show either, and the next
+step is the geometry chain (`bm2lv.sx/sy`, `os_ex`, `lv_pitch` against
+`0x7F035800`), which the OVL.TXT of 2026-12-07 23:31 already shows to be
+self-consistent.
+
+### 11.27.3 录制指示 and 清屏
+
+**录制指示** is a red dot and `mm:ss` on a black plate at (40,34), drawn from
+`__recording` - the flag ML already maintains from Canon's property handler.
+The start time is captured on the rising edge, so no new state is needed.  It
+repaints once per second, plus a slow repaint in case Canon painted over it.
+
+**清屏** is `redraw()` - `fake_simple_button(MLEV_REDRAW)`, ML's own
+wipe-and-repaint path, the same call the hiprio task already makes when
+LiveView genuinely ends.  It is the recovery gesture for a stripe or a peaking
+pixel that got left behind with nothing to erase it.
+
+### 11.27.4 截图 - the evidence the card dump could never carry
+
+`shot_run()` writes the 720x480 indexed surface to `ML/DATA/VRAM.BMP`, one row
+at a time, with a 2160-byte static buffer and no allocator at all.
+
+It is written by hand rather than through `take_screenshot()` for one reason:
+that function converts to 24-bit RGB through a 1 MB `malloc`, and `malloc` of
+that size is exactly what fails on this body - the BMP mirror had to fall back
+to `_AllocateMemory` in step 95.  A row-at-a-time writer either works or fails
+on `FIO_CreateFile`, never on memory.
+
+Pixels are palette indices, not colours: grey = index * 4.  That is not the
+on-screen colour, but it preserves structure - zebra stripes, the self-test
+block and the menu all land at distinct levels, and "the buffer is empty" is
+unambiguous at a glance.  This is the file to send when the screen shows
+nothing and the counters say the draw ran.
+
+Like the SD benchmark, the write happens in the parked task.  No key press
+opens a file.
+
+### 11.27.5 The 工具 page, and why the intervalometer is not on it
+
+The page is a second table (`bringup_tool_*`, in `init.c` next to the parked
+task) behind the same renderer as 功能 (`mp_draw_list()`), so the two pages
+cannot drift apart.  Four rows:
+
+| row | 名称 | kind | what it does |
+|---|---|---|---|
+| 1 | 叠加自检 | switch | arms the block for 30 s |
+| 2 | 录制指示 | switch | red dot + elapsed |
+| 3 | 清屏 | button | `redraw()` |
+| 4 | 截图 | button | `ML/DATA/VRAM.BMP` via the parked task |
+
+`shoot.c` still carries a complete intervalometer - state machine in
+`shoot_task()`, trigger logic in `intervalometer_check_trigger()`, shutter
+through `take_a_pic()`.  Wiring it to this panel found two blockers, and both
+were found by reading the code rather than by crashing the body:
+
+1. **`shoot_task` is never created.**  It is not in `keep[]` in `init.c`, and
+   `take_a_pic()` acquires `shoot_task_rlock`, which `shoot_task` creates.
+   With the task absent the lock is NULL and the first shot dereferences it.
+
+2. **The shutter has no stub.**  `lens_take_picture()` fires with
+   `call("Release")`, and `"Release"` does not exist in
+   `platform/5DS.114/stubs.S`.  `call()` is a *runtime* name lookup, so the
+   build links happily and the jump target is zero at run time.  Bypassing
+   `take_a_pic()` therefore does not help.
+
+Both are fixable - locate `Release` in ROM1.BIN the way the FIO entries were
+located, then add `shoot_task` to `keep[]` - but each is a boot-level change
+that can produce exactly the Err 70 this port has spent twenty steps on.
+Shipping a button that jumps to address zero, on a night the tester is asleep
+and cannot recover the body, is not a trade worth making.
+
+**Battery is deliberately not read either.**  `src/battery.c` is behind
+`CONFIG_BATTERY_INFO`, which this platform does not define, so
+`GetBatteryLevel()` does not exist in the image.  Making it exist means
+registering `PROP_BATTERY_REPORT` and `PROP_BATTERY_HISTORY` on a property
+layer that has never been verified - the exact class of change that produced
+Err 70 in step 89.  A percentage on a diagnostic page is not worth it.  The row
+shows card free space instead, read from `struct card_info`, which is a plain
+struct read.
+
+### 11.27.6 Build result
+
+```
+autoexec.bin   376064 B
+md5            f3839ae6294834a54fce8e8ae1bb0302
+XOR            0x00000000
+build id       143f251 dev
+build tag      s98
+CJK font       152 glyphs / 13376 B / 22x22
+```
+
+### 11.27.7 Verification checklist
+
+1. Power on, enter LiveView.  **Do not touch anything for 30 s.**
+   * A red block with a white border and a yellow diagonal appears at the
+     upper left -> the overlay path works; go to 3.
+   * Nothing appears -> the overlay path is still broken; go to 2.
+2. Press TRASH, LEFT/RIGHT to 自省.  Read `zwords` / `zbuf` / `zd`, then 工具
+   -> 截图 and open `ML/DATA/VRAM.BMP` on the card.  That file is the ground
+   truth: if the block is in the BMP but not on the LCD, the draw is right and
+   the *present* is wrong; if the BMP is empty, the draw never happened.
+3. Press TRASH, LEFT/RIGHT to 工具.  The four rows are 叠加自检 / 录制指示 /
+   清屏 / 截图.  UP/DOWN toggles the two switches, INFO presses the two
+   buttons.
+4. 叠加自检 -> 开: the block comes back for 30 s, then clears itself.
+5. 清屏: the screen is wiped and repainted; a stuck stripe disappears.
+6. 截图: note band shows `last shot done` within a second; `VRAM.BMP` is
+   345,654 bytes.
+7. Back on 功能, with 叠加自检 **off**: 斑马纹 / 对焦峰值 / 伪彩 as in 11.26.8.
+   The self-test block and the zebra stripes go through the same buffer, so
+   step 1 has already predicted the answer.
