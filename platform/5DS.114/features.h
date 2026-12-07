@@ -17,35 +17,45 @@
  * (MAGIC.CFG on the card carried its commit hash 16112be), but its badge was
  * invisible because the "first 10 s of LV" window had already expired by the
  * time anyone looked.  Hence the extra channels and the "always" default. */
-#define ML_BUILD_TAG "s90"
+#define ML_BUILD_TAG "s91"
 #define ML_BUILD_TAG_FULL "ML 5DS 1.1.4 " ML_BUILD_TAG
 
-/* Step 89 (2026-12-07, 21:35) - THE OFFICIAL MENU, AT LAST.
+/* Step 91 (2026-12-07, 22:00) - STEP 89 REVERSED.  THE PANEL IS THE PRODUCT.
  *
- * The tester's photo IMG_20261207_213356.jpg shows what pressing the erase key
- * actually opens: a five-row panel titled "ML 5DS / firmware 1.1.4 / bring-up
- * port" with Overlay / Zebra / LV frame / Key codes / Hooks.  That is
- * bringup_menu_demo_key() in bmp.c - the step 55 bring-up panel - not the real
- * Magic Lantern menu.  It has been the only menu this port could reach since
- * step 64, and the reason is a two-part accident:
+ * Step 89 looked at the tester's photo IMG_20261207_213356.jpg - a five-row
+ * panel headed "ML 5DS / firmware 1.1.4 / bring-up port" with Overlay / Zebra /
+ * LV frame / Key codes / Hooks - and concluded that the port was stuck on a
+ * leftover step 55 demo while the "real" Magic Lantern menu sat unreachable.
+ * On that reading it moved the panel to RATE and handed the erase key to
+ * upstream ML's handle_buttons().
  *
- *   1. CONFIG_BRINGUP_GUI_TASK_TAKEOVER replaces gui_main_task with
- *      ml_gui_main_task(), which dispatches straight into Canon's GMT table
- *      and never calls ML's handle_buttons().  handle_ml_menu_erase() (TRASH
- *      opens the ML menu), handle_ml_menu_keys() and every FEATURE_* key
- *      handler therefore never ran.
- *   2. The one bridge that would fix that was guarded by
- *      CONFIG_BRINGUP_ALL_FEATURES_TRIAL - the step 76 master switch - which
- *      step 84 turned off when the port went back to the step 75 baseline.
- *      Undefining it silently took the official menu with it.
+ * The reading was wrong in its premise.  That panel is not a leftover and not
+ * a demo: it is ML 5DS, the menu this port is deliberately building instead of
+ * upstream's, specified in UI-DESIGN.md (grayscale hierarchy, chamfered 1 px
+ * borders, yellow selection bar, no full-row inversion).  The tester had
+ * photographed the product and was told it was scaffolding.
  *
- * On top of that the bring-up panel claims TRASH itself and returns 1, so even
- * with the bridge in place the two would fight over the same key.
+ * The consequences were immediate and both showed up on the next boot:
  *
- * This switch turns the bridge on WITHOUT the 79-feature set and WITHOUT
- * property writes, so the one variable under test is "does the official menu
- * work".  The bring-up panel moves to RATE as a fallback. */
-#define CONFIG_BRINGUP_MENU_BRIDGE
+ *   - ERR 70 in LiveView.  handle_buttons() drags in
+ *     handle_common_events_by_feature(), i.e. every FEATURE_* key handler,
+ *     which is the exact combination step 76 proved unsafe on this body.
+ *   - The erase key stopped opening anything in stills mode, because the panel
+ *     that owns it had been moved to a key nobody presses.
+ *
+ * So the bridge is off again and TRASH belongs to the panel.  Two rules follow
+ * from this, and they are the ones this port keeps needing:
+ *
+ *   1. "Upstream ML does it this way" is not an argument here.  This port has
+ *      its own menu with its own design document; upstream's menu is a
+ *      different program that happens to share a source tree.
+ *   2. A screenshot shows what the product does.  When it shows something the
+ *      design document describes, the product is working and the question is
+ *      "what is missing from it", not "what is this thing hiding".
+ *
+ * If upstream's menu is ever wanted on this body, it gets its own experiment
+ * and its own switch - and it does not take the working menu's key to get one. */
+/* #define CONFIG_BRINGUP_MENU_BRIDGE */
 
 /* Step 76 master switch.  Defined at the very top so the
  * CONFIG_PROP_REQUEST_CHANGE gate at line ~785 can see it; the feature-set

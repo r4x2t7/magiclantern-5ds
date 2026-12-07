@@ -317,7 +317,14 @@ void ml_gui_main_task()
          * It is now an independent switch: the bridge is one variable, the
          * feature set is another, and the property-write family is a third.
          * Step 76 turned all three on at once, which is why its failure was
-         * never attributable. */
+         * never attributable.
+         *
+         * STEP 91: step 89 acted on that and enabled the bridge on its own -
+         * which brought back ERR 70 in LiveView, because handle_buttons()
+         * reaches every FEATURE_* key handler and step 76 had already proved
+         * that unsafe here.  The macro is undefined again.  Upstream's menu is
+         * not what this port is building; see the note at the top of
+         * platform/5DS.114/features.h. */
         if (event->type == 0 && !magic_is_off())
         {
             if (handle_buttons(event) == 0)

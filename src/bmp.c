@@ -1997,30 +1997,33 @@ int bringup_menu_demo_key(unsigned int key)
      * hardware run says whether gui_state actually moves on this body - if it
      * never leaves 0 the guard has to be built on something else.
      *
-     * STEP 89 - THE ERASE KEY NOW BELONGS TO OFFICIAL ML.
+     * STEP 91 - STEP 89 WAS WRONG, AND THIS IS THE PANEL IT WRONGLY DEMOTED.
      *
-     * This panel was claiming TRASH (0x0D) and returning 1, which swallowed
-     * the event.  Official ML's handle_ml_menu_erase() also wants exactly
-     * BGMT_TRASH, and the port's GUI loop never called handle_buttons() at
-     * all, so between the two of them the real menu was unreachable in every
-     * build from step 64 to step 88.  The tester pressed TRASH, got this
-     * five-row bring-up panel, and reasonably reported "still an s7x build"
-     * - which is what the 2026-12-07 21:33 photo shows.
+     * Step 89 read the 2026-12-07 21:33 photo as "the tester is stuck on a
+     * step 55 bring-up demo instead of the real ML menu", moved this panel to
+     * RATE, and handed TRASH to upstream ML.  That was a misreading of the
+     * design: this panel is not a leftover.  It is ML 5DS - the menu this port
+     * is building, deliberately not upstream's - and UI-DESIGN.md is its
+     * specification.  The tester's photo was a photograph of the product.
      *
-     * The bridge in gui.c now hands type-0 events to handle_buttons() first,
-     * so official ML gets TRASH before this function is even reached.  This
-     * panel moves to RATE (0x21), which ML does not use for the menu, and
-     * stays as a fallback in case the official menu cannot draw. */
-    if (key == 0x21)                                /* RATE: bring-up panel */
+     * The cost of the mistake was immediate: upstream's handle_buttons() came
+     * back on, and with it every FEATURE_* key handler that step 76 already
+     * proved unsafe on this body.  ERR 70 in LiveView, and the erase key doing
+     * nothing in stills mode because its panel had been moved off the key.
+     *
+     * So TRASH is this panel's key again, and the upstream bridge is off.  If
+     * upstream's menu is ever wanted, it has to be brought up as its own
+     * experiment with its own switch - not by taking the working menu's key. */
+    if (key == 0x0D)                                /* TRASH: the ML 5DS menu */
     {
-        boot_log_hex("GB rate st", (unsigned int) gui_state);
-        boot_log_hex("GB rate gm", (unsigned int) CURRENT_GUI_MODE);
+        boot_log_hex("GB trash st", (unsigned int) gui_state);
+        boot_log_hex("GB trash gm", (unsigned int) CURRENT_GUI_MODE);
         if (gui_state == GUISTATE_IDLE)
         {
             mp_open();
             return 1;
         }
-        boot_log("GB rate passed to Canon");
+        boot_log("GB trash passed to Canon");
     }
 
     return 0;
