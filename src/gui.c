@@ -68,10 +68,26 @@ static int handle_buttons(struct event * event)
 {
     ASSERT(event->type == 0)
 
+    /* Step 90: 0x600 is written once, the first time this function is called
+     * from the takeover loop.  It is the proof that the bridge is compiled in
+     * and reachable at all - without it, a boot log full of PB keys and no MM
+     * lines would be indistinguishable from "the macro is still off". */
+    {
+        static int traced = 0;
+        extern void ml_menu_trace(unsigned int);
+        if (!traced) { traced = 1; ml_menu_trace(0x600); }
+    }
+
     if (event->type != 0) return 1; // only handle events with type=0 (buttons)
     if (handle_common_events_startup(event) == 0) return 0;
     extern int ml_started;
-    if (!ml_started) return 1;
+    if (!ml_started)
+    {
+        static int traced_startup = 0;
+        extern void ml_menu_trace(unsigned int);
+        if (!traced_startup) { traced_startup = 1; ml_menu_trace(0x601); }
+        return 1;
+    }
 
 // SJE Want to log button presses?  Uncomment the following line
 //    DryosDebugMsg(0,15,"event: %08x", event->param);

@@ -1381,6 +1381,12 @@ static void my_big_init_task()
             extern int bringup_menu_key_dump(void);
             bringup_menu_key_dump();
 
+            /* Step 90: how far the erase key got towards menu_open().  Same
+             * rule again: the markers are plain stores in the GUI task, the
+             * card write happens here. */
+            extern int ml_menu_trace_dump(void);
+            ml_menu_trace_dump();
+
             /* Step 70: overlay gate verdicts into their own file, so the B2.TXT
              * ring cannot overwrite them before the card is read. */
             #ifdef CONFIG_BRINGUP_LV_OVERLAYS

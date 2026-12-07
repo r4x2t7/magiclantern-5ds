@@ -40,6 +40,68 @@
 #include "lvinfo.h"
 #include "powersave.h"
 
+/* Step 90 (2026-12-07) - MENU REACHABILITY TRACE.
+ *
+ * Step 89 fixed the reason the official menu never opened (the GUI takeover
+ * loop never called handle_buttons, so the erase key never reached
+ * handle_ml_menu_erase).  That fix is a one-line preprocessor change, which
+ * means if it is still wrong the next boot will look exactly like the last
+ * three: a body that works, a screen that shows the wrong thing, and no way to
+ * tell how far the event got.
+ *
+ * So the path from key press to menu_open gets five cheap markers.  They are
+ * plain stores into a static array - no card access, no allocation, no locks -
+ * because the first four run inside the GUI task and the last one inside
+ * menu_task.  The array is flushed to B2.TXT by the same parked task that
+ * already flushes the key/hook/property dumps (init.c), so nothing here can
+ * stall a button press.
+ *
+ * Decoding, in the order the markers can appear:
+ *
+ *   0x601  handle_buttons ran but ml_started was still 0 - the bridge is
+ *          installed but ML had not finished loading; nothing below can fire.
+ *   0x100|gui_state   the erase key arrived and was recognised.  A value of
+ *          0 means GUISTATE_IDLE, i.e. the give_semaphore branch is taken.
+ *          Anything else means Canon was busy (playback, Canon's own menu)
+ *          and ML correctly declined - that is not a bug.
+ *   0x200  give_semaphore(gui_sem) was called.
+ *   0x500  menu_task woke up on that semaphore.
+ *   0x300  menu_open() was entered.
+ *   0x400  menu_close() was entered.
+ *
+ * If B2.TXT shows no MM line at all, the bridge never ran - check that
+ * CONFIG_BRINGUP_MENU_BRIDGE is defined and that the takeover loop is the one
+ * compiled in.  If it shows 0x100 but no 0x200, gui_state was not IDLE.  If it
+ * shows 0x200 but no 0x500, menu_task never got scheduled.  If it shows 0x500
+ * but no 0x300, menu_open() returned early because menu_shown was already 1.
+ * If it shows 0x300 and the screen is still blank, the drawing layer is the
+ * problem, not the event. */
+#define MMT_MAX 16
+static volatile unsigned int mmt_ev[MMT_MAX];
+static volatile int mmt_n;
+static volatile unsigned int mmt_total;
+
+void ml_menu_trace(unsigned int code)
+{
+    if (mmt_n < MMT_MAX)
+        mmt_ev[mmt_n++] = code;
+    mmt_total++;
+}
+
+int ml_menu_trace_dump(void)
+{
+    extern void boot_log_hex(const char * label, unsigned int v);
+
+    static unsigned int seen;
+    if (mmt_total == seen) return 0;
+    seen = mmt_total;
+
+    boot_log_hex("MM count", mmt_total);
+    for (int i = 0; i < mmt_n; i++)
+        boot_log_hex("MM  ev ", mmt_ev[i]);
+    return 1;
+}
+
 #define CONFIG_MENU_ICONS
 //~ #define CONFIG_MENU_DIM_HACKS
 #undef SUBMENU_DEBUG_JUNKIE
@@ -5702,6 +5764,9 @@ static void close_canon_menu()
 
 static void menu_open() 
 { 
+    extern void ml_menu_trace(unsigned int);
+    ml_menu_trace(0x300);
+
     if (menu_shown)
         return;
 
@@ -5748,6 +5813,9 @@ static void menu_open()
 
 static void menu_close() 
 { 
+    extern void ml_menu_trace(unsigned int);
+    ml_menu_trace(0x400);
+
     if (!menu_shown)
         return;
     menu_shown = false;
@@ -5800,6 +5868,13 @@ menu_task( void* unused )
         msleep(100);
     
     debug_menu_init();
+
+    /* Step 90: 0x501 means the task exists, cleared the ml_started gate and
+     * reached its loop.  If B2.TXT has 0x200 but no 0x501, the semaphore was
+     * given to a task that was never created (menu_init not reached) or one
+     * still parked on ml_started. */
+    extern void ml_menu_trace(unsigned int);
+    ml_menu_trace(0x501);
     
     int initial_mode = 0; // shooting mode when menu was opened (if changed, menu should close)
     
@@ -5822,6 +5897,7 @@ menu_task( void* unused )
 
         if( rc == 0 )
         {
+            ml_menu_trace(0x500);
             /* menu toggle request */
             if (menu_shown)
             {
@@ -6344,6 +6420,13 @@ static struct longpress qset_longpress = {
 // this should work on most cameras
 int handle_ml_menu_erase(struct event *event)
 {
+    extern void ml_menu_trace(unsigned int);
+    /* Step 90: 0x100|gui_state.  Reaching this line at all proves the bridge
+     * works and the erase key is recognised; the low byte then says whether
+     * Canon was idle (0) or busy, which is the only other thing that can make
+     * the official menu refuse to open. */
+    ml_menu_trace(0x100 | (unsigned int)(gui_state & 0xFF));
+
 // SJE if we get here, ML GUI is almost working!
 //    DryosDebugMsg(0, 15, "in handle_ml_menu_erase");
     if (dofpreview)
@@ -6422,6 +6505,7 @@ int handle_ml_menu_erase(struct event *event)
 
         if (gui_state == GUISTATE_IDLE || (gui_menu_shown() && !beta_should_warn()))
         {
+            ml_menu_trace(0x200);
             give_semaphore( gui_sem );
             return 0;
         }
@@ -6432,6 +6516,7 @@ int handle_ml_menu_erase(struct event *event)
         /* some cameras will trigger the Q menu (with photo settings) from a joystick press, others will do nothing */
         if (gui_state == GUISTATE_IDLE || gui_state == GUISTATE_QMENU)
         {
+            ml_menu_trace(0x210);
             give_semaphore( gui_sem );
             return 0;
         }
