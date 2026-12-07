@@ -220,6 +220,18 @@ extern int bringup_get_peaking(void);
 extern int hist_draw;           /* 0 off, 1 luma, 2 rgb  (histogram.c) */
 extern int falsecolor_draw;     /* 0 off, 1 on             (falsecolor.c) */
 
+/* Step 93: the four counters that say how far the overlay pipeline gets.
+ *
+ * The 2026-12-07 card carried OVL.TXT with shouldrun_hit = 0x740 and
+ * draw_call = 0: zebra_should_run() said yes 1856 times and
+ * draw_zebra_and_focus() was never entered once.  These four split the gap
+ * between those two numbers into its possible causes, and the menu prints
+ * them live, so the next hardware run does not need the card pulled. */
+extern volatile uint32_t ovl_draw_call;      /* draw_zebra_and_focus() entries */
+extern volatile uint32_t ovl_loop_iter;      /* TASK_LOOP passes */
+extern volatile uint32_t ovl_reached_draw;   /* passes that reached the draw branch */
+extern volatile uint32_t ovl_bvram_null;     /* ... where bmp_vram_real() was null */
+
 // XimrExe is used to trigger refreshing the OSD after the RGBA buffer
 // has been updated.  Should probably take a XimrContext *,
 // but this struct is not yet determined for 200D
@@ -1630,41 +1642,173 @@ static int mp_restore(void)
 static int mp_bx(void) { return mp_sx - 120; }
 static int mp_by(void) { return mp_sy - 30; }
 
-#define MP_ITEMS 8
-
-/* Step 92: this is the ML 5DS menu, so it has to carry the things the port
- * can actually do - not only the things the port had to prove to itself.
+/* Step 93: the menu speaks Chinese, and it has tabs.
  *
- * Rows 0..4 are photographic switches: Global Draw, zebra, focus peaking,
- * histogram and false colour.  All five already exist in the firmware and all
- * five are pure ML draw flags, so none of them writes Canon state - which is
- * the one property that separates "a feature in this menu" from "the Err 70
- * family".  Rows 5..7 are the diagnostics that earned their place: the LV
- * frame probe, the raw key map and the hook counters.
+ * UI-DESIGN.md said "no CJK glyphs, UI text is English throughout", and that
+ * was correct for as long as the menu used ML's RBF fonts - RBF is a
+ * proportional Latin bitmap format with no CJK range at all.  Rather than keep
+ * the constraint, tools/make_cn_font.py bakes the 120 characters this menu can
+ * display into a 3.8 KB table of 16x16 1-bit cells.  No font file on the card,
+ * no runtime decoding, no dependency on Canon's font resources.
  *
- * Row pitch drops from 44 to 36 to fit eight.  That is a layout change, not a
- * density trick: 72 + 8*36 = 360 leaves 372..428 for the note band and the
- * footer at 440 exactly where it was. */
-#define MP_ROW0   72
-#define MP_ROW_H  36
+ * Three tabs replace the single eight-row list, because one flat list of every
+ * switch and every diagnostic was the other half of the complaint: the rows
+ * that matter photographically were mixed in with the rows that only matter to
+ * whoever is porting the firmware. */
+#include "ml-cn-font.h"
 
-static const char *mp_item_name[MP_ITEMS] =
+#define MP_TABS 3
+static const char *mp_tab_name[MP_TABS] = { "拍摄", "诊断", "自省" };
+
+#define MP_ROWS_MAX 5
+
+/* Row names are pure CJK so they can go straight through ml_cn_draw().
+ *
+ * Page 1 is the only page whose rows do anything when INFO is pressed; the
+ * other two are read-only.  Page 3 is the answer to "you need more
+ * introspection": it shows the four counters that decide whether the overlay
+ * pipeline ever reaches its draw call, which is the one question the card
+ * dumps could not answer. */
+static const char *mp_row_name[MP_TABS][MP_ROWS_MAX] =
 {
-    "Overlay", "Zebra", "Focus peak", "Histogram",
-    "False color", "LV frame", "Key codes", "Hooks"
+    { "叠加显示", "斑马纹", "对焦峰值", "直方图", "伪彩" },
+    { "取景框",   "按键码", "钩子",     "版本" },
+    { "绘制",     "循环",   "到达",     "缓冲", "缺字" },
 };
 
-static const char *mp_item_note[MP_ITEMS] =
+static const int mp_row_count[MP_TABS] = { 5, 4, 5 };
+
+/* Notes may mix CJK and ASCII; ml_cn_draw() falls back to FONT_SMALL for the
+ * ASCII runs, which is the only place the two fonts have to agree on a
+ * baseline. */
+static const char *mp_row_note[MP_TABS][MP_ROWS_MAX] =
 {
-    "INFO: ML overlays master on/off (Global Draw).",
-    "INFO: zebra stripes on/off. Needs LV + ExSim.",
-    "INFO: focus peaking on/off. Draws on the LV frame.",
-    "INFO: histogram off / luma / RGB.",
-    "INFO: false colour exposure map on/off.",
-    "LV frame probe: pointer, pitch, histogram.",
-    "MENU 06   INFO 07   Q 1D   SET 04 / 05",
-    "What the scheduler and the GUI task have seen.",
+    {
+        "总开关，关闭后所有叠加都不绘制。",
+        "过曝与欠曝的条纹提示。",
+        "合焦边缘高亮，需实时取景。",
+        "关闭、亮度、RGB 三档循环。",
+        "曝光分布伪彩图。",
+    },
+    {
+        "实时取景帧指针与几何。",
+        "最近按键的原始码。",
+        "调度器与界面任务的计数。",
+        "这是当前运行中的固件。",
+    },
+    {
+        "叠加绘制被调用的次数。",
+        "实时取景任务的循环次数。",
+        "真正走到绘制那一行的次数。",
+        "取景缓冲为空的次数。",
+        "字库里找不到的字形个数。",
+    },
 };
+
+/* Binary search over the generated table: the codepoints are sorted, so this
+ * is six compares for 122 glyphs.  Returns -1 for anything not baked in. */
+static int ml_cn_lookup(uint32_t cp)
+{
+    int lo = 0, hi = ML_CN_COUNT - 1;
+    while (lo <= hi)
+    {
+        int mid = (lo + hi) >> 1;
+        if (ml_cn_cp[mid] == cp) return mid;
+        if (ml_cn_cp[mid] < cp) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+
+/* Glyphs asked for but not in the table.  The generator cannot check bmp.c
+ * against its STRINGS list, so this is the only thing that turns "a string
+ * drifted out of sync" from an invisible blank cell into a number on the 自省
+ * page.  It only ever goes up, so a non-zero value here is permanent evidence
+ * that some label on this screen is incomplete. */
+static uint32_t ml_cn_missing;
+
+/* Draw a UTF-8 string at a bmp coordinate.  CJK cells are 16x16 and drawn one
+ * pixel at a time into the indexed buffer; ASCII runs go through bmp_printf so
+ * they keep ML's normal font metrics.  Returns the x just past the last glyph. */
+static int ml_cn_draw(int x, int y, const char *s, int color)
+{
+    const uint8_t *p = (const uint8_t *) s;
+
+    while (*p)
+    {
+        uint32_t cp;
+        int n;
+
+        if (*p < 0x80)                                  { cp = *p; n = 1; }
+        else if ((p[0] & 0xE0) == 0xC0)                 { cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F); n = 2; }
+        else if ((p[0] & 0xF0) == 0xE0)                 { cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F); n = 3; }
+        else                                            { cp = 0; n = 4; }
+        p += n;
+
+        if (cp < 0x80)
+        {
+            char one[2] = { (char) cp, 0 };
+            bmp_printf(FONT(FONT_SMALL, color, COLOR_BG), x, y + 2, "%s", one);
+            x += bmp_string_width(FONT_SMALL, one);
+            continue;
+        }
+
+        int g = ml_cn_lookup(cp);
+        if (g < 0) { ml_cn_missing++; x += ML_CN_CELL; continue; }
+
+        for (int r = 0; r < ML_CN_CELL; r++)
+        {
+            uint16_t bits = ml_cn_bits[g][r];
+            if (!bits) continue;
+            for (int c = 0; c < ML_CN_CELL; c++)
+                if (bits & (1 << (ML_CN_CELL - 1 - c)))
+                    bmp_putpixel(x + c, y + r, color);
+        }
+        x += ML_CN_CELL;
+    }
+
+    return x;
+}
+
+/* Width in pixels without drawing - same rules as ml_cn_draw(). */
+static int ml_cn_width(const char *s)
+{
+    const uint8_t *p = (const uint8_t *) s;
+    int w = 0;
+
+    while (*p)
+    {
+        int n;
+        if (*p < 0x80)                                  { n = 1; }
+        else if ((p[0] & 0xE0) == 0xC0)                 { n = 2; }
+        else if ((p[0] & 0xF0) == 0xE0)                 { n = 3; }
+        else                                            { n = 4; }
+
+        if (n == 1)
+        {
+            char one[2] = { (char) *p, 0 };
+            w += bmp_string_width(FONT_SMALL, one);
+        }
+        else
+        {
+            w += ML_CN_CELL;
+        }
+        p += n;
+    }
+    return w;
+}
+
+/* Which tab is up, and which row within it.  Both are RAM only: the menu is a
+ * view, not a setting, and putting them in magic.cfg would mean a card write
+ * for every button press. */
+static int mp_tab;
+static int mp_sel;
+
+static int mp_sel_max(void)
+{
+    int n = mp_row_count[mp_tab];
+    return n > 0 ? n : 1;
+}
+
 
 /* A row of the surface, given a bmp-coordinate y inside our region. */
 static uint32_t *mp_row(int y_bmp)
@@ -1679,6 +1823,74 @@ static void mp_fill_words(int y_bmp, int h, uint32_t value)
         uint32_t *row = mp_row(y_bmp + r);
         for (int c = 0; c < mp_w; c++) row[c] = value;
     }
+}
+
+/* Step 93 layout, in bmp coordinates (the region is 720x480 at 0,0):
+ *
+ *      10 ..  40   title, build tag right-aligned
+ *      56 ..  78   tab strip - 16 px glyphs, 2 px yellow underline
+ *      84          divider
+ *      96 .. 316   five rows at 44 px pitch
+ *     320          divider
+ *     332 .. 404   note band, up to four lines
+ *     428          divider
+ *     440          footer
+ *
+ * 44 px is not a density choice.  UI-DESIGN.md fixes the row pitch at 44 and
+ * step 92 broke it to 36 only to squeeze eight rows into one page.  With tabs
+ * no page holds more than five, so the spec number comes back. */
+#define MP_ROW0   96
+#define MP_ROW_H  44
+
+#ifdef ML_BUILD_TAG
+#define MP_VERSION_TEXT ML_BUILD_TAG_FULL
+#else
+#define MP_VERSION_TEXT "ML 5DS"
+#endif
+
+/* One right-aligned value cell.  The value is never boxed (UI-DESIGN.md rule
+ * 4) and numbers line up down the column, so two readings can be compared
+ * without being read. */
+static void mp_draw_value(int tab, int row, int bx, int bw, int ry, int sel)
+{
+    char num[40];
+    const char *txt = 0;
+    int color = sel ? COLOR_YELLOW : COLOR_GRAY(45);
+
+    num[0] = 0;
+
+    if (tab == 0)
+    {
+        if      (row == 0) txt = bringup_get_gdraw()   ? "开" : "关";
+        else if (row == 1) txt = bringup_get_zebra()   ? "开" : "关";
+        else if (row == 2) txt = bringup_get_peaking() ? "开" : "关";
+        else if (row == 3) txt = (hist_draw == 2) ? "RGB" : (hist_draw ? "亮度" : "关");
+        else               txt = falsecolor_draw ? "开" : "关";
+    }
+    else if (tab == 1)
+    {
+        if      (row == 0) txt = lvp_ptr ? "有" : "无";
+        else if (row == 1) snprintf(num, sizeof(num), "0x%x", mp_last_key);
+        else if (row == 2) snprintf(num, sizeof(num), "%d", ml_hook_task_count());
+        else               txt = MP_VERSION_TEXT;
+    }
+    else
+    {
+        if      (row == 0) snprintf(num, sizeof(num), "%u", (unsigned) ovl_draw_call);
+        else if (row == 1) snprintf(num, sizeof(num), "%u", (unsigned) ovl_loop_iter);
+        else if (row == 2) snprintf(num, sizeof(num), "%u", (unsigned) ovl_reached_draw);
+        else if (row == 3) snprintf(num, sizeof(num), "%u", (unsigned) ovl_bvram_null);
+        else               snprintf(num, sizeof(num), "%u", (unsigned) ml_cn_missing);
+    }
+
+    const char *s = txt ? txt : num;
+    if (!s || !s[0]) return;
+
+    int x = bx + bw - 40 - ml_cn_width(s);
+    if ((unsigned char) s[0] < 0x80)
+        bmp_printf(FONT(FONT_SMALL, color, COLOR_BG), x, ry + 14, "%s", s);
+    else
+        ml_cn_draw(x, ry + 14, s, color);
 }
 
 static void mp_draw(void)
@@ -1706,86 +1918,82 @@ static void mp_draw(void)
      * writes is converted on top of this in refresh_yuv_from_rgb(). */
     mp_fill_words(by, bh, indexed2rgb(COLOR_GRAY(3)));
 
-    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), bx + 26, by + 10, "ML 5DS");
-    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(38), COLOR_BG), bx + 176, by + 22,
-               "firmware 1.1.4");
-    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(30), COLOR_BG), bx + bw - 168, by + 22,
-               "bring-up port");
+    /* Title.  The build tag is on the screen from now on, not only in B2.TXT:
+     * every hardware report in this project has needed "which binary is this"
+     * and the card was the only place to answer it. */
+    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), bx + 26, by + 12, "ML 5DS");
+    {
+        int vw = bmp_string_width(FONT_SMALL, MP_VERSION_TEXT);
+        bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(44), COLOR_BG),
+                   bx + bw - 26 - vw, by + 22, "%s", MP_VERSION_TEXT);
+    }
 
-    bmp_fill(COLOR_GRAY(12), bx, by + 54, bw, 1);
+    /* Tab strip.  Only the selected tab is white and only it carries the
+     * underline - UI-DESIGN.md rule 1: hierarchy is greyscale, and the one
+     * accent colour marks position, not content. */
+    {
+        int tx = bx + 26;
+        for (int t = 0; t < MP_TABS; t++)
+        {
+            int tw = ml_cn_width(mp_tab_name[t]);
+            ml_cn_draw(tx, by + 56, mp_tab_name[t],
+                       t == mp_tab ? COLOR_WHITE : COLOR_GRAY(38));
+            if (t == mp_tab)
+                bmp_draw_rect(COLOR_YELLOW, tx, by + 76, tw, 2);
+            tx += tw + 30;
+        }
+    }
+    bmp_fill(COLOR_GRAY(12), bx, by + 84, bw, 1);
 
+    /* Rows.  Only the rows this page actually has are drawn and only they are
+     * selectable, so a page with four rows cannot be walked onto a fifth. */
     int row0 = by + MP_ROW0;
-    for (int i = 0; i < MP_ITEMS; i++)
+    int rows = mp_row_count[mp_tab];
+    for (int i = 0; i < rows; i++)
     {
         int ry = row0 + i * MP_ROW_H;
+        int sel = (i == mp_sel);
 
-        if (i == mp_sel)
+        if (sel)
         {
             mp_fill_words(ry - 2, MP_ROW_H - 2, indexed2rgb(COLOR_GRAY(9)));
-            bmp_draw_rect(COLOR_YELLOW, bx + 12, ry + 7, 3, 20);
+            bmp_draw_rect(COLOR_YELLOW, bx + 12, ry + 11, 3, 22);
         }
 
-        bmp_printf(FONT(FONT_MED, i == mp_sel ? COLOR_WHITE : COLOR_GRAY(50), COLOR_BG),
-                   bx + 30, ry + 6, mp_item_name[i]);
+        ml_cn_draw(bx + 30, ry + 14, mp_row_name[mp_tab][i],
+                   sel ? COLOR_WHITE : COLOR_GRAY(50));
 
-        /* Step 92: every row now reads the variable that actually decides
-         * whether the thing is drawn, not a label that merely agrees with it.
-         * The first three used to be local flags; rows 2..4 are new and read
-         * focus_peaking / hist_draw / falsecolor_draw directly. */
-        const char *v =
-              (i == 0) ? (bringup_get_gdraw() ? "on" : "off")
-            : (i == 1) ? (bringup_get_zebra() ? "on" : "off")
-            : (i == 2) ? (bringup_get_peaking() ? "on" : "off")
-            : (i == 3) ? (hist_draw == 2 ? "rgb" : (hist_draw ? "luma" : "off"))
-            : (i == 4) ? (falsecolor_draw ? "on" : "off")
-            : (i == 5) ? (lvp_state == 1 ? "found" : (lvp_state == 9 ? "none" : "read"))
-            : (i == 6) ? "measured"
-            : "running";
+        mp_draw_value(mp_tab, i, bx, bw, ry, sel);
 
-        if (i == 5 && lvp_ptr)
-            bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
-                       bx + bw - 190, ry + 11, "%x", (unsigned int) lvp_ptr);
-        else if (i == 7)
-            bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
-                       bx + bw - 150, ry + 11, "%d tasks", ml_hook_task_count());
-        else
-            bmp_printf(FONT(FONT_SMALL, i == mp_sel ? COLOR_YELLOW : COLOR_GRAY(45), COLOR_BG),
-                       bx + bw - 150, ry + 11, v);
-
-        if (i < MP_ITEMS - 1)
+        if (i < rows - 1)
             bmp_fill(COLOR_GRAY(11), bx, ry + MP_ROW_H - 2, bw, 1);
     }
 
-    /* Step 92: the note band sits between the last row and the footer.  With
-     * eight rows it is 374..428 - three lines at 18 px - so the Hooks page
-     * prints three lines instead of five, and the LV frame histogram preview
-     * that used to be drawn here is gone: it needed 56 px below y=348 and
-     * there is no longer a place for it that does not sit on top of a row.
-     * The histogram is a menu entry of its own now, which is a better place
-     * for it than a thumbnail inside a diagnostic page. */
-    int note_y = row0 + MP_ITEMS * MP_ROW_H + 14;
-    if (note_y + 54 < by + bh - 46)
+    /* Note band.  The 诊断 page prints raw numbers here rather than prose:
+     * those are the lines a card dump used to be pulled for.  The band is
+     * anchored to the footer, not to the last row, so a three-row page and a
+     * five-row page both end flush - otherwise the 自省 page leaves 90 px of
+     * dead surface between the note and the foot line. */
     {
-        bmp_fill(COLOR_GRAY(12), bx, note_y - 10, bw, 1);
+        int note_y = by + bh - 132;
+        bmp_fill(COLOR_GRAY(12), bx, note_y - 12, bw, 1);
 
-        if (mp_sel == 5)
+        if (mp_tab == 1 && mp_sel == 0)
         {
-            if (!lv)
+            if (lvp_state != 1)
                 bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
-                           "LiveView is off. Turn LV on, then reopen this menu.");
-            else if (lvp_state != 1)
-                bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
-                           "Waiting for DispVCtrl (+0x78) to name a frame...");
+                           "waiting for DispVCtrl +0x78 to name a frame");
             else
                 bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
-                           "%d lines   pitch %d   flips %d   type %d",
-                           lvp_lines, lvp_pitch, lvp_flips, (int) lvp_type);
+                           "ptr %x   %d lines   pitch %d   flips %d   type %d",
+                           (unsigned int) lvp_ptr, lvp_lines, lvp_pitch,
+                           lvp_flips, (int) lvp_type);
         }
-        else if (mp_sel == 7)
+        else if (mp_tab == 1 && mp_sel == 2)
         {
-            /* Step 66/92: the hook layer, on one screen.  A zero next to "ovr"
-             * or "named" is the signature of a hook that was installed and
-             * matched nothing, which is the failure this port kept hitting. */
+            /* The hook layer on one screen.  A zero next to "ovr" or "named" is
+             * the signature of a hook that was installed and matched nothing,
+             * which is the failure this port kept hitting. */
             bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
                        "tasks %d  switches %d  by addr %d  by name %d",
                        ml_hook_task_count(), (int) ml_hook_task_switches(),
@@ -1799,20 +2007,33 @@ static void mp_draw(void)
                        (int) gui_state, (int) CURRENT_GUI_MODE,
                        (int) DISPLAY_IS_ON, (int) lv);
         }
-        else
+        else if (mp_tab == 2)
+        {
+            /* Step 93: the overlay pipeline, the way OVL.TXT reads it but
+             * live.  "到达" climbing while "绘制" stays at zero means the
+             * draw branch is entered and the gate inside it is shut; both
+             * frozen means the loop is not iterating at all. */
             bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
-                       mp_item_note[mp_sel]);
+                       "draw %u  loop %u  reached %u  bvram %u  miss %u",
+                       (unsigned) ovl_draw_call, (unsigned) ovl_loop_iter,
+                       (unsigned) ovl_reached_draw, (unsigned) ovl_bvram_null,
+                       (unsigned) ml_cn_missing);
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 18,
+                       "gdraw %d  zebra %d  peak %d  hist %d  fc %d  lv %d",
+                       bringup_get_gdraw(), bringup_get_zebra(),
+                       bringup_get_peaking(), hist_draw, falsecolor_draw, (int) lv);
+        }
+        else
+        {
+            ml_cn_draw(bx + 26, note_y, mp_row_note[mp_tab][mp_sel], COLOR_GRAY(45));
+        }
     }
 
     int foot_y = by + bh - 40;
     bmp_fill(COLOR_GRAY(12), bx, foot_y - 12, bw, 1);
-    /* Step 63: the foot line had to get shorter, not just move.  It used to run
-     * from bx+26 to about bx+576, and the right-hand "last key" label starts at
-     * bw-190 - on a 960-wide layout those two never met, on 720 they did. */
-    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(40), COLOR_BG), bx + 26, foot_y,
-               "SET next   INFO toggle   Q/MENU close");
-    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(30), COLOR_BG), bx + bw - 190, foot_y,
-               "last key 0x%x", mp_last_key);
+    ml_cn_draw(bx + 26, foot_y - 2, "左右切页，SET 换行，INFO 切换", COLOR_GRAY(40));
+    bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(30), COLOR_BG), bx + bw - 150, foot_y,
+               "0x%x", mp_last_key);
 
     {
         static const int pts[4][2] = { {6, 6}, {6, -8}, {-8, 6}, {-8, -8} };
@@ -1993,9 +2214,22 @@ int bringup_menu_demo_key(unsigned int key)
             return 0;                               /* and let Canon focus */
         }
 
-        if (key == 0x04)                            /* SET: next item */
+        if (key == 0x04)                            /* SET: next row */
         {
-            mp_sel = (mp_sel + 1) % MP_ITEMS;
+            mp_sel = (mp_sel + 1) % mp_sel_max();
+            mp_draw();
+            return 1;
+        }
+
+        /* Step 93: LEFT/RIGHT walk the tab strip.  Both are plain navigator
+         * keys in gui_state IDLE - they move between menu pages in Canon's own
+         * menu too - so consuming them here takes nothing away from Canon.
+         * Nothing else in this port has ever claimed 0x39/0x3a. */
+        if (key == 0x39 || key == 0x3a)             /* RIGHT / LEFT: page */
+        {
+            mp_tab = (mp_tab + (key == 0x39 ? 1 : MP_TABS - 1)) % MP_TABS;
+            if (mp_sel >= mp_row_count[mp_tab]) mp_sel = mp_row_count[mp_tab] - 1;
+            if (mp_sel < 0) mp_sel = 0;
             mp_draw();
             return 1;
         }
@@ -2009,8 +2243,18 @@ int bringup_menu_demo_key(unsigned int key)
              * Step 92: rows 2..4 join them.  All five are ML draw flags; none
              * of them is a Canon property, a DIGIC register or a task
              * notification, so the whole column is on the safe side of the
-             * line that Err 70 sits on the other side of. */
+             * line that Err 70 sits on the other side of.
+             *
+             * Step 93: only the 拍摄 page has switches.  The other two pages
+             * are read-only, so INFO there must not fall through to the same
+             * if-chain - the row numbers would collide. */
             extern int bringup_config_dirty;
+
+            if (mp_tab != 0)
+            {
+                mp_draw();
+                return 1;
+            }
 
             if (mp_sel == 0) bringup_set_gdraw(!bringup_get_gdraw());
             else if (mp_sel == 1) bringup_toggle_zebra();

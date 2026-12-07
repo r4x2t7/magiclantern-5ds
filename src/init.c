@@ -921,7 +921,7 @@ void boot_log_hex(const char *label, unsigned int v)
 static void ovl_dump(void)
 {
     extern void bringup_overlay_gates(uint32_t *g);
-    uint32_t g[52];
+    uint32_t g[58];
     bringup_overlay_gates(g);
 
     /* Step 74 logged the LV frame addresses and the luma gate inputs.
@@ -931,7 +931,10 @@ static void ovl_dump(void)
      * On a pure black frame hist_bin0 should dominate and peak=0; on a pure
      * white frame hist_bin127 should dominate and peak=127.  That is the
      * numeric counterpart of Canon's "peak at the far left / far right". */
-    static const char *name[52] = {
+    /* Step 93 adds the six counters that sit between "the gate said yes" and
+     * "draw_zebra_and_focus() was called" - the stretch the 2026-12-07 card
+     * narrowed the zebra bug down to. */
+    static const char *name[58] = {
         "global_draw", "zebra_draw", "lv", "lv_paused",
         "lv_disp_mode", "gui_state", "gui_mode", "display_on",
         "bmp_is_on", "job_ready", "LVApp_dialog", "get_global_draw",
@@ -944,13 +947,15 @@ static void ovl_dump(void)
         "lv_frame_disp", "vram_lv_ptr", "lcd_422_ptr", "fastrefresh_ptr",
         "bm2lv_sx", "bm2lv_sy", "bm2lv_tx", "bm2lv_ty",
         "lv_pitch", "lv_width", "lv_height", "os_ex",
-        "hist_total", "hist_bin0", "hist_bin127", "hist_peak"
+        "hist_total", "hist_bin0", "hist_bin127", "hist_peak",
+        "loop_iter", "reached_draw", "lv_gate", "lv_fallback",
+        "mz_gate", "bvram_null"
     };
 
     char line[96];
     char buf[6200];
     int len = 0;
-    for (int i = 0; i < 52; i++)
+    for (int i = 0; i < 58; i++)
     {
         int n = snprintf(line, sizeof(line), "%s = 0x%08X\n", name[i], g[i]);
         if (n < 0) n = 0;

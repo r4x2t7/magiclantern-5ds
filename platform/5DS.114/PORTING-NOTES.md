@@ -2722,3 +2722,208 @@ Card state:
    → exposure map on the LV frame.
 6. `MENU`, `TRASH` or `Q` closes.  No Err 70 in LiveView, none on switching to
    movie mode.
+
+---
+
+## 11.22 Step 93 — the menu gets tabs, Chinese and a version, and the `lv` gate
+
+The report that opened this step:
+
+> 这次加载出来了，但是这菜单只有一个TAB，这样东西太多了而且还都是英文，做个中文版的挑
+> 一个好点的字体，然后斑马纹啥的往下基本都在lv实时预览不显示，只有直方图是正常的然后
+> 加个版本号，你还需要什么你就加自省，这样配合固件反编译可能更快一些
+
+Five things, and the fourth of them turned out to be one line of code.
+
+### 11.22.1 Why the menu had no Chinese, and why that was not a real constraint
+
+`UI-DESIGN.md` says **"no CJK glyphs, UI text is English throughout"**.  That is
+a true statement about ML's fonts, not a design preference: ML draws with RBF,
+a proportional Latin bitmap format whose glyph table has no CJK range at all.
+Every ML port in existence therefore has an English UI.
+
+Rather than accept it, `tools/make_cn_font.py` bakes the characters this menu
+can display into a C table:
+
+| Property | Value |
+|---|---|
+| cell | 16 × 16, 1 bit |
+| characters | 122 (closed set) |
+| size | 3904 B |
+| source | `simhei.ttf` |
+| threshold | 0.45 of full coverage |
+
+Two decisions matter:
+
+* **SimHei, not Microsoft YaHei.**  YaHei is a screen font tuned for grayscale
+  antialiasing; thresholded to one bit its thin horizontals disappear and 三
+  becomes two bars.  SimHei's strokes are uniform width and survive.
+* **Threshold 0.45, not 0.50.**  A one-pixel horizontal in a 16 px cell covers
+  well under half a pixel's worth of area; at 0.50 it is dropped.  0.45 keeps
+  it and costs only slightly heavier strokes.
+
+No font file on the card, no runtime decoding, no dependency on Canon's font
+resources.  `ml_cn_draw()` binary-searches the codepoint table (six compares)
+and paints CJK one pixel at a time through `bmp_putpixel()`; ASCII runs inside
+the same string go through `bmp_printf(FONT_SMALL)` so they keep ML's metrics.
+
+**The generator cannot check `bmp.c`.**  `STRINGS` is a hand-maintained list and
+nothing compares it to the C string literals, so a drifted label would render
+as a blank cell nobody notices.  Hence `ml_cn_missing`: every lookup failure
+increments it, and the 自省 page prints it.  A non-zero number there is
+permanent evidence that some label on this screen is incomplete.
+
+### 11.22.2 Three tabs, and the row pitch goes back to spec
+
+One flat list of eight rows was the other half of the complaint: photographic
+switches were mixed in with porting diagnostics.  Three pages:
+
+| Tab | Rows |
+|---|---|
+| 拍摄 | 叠加显示 / 斑马纹 / 对焦峰值 / 直方图 / 伪彩 |
+| 诊断 | 取景框 / 按键码 / 钩子 / 版本 |
+| 自省 | 绘制 / 循环 / 到达 / 缓冲 / 缺字 |
+
+Only 拍摄 has switches; `INFO` on the other two pages redraws and returns
+without entering the toggle chain, because the row numbers would collide.
+
+`MP_ROW_H` goes back to **44**, which is what `UI-DESIGN.md` fixes it at.  Step
+92 broke it to 36 purely to fit eight rows on one page; with tabs no page holds
+more than five, so the spec number comes back.
+
+```
+  10 ..  40   title "ML 5DS" + build tag right-aligned
+  56 ..  78   tab strip, 2 px yellow underline on the active tab
+  84          divider
+  96 .. 316   five rows at 44 px
+ 336          divider
+ 348 .. 406   note band (4 lines at 18 px)
+ 428          divider
+ 440          footer
+```
+
+The note band is anchored to the footer (`by + bh - 132`), not to the last row,
+so a three-row page and a five-row page both end flush.
+
+### 11.22.3 The version number
+
+`ML_BUILD_TAG_FULL` is now printed top-right on the menu.  Every hardware
+report in this project has needed "which binary is this" and the card was the
+only place to answer it; now a photograph of the screen answers it.
+
+### 11.22.4 The zebra bug: `if (lv)` was the whole thing
+
+The card from 2026-12-07 carried `OVL.TXT` with:
+
+```
+shouldrun_hit = 0x740    1856 passes through zebra_should_run()
+draw_call     = 0        draw_zebra_and_focus() never entered once
+```
+
+Between those two facts sits the tail of `livev_hipriority_task()`:
+
+```c
+BMP_LOCK(
+    if (lv)                        /* <-- this */
+        draw_zebra_and_focus(...);
+)
+```
+
+`lv` is `volatile int lv` in `propvalues.c`, and the **only** writer in the
+entire tree is
+
+```c
+PROP_HANDLER(PROP_LV_ACTION) { lv = !buf[0]; }
+```
+
+a handler that has to be delivered by Canon's property task.  On this body that
+delivery is not confirmed, and `OVL.TXT` read `lv = 0` while
+`zebra_should_run()` was returning true - which is a contradiction, because
+`zebra_should_run()` requires `liveview_display_idle()`, i.e. Canon's own
+LiveViewApp dialog being up.  The gate was asking a cached copy of a fact that
+can be read directly.
+
+**Why the histogram was the one thing that worked:** `draw_histogram_and_waveform()`
+gates on `liveview_display_idle()` and never on `lv`.  Every other overlay -
+zebra, focus peaking, false colour, spotmeter, electronic level - is gated on
+`lv`.  The symptom "只有直方图是正常的" is exactly the shape of a broken `lv`
+flag, and nothing else.
+
+**The fix.**  `ovl_lv_live()`:
+
+```c
+static int FAST ovl_lv_live(void)
+{
+    if (lv) { ovl_lv_gate++; return 1; }
+    ovl_lv_fallback++;
+    return liveview_display_idle();
+}
+```
+
+and the two draw sites (`draw_zebra_and_focus`, `draw_false_downsampled`) use it
+instead of a bare `lv`.  Where the loop already passed `zebra_should_run()`,
+`liveview_display_idle()` is true by construction, so this cannot open the gate
+anywhere it was closed for a real reason.
+
+**What was deliberately *not* done:** set `lv = 1`.  That would be worse than
+the bug.  `get_global_draw()` has
+
+```c
+if (lv && ZEBRAS_IN_LIVEVIEW)
+    return lv_disp_mode == 0 && !idle_globaldraw_disable && bmp_is_on() && ...
+if (!lv && ZEBRAS_IN_QUICKREVIEW)
+    return DISPLAY_IS_ON;
+return 0;
+```
+
+With `lv == 0` and `global_draw == 3` (both bits set), the second branch answers
+and `get_global_draw()` is true - which is why `zebra_should_run()` passed at
+all.  Forcing `lv = 1` would move the whole pipeline into the first branch,
+where `lv_disp_mode != 0` would turn Global Draw off entirely and take the
+histogram down with it.  The flag is wrong; the gate that depends on it is what
+gets fixed.
+
+### 11.22.5 The introspection that was added
+
+Six new counters, all plain increments on the draw path, read out both into
+`OVL.TXT` (as `g[52..57]`) and live on the 自省 page:
+
+| Counter | Meaning |
+|---|---|
+| `ovl_loop_iter` | `TASK_LOOP` passes, before any gate |
+| `ovl_reached_draw` | passes that reached the draw branch |
+| `ovl_lv_gate` | ...where `lv` was already non-zero |
+| `ovl_lv_fallback` | ...where `lv` was 0 and `liveview_display_idle()` stood in |
+| `ovl_mz_gate` | passes diverted into the magic-zoom branch |
+| `ovl_bvram_null` | `draw_zebra_and_focus()` found no `bmp_vram` |
+
+Reading them together answers the question without pulling the card:
+
+* `loop_iter` frozen → the task is not being scheduled at all.
+* `reached_draw` climbing, `draw_call` frozen → `ovl_lv_live()` returned 0, and
+  `lv_gate` / `lv_fallback` say which half answered.
+* `reached_draw` climbing, `draw_call` climbing, nothing on screen → the fault
+  is past the call, i.e. in `draw_zebras()` itself.
+
+### 11.22.6 Build result
+
+| Item | Value |
+|---|---|
+| `autoexec.bin` | **355808 B** (was 349856, +5952: 3904 font + 2048 menu code), XOR = 0 ✅ |
+| `build_id` | see the commit this file ships with |
+| strings | `ML 5DS 1.1.4 s93`, `拍摄`/`诊断`/`自省` present in `.text` |
+
+### 11.22.7 Verification checklist
+
+1. Boot → menu shows **three tabs**, 拍摄 / 诊断 / 自省, in Chinese.
+2. Top-right reads `ML 5DS 1.1.4 s93`.
+3. `SET` walks the rows **of the current page only**; the note line follows.
+4. `LEFT` / `RIGHT` switch pages; the yellow underline moves.
+5. 自省 page: `缺字` must read **0**.  If it does not, a label is missing a
+   glyph and the number is the bug report.
+6. In LiveView with 斑马纹 on: stripes appear.  **This is the point of the
+   step** - if they do not, read 自省 before pulling the card:
+   `绘制` frozen at 0 with `到达` climbing means the gate is still shut;
+   both frozen means the loop is not running.
+7. `对焦峰值` and `伪彩` on the same page should also start drawing.
+8. No Err 70 in LiveView, none on switching to movie mode.

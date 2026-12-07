@@ -205,6 +205,22 @@ volatile uint32_t ovl_draw_call;     /* draw_zebra_and_focus() calls */
 volatile uint32_t ovl_draw_pass;     /* ...that passed get_global_draw() */
 volatile uint32_t ovl_should_run_hit;/* ...where zebra_should_run() was true */
 
+/* Step 93: the gap between ovl_should_run_hit and ovl_draw_call.
+ *
+ * The 2026-12-07 card read shouldrun_hit = 0x740 with draw_call = 0.  1856
+ * passes through zebra_should_run() and not one entry into the draw function
+ * leaves exactly one stretch of code to blame: the tail of the hiprio loop
+ * between "the gate said yes" and "call draw_zebra_and_focus()".  These four
+ * counters split that stretch so the next run names the line instead of the
+ * region.  All of them are plain increments on the draw path - no Canon
+ * state, no allocation - so they cannot change what the pipeline does. */
+volatile uint32_t ovl_loop_iter;     /* TASK_LOOP passes, before any gate */
+volatile uint32_t ovl_reached_draw;  /* passes that reached the draw branch */
+volatile uint32_t ovl_lv_gate;       /* ...with lv != 0 (the upstream condition) */
+volatile uint32_t ovl_lv_fallback;   /* ...with lv == 0, liveview_display_idle() stood in */
+volatile uint32_t ovl_mz_gate;       /* passes diverted into the magic-zoom branch */
+volatile uint32_t ovl_bvram_null;    /* draw_zebra_and_focus() found no bmp_vram */
+
 #define ZEBRAS_IN_QUICKREVIEW (global_draw > 1)
 #define ZEBRAS_IN_LIVEVIEW (global_draw & 1)
 
@@ -1779,7 +1795,7 @@ draw_zebra_and_focus( int Z, int F )
     ovl_draw_pass++;
 
     uint8_t * const bvram = bmp_vram_real();
-    if (unlikely(!bvram)) return 0;
+    if (unlikely(!bvram)) { ovl_bvram_null++; return 0; }
     if (unlikely(!bvram_mirror)) return 0;
     
     #ifdef FEATURE_ZEBRA
@@ -4133,6 +4149,31 @@ void update_lv_fps() // to be called every 10 seconds
 }
 #endif
 
+/* Step 93: "is LiveView up", asked in a way that does not depend on a
+ * property notification.
+ *
+ * Every draw site in the hiprio loop is wrapped in `if (lv)`.  `lv` is a plain
+ * global in propvalues.c and the only thing that ever writes it is
+ * PROP_HANDLER(PROP_LV_ACTION) { lv = !buf[0]; } - a handler that has to be
+ * delivered by Canon's property task.  On this body that delivery is not
+ * confirmed, and OVL.TXT read lv = 0 while zebra_should_run() was returning
+ * true, which is a contradiction: zebra_should_run() requires
+ * liveview_display_idle(), i.e. Canon's own LiveViewApp dialog is up.  So the
+ * gate is asking a cached copy of a fact we can read directly.
+ *
+ * liveview_display_idle() is that direct read.  Where the loop already passed
+ * zebra_should_run() it is true by construction, so widening the gate to
+ * "either source says LV is up" cannot open it anywhere it was closed for a
+ * real reason - it only stops the overlay column depending on a handler that
+ * may never fire.  The two counters say which source answered, so the next
+ * hardware run still reports the truth about `lv`. */
+static int FAST ovl_lv_live(void)
+{
+    if (lv) { ovl_lv_gate++; return 1; }
+    ovl_lv_fallback++;
+    return liveview_display_idle();
+}
+
 // Items which need a high FPS
 // Magic Zoom, Focus Peaking, zebra*, spotmeter*, false color*
 // * = not really high FPS, but still fluent
@@ -4152,6 +4193,7 @@ livev_hipriority_task( void* unused )
     TASK_LOOP
     {
         ovl_hiprio_beat++;
+        ovl_loop_iter++;
         //~ vsync(&YUV422_LV_BUFFER_DISPLAY_ADDR);
         fps_ticks++;
 
@@ -4245,6 +4287,7 @@ livev_hipriority_task( void* unused )
         #ifdef FEATURE_MAGIC_ZOOM
         if (mz)
         {
+            ovl_mz_gate++;
             //~ msleep(k % 50 == 0 ? MIN_MSLEEP : 10);
             if (zoom_overlay_dirty) BMP_LOCK( clrscr_mirror(); )
             draw_zoom_overlay(zoom_overlay_dirty);
@@ -4272,13 +4315,19 @@ livev_hipriority_task( void* unused )
             if (falsecolor_draw)
             {
                 if (k % 4 == 0)
-                    BMP_LOCK( if (lv) draw_false_downsampled(); )
+                    BMP_LOCK( if (ovl_lv_live()) draw_false_downsampled(); )
             }
             else
             #endif
             {
+                /* Step 93: ovl_lv_live() instead of a bare `lv`.  See the
+                 * comment on that function: the loop has already passed
+                 * zebra_should_run(), so LiveView is up by construction and
+                 * the bare flag was the one thing between this line and a
+                 * draw call that OVL.TXT showed never happened. */
+                ovl_reached_draw++;
                 BMP_LOCK(
-                    if (lv)
+                    if (ovl_lv_live())
                         draw_zebra_and_focus(
                             k % ((focus_peaking ? 5 : 3) * (RECORDING ? 5 : 1)) == 0, /* should redraw zebras? */
                             k % 2 == 1  /* should redraw focus peaking? */
@@ -4899,6 +4948,18 @@ void bringup_overlay_gates(uint32_t *g)
         g[50] = histogram.hist[HIST_WIDTH - 1];
         g[51] = (uint32_t) peak;
     }
+
+    /* Step 93: the tail of the hiprio loop.  g[20] (draw_call) staying at zero
+     * while g[22] (shouldrun_hit) climbs is the exact symptom this port has
+     * been staring at; g[52..57] say where in between it stops.  reached_draw
+     * climbing with draw_call frozen means ovl_lv_live() returned 0, and
+     * lv_gate / lv_fallback say which half of it answered. */
+    g[52] = ovl_loop_iter;
+    g[53] = ovl_reached_draw;
+    g[54] = ovl_lv_gate;
+    g[55] = ovl_lv_fallback;
+    g[56] = ovl_mz_gate;
+    g[57] = ovl_bvram_null;
 }
 
 /* Step 74: RAM-only dirty handshake.  The GUI hook must never touch the card
