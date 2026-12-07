@@ -93,6 +93,11 @@ STRINGS = [
     # number, so no unit characters are needed here.
     "上限", "下限", "峰值颜色", "阈值", "伪彩板",
     "波形", "点测光", "保存", "测速",
+    # page 5 - the tools panel (step 98).  Two switches whose value column is
+    # 开/关, and two buttons.  The intervalometer is NOT here: see the long
+    # comment above BTL_SELFTEST in init.c - "Release" is missing from the 5DS
+    # stub table, so nothing on this body can fire the shutter yet.
+    "工具", "叠加自检", "录制指示", "清屏", "截图",
 ]
 
 

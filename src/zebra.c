@@ -4327,6 +4327,225 @@ static int FAST ovl_lv_live(void)
     return liveview_display_idle();
 }
 
+/* =====================================================================
+ * STEP 98 - two things the panel can draw, and one of them answers the only
+ * question step 97 could not.
+ *
+ * 叠加自检 (overlay self-test) paints a fixed 200x120 block, white border, red
+ * fill, yellow diagonal, straight into the indexed surface through the same
+ * bmp_* primitives the menu already uses.  It reads no sensor, evaluates no
+ * threshold, and depends on no Canon state beyond "LiveView is up".  If the
+ * block appears, the overlay pipeline is sound and every missing feature is a
+ * gate inside its own draw function.  If it does not, nothing else in this
+ * file can show either, and the next step is geometry - not another switch.
+ *
+ * Both buffers have to be written.  draw_zebras() paints `BP = MP = color`
+ * and little_cleanup() restores every pixel where BP differs from MP, so a
+ * self-test that wrote only the visible buffer would be erased by the next
+ * zebra pass - which is exactly the "it drew and then it vanished" symptom
+ * this port kept reporting.
+ *
+ * 录制指示 (REC indicator) is the one overlay a photographer wants in every
+ * frame of a take: a red dot and the elapsed time, top left.  It reads
+ * __recording, which ML already maintains from Canon's property handler, so it
+ * costs one branch and no property write.
+ * ===================================================================== */
+
+static int ovl_selftest = 1;    /* on at boot, see bringup_draw_selftest() */
+static int ovl_rec_indicator = 1;
+static volatile uint32_t ovl_selftest_frames;
+static int ovl_selftest_armed_at;   /* seconds clock when it was switched on */
+
+/* How long the boot-time self-test stays up.  Long enough to power the body
+ * on, get into LiveView and look; short enough that it is gone before anyone
+ * starts composing a shot.  The panel can arm it again at any time. */
+#define OVL_SELFTEST_SECONDS 30
+
+void bringup_selftest_set(int v);
+
+#define OVL_ST_X 60
+#define OVL_ST_Y 60
+#define OVL_ST_W 200
+#define OVL_ST_H 120
+
+/* Copy a rectangle from the visible indexed surface into the mirror, so
+ * little_cleanup() treats it as ours and does not restore Canon's pixels on
+ * the next zebra pass.  Used for anything drawn through bmp_fill/bmp_printf,
+ * which only know about the visible buffer. */
+static void ovl_sync_mirror(int x, int y, int w, int h)
+{
+    uint8_t * const b = bmp_vram_overlay();
+    if (!b || !bvram_mirror) return;
+
+    if (x < BMP_W_MINUS) x = BMP_W_MINUS;
+    if (y < BMP_H_MINUS) y = BMP_H_MINUS;
+    if (x + w > BMP_W_PLUS) w = BMP_W_PLUS - x;
+    if (y + h > BMP_H_PLUS) h = BMP_H_PLUS - y;
+    if (w <= 0 || h <= 0) return;
+
+    for (int r = y; r < y + h; r++)
+    {
+        uint8_t *bp = b + BM(x, r);
+        uint8_t *mp = bvram_mirror + BM(x, r);
+        for (int c = 0; c < w; c++) mp[c] = bp[c];
+    }
+}
+
+/* Paint a rectangle into both buffers at once.  bmp_fill() cannot be used for
+ * this: it clamps a pixel short of the right and bottom edges, and on a test
+ * pattern a missing edge reads as a rendering fault rather than as a bug in
+ * the test. */
+static void ovl_paint_both(int x, int y, int w, int h, uint8_t color)
+{
+    uint8_t * const b = bmp_vram_overlay();
+    if (!b || !bvram_mirror) return;
+
+    if (x < BMP_W_MINUS) x = BMP_W_MINUS;
+    if (y < BMP_H_MINUS) y = BMP_H_MINUS;
+    if (x + w > BMP_W_PLUS) w = BMP_W_PLUS - x;
+    if (y + h > BMP_H_PLUS) h = BMP_H_PLUS - y;
+    if (w <= 0 || h <= 0) return;
+
+    for (int r = y; r < y + h; r++)
+    {
+        uint8_t *bp = b + BM(x, r);
+        uint8_t *mp = bvram_mirror + BM(x, r);
+        for (int c = 0; c < w; c++) { bp[c] = color; mp[c] = color; }
+    }
+    ml_refresh_display_needed = 1;
+}
+
+void bringup_draw_selftest(void)
+{
+    static uint32_t tick;
+
+    if (!ovl_selftest) return;
+    if (!bmp_vram_overlay() || !bvram_mirror) return;
+
+    /* Armed at boot by the initialiser above; arm on first draw instead so the
+     * 30 s starts when the overlay path starts running, not when the firmware
+     * loaded.  get_seconds_clock() can legitimately be 0 in the first second,
+     * so store 1 in that case - the comparison is a difference, not an
+     * absolute. */
+    if (!ovl_selftest_armed_at)
+    {
+        int now = get_seconds_clock();
+        ovl_selftest_armed_at = now ? now : 1;
+    }
+
+    /* The boot-time run expires on its own.  That is the point of defaulting it
+     * on: the tester powers the body up, enters LiveView, and either sees the
+     * block or does not - no menu navigation, no card pull.  Thirty seconds
+     * later it is out of the way, and the panel can arm it again. */
+    if (ovl_selftest_armed_at && get_seconds_clock() - ovl_selftest_armed_at > OVL_SELFTEST_SECONDS)
+    {
+        bringup_selftest_set(0);
+        return;
+    }
+
+    /* Repaint at about 12 Hz rather than on every hiprio pass.  The block is
+     * written into the mirror as well, so little_cleanup() leaves it alone -
+     * there is nothing to defend against at 100 Hz, and 24000 bytes per frame
+     * is CPU the histogram task can use instead. */
+    if (tick++ & 7) return;
+
+    ovl_paint_both(OVL_ST_X, OVL_ST_Y, OVL_ST_W, OVL_ST_H, COLOR_RED);
+
+    /* 2 px white border, so the block has an edge that is unmistakable even
+     * against a bright subject. */
+    ovl_paint_both(OVL_ST_X, OVL_ST_Y, OVL_ST_W, 2, COLOR_WHITE);
+    ovl_paint_both(OVL_ST_X, OVL_ST_Y + OVL_ST_H - 2, OVL_ST_W, 2, COLOR_WHITE);
+    ovl_paint_both(OVL_ST_X, OVL_ST_Y, 2, OVL_ST_H, COLOR_WHITE);
+    ovl_paint_both(OVL_ST_X + OVL_ST_W - 2, OVL_ST_Y, 2, OVL_ST_H, COLOR_WHITE);
+
+    /* Diagonal, two pixels wide per row - thin enough to show upscaling. */
+    for (int i = 0; i < OVL_ST_H; i++)
+        ovl_paint_both(OVL_ST_X + i, OVL_ST_Y + i, 2, 1, COLOR_YELLOW);
+
+    ovl_selftest_frames++;
+    ml_refresh_display_needed = 1;
+}
+
+void bringup_selftest_set(int v)
+{
+    int next = v ? 1 : 0;
+    if (next == ovl_selftest) return;
+    ovl_selftest = next;
+
+    if (next)
+    {
+        ovl_selftest_armed_at = get_seconds_clock();
+    }
+    else
+    {
+        /* Turning it off has to take the pixels back, or the block stays on
+         * the LCD until Canon repaints the whole frame. */
+        ovl_selftest_armed_at = 0;
+        ovl_paint_both(OVL_ST_X, OVL_ST_Y, OVL_ST_W, OVL_ST_H, COLOR_EMPTY);
+    }
+
+    ml_refresh_display_needed = 1;
+}
+
+int bringup_selftest_get(void) { return ovl_selftest; }
+uint32_t bringup_selftest_frames(void) { return ovl_selftest_frames; }
+
+void bringup_rec_set(int v) { ovl_rec_indicator = v ? 1 : 0; }
+int  bringup_rec_get(void)  { return ovl_rec_indicator; }
+
+static int rec_was_on;
+static int rec_started_at;
+static int rec_drawn_sec = -1;
+
+void bringup_draw_rec(void)
+{
+    static uint32_t tick;
+    int on = !NOT_RECORDING;
+
+    if (on && !rec_was_on) { rec_started_at = get_seconds_clock(); rec_drawn_sec = -1; }
+    rec_was_on = on;
+
+    if (!ovl_rec_indicator || !on) return;
+    if (!bmp_vram_overlay() || !bvram_mirror) return;
+
+    int secs = get_seconds_clock() - rec_started_at;
+    if (secs < 0) secs = 0;
+
+    /* Once a second for the number, plus a slow repaint in case Canon painted
+     * over the badge - the same reasoning as the self-test above. */
+    if (secs == rec_drawn_sec && (tick++ & 63)) return;
+    rec_drawn_sec = secs;
+
+    /* A dark plate first: a white sky is the normal background for a movie
+     * take and white text on white is not an indicator. */
+    bmp_fill(COLOR_BLACK, 40, 34, 132, 28);
+    bmp_fill(COLOR_RED,   46, 40, 14, 14);
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK), 68, 40, "%02d:%02d",
+               secs / 60, secs % 60);
+
+    ovl_sync_mirror(40, 34, 132, 28);
+    ml_refresh_display_needed = 1;
+}
+
+/* 清屏: drop everything ML has painted on the OSD layer and let it be drawn
+ * again from scratch.  redraw() is fake_simple_button(MLEV_REDRAW) - ML's own
+ * "wipe and repaint" path, already used by the hiprio task when LiveView
+ * genuinely ends - so this is the same operation the firmware performs on its
+ * own, just on demand.  It is the recovery gesture for a stuck overlay: if a
+ * zebra stripe or a peaking pixel is left behind with nothing to erase it,
+ * this is the one button that is guaranteed to clear it. */
+void bringup_clear_overlays(void)
+{
+    /* The self-test writes into the mirror, so clearing the screen is not
+     * enough - the next repaint would put the block straight back. */
+    if (ovl_selftest) bringup_selftest_set(0);
+
+    rec_drawn_sec = -1;
+
+    redraw();
+    ml_refresh_display_needed = 1;
+}
+
 // Items which need a high FPS
 // Magic Zoom, Focus Peaking, zebra*, spotmeter*, false color*
 // * = not really high FPS, but still fluent
@@ -4540,6 +4759,16 @@ livev_hipriority_task( void* unused )
                 )
             }
         }
+
+        /* Step 98: the self-test and the REC badge are drawn here, outside the
+         * false-colour / zebra either-or and outside every threshold gate, so
+         * that neither of them can be switched off by a condition belonging to
+         * something else.  That is the whole point of the self-test. */
+        if (ovl_selftest)
+            BMP_LOCK( if (ovl_lv_live()) bringup_draw_selftest(); )
+
+        if (ovl_rec_indicator)
+            BMP_LOCK( if (ovl_lv_live()) bringup_draw_rec(); )
 
         #ifdef FEATURE_SPOTMETER
         // update spotmeter every second, not more often than that

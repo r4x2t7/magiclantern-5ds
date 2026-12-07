@@ -277,6 +277,18 @@ extern volatile int sd_bench_state;
 extern volatile int sd_bench_wr_x10;
 extern volatile int sd_bench_rd_x10;
 
+/* Step 98: the 工具 page's table (init.c) and the two draw self-tests
+ * (zebra.c).  Same contract as the 功能 table above - a count, a label, a value
+ * string, "step this one" - so one renderer can draw both pages. */
+extern int bringup_tool_count(void);
+extern const char * bringup_tool_label(int i);
+extern void bringup_tool_value(int i, char * out, int outsz);
+extern int bringup_tool_step(int i, int dir);
+extern int bringup_tool_action(int i);
+extern int bringup_free_space_mb(void);
+extern uint32_t bringup_selftest_frames(void);
+extern volatile int shot_state;
+
 // XimrExe is used to trigger refreshing the OSD after the RGBA buffer
 // has been updated.  Should probably take a XimrContext *,
 // but this struct is not yet determined for 200D
@@ -1708,8 +1720,8 @@ static int mp_by(void) { return mp_sy - 30; }
 #define MP_TEXT_DY      ((MP_ROW_H - ML_CN_CELL) / 2)
 #define ML_CN_ASCII_DY  ((ML_CN_CELL - 13) / 2)
 
-#define MP_TABS 4
-static const char *mp_tab_name[MP_TABS] = { "拍摄", "诊断", "自省", "功能" };
+#define MP_TABS 5
+static const char *mp_tab_name[MP_TABS] = { "拍摄", "诊断", "自省", "功能", "工具" };
 
 #define MP_ROWS_MAX 5
 
@@ -1729,8 +1741,9 @@ static const char *mp_row_name[MP_TABS][MP_ROWS_MAX] =
 
 /* Step 97: the fourth page has no fixed rows either - its length is the
  * control table's (thirteen) - so it carries 0 here and mp_draw() routes it
- * to mp_draw_controls() instead of the fixed row loop. */
-static const int mp_row_count[MP_TABS] = { 5, 4, 5, 0 };
+ * to mp_draw_list() instead of the fixed row loop.  Step 98's 工具 page is the
+ * same shape: five rows, also owned by a table in another translation unit. */
+static const int mp_row_count[MP_TABS] = { 5, 4, 5, 0, 0 };
 
 /* Notes may mix CJK and ASCII; ml_cn_draw() falls back to FONT_SMALL for the
  * ASCII runs, which is the only place the two fonts have to agree on a
@@ -1864,9 +1877,10 @@ static int mp_sel;
 static int mp_sel_max(void)
 {
     /* Step 97: the 功能 page's length is the control table's, which lives in
-     * zebra.c next to the variables it edits. */
-    extern int bringup_ctl_count(void);
+     * zebra.c next to the variables it edits.  Step 98 adds a second table for
+     * the 工具 page, in init.c next to the parked task. */
     if (mp_tab == 3) return bringup_ctl_count();
+    if (mp_tab == 4) return bringup_tool_count();
 
     int n = mp_row_count[mp_tab];
     return n > 0 ? n : 1;
@@ -1999,10 +2013,35 @@ static void mp_text(int x, int y, const char * s, int color)
 #define MP_CTL_ROWS 5
 static int mp_ctl_scroll;
 
-static void mp_draw_controls(int bx, int by, int bw)
+/* Step 98: two pages, one renderer.  which == 0 is 功能 (bringup_ctl_*, the
+ * overlay switches in zebra.c), which == 1 is 工具 (bringup_tool_*, the
+ * intervalometer and the two self-tests).  A second copy of the renderer with
+ * two names changed is how two pages drift apart. */
+static int ctl_count(int which)
+{
+    return which ? bringup_tool_count() : bringup_ctl_count();
+}
+
+static const char * ctl_label(int which, int i)
+{
+    return which ? bringup_tool_label(i) : bringup_ctl_label(i);
+}
+
+static void ctl_value(int which, int i, char * out, int n)
+{
+    if (which) bringup_tool_value(i, out, n);
+    else       bringup_ctl_value(i, out, n);
+}
+
+static int ctl_step(int which, int i, int dir)
+{
+    return which ? bringup_tool_step(i, dir) : bringup_ctl_step_value(i, dir);
+}
+
+static void mp_draw_list(int which, int bx, int by, int bw)
 {
     int row0 = by + MP_ROW0;
-    int n    = bringup_ctl_count();
+    int n    = ctl_count(which);
     int sel  = mp_sel;
 
     if (sel >= n) sel = n - 1;
@@ -2027,12 +2066,12 @@ static void mp_draw_controls(int bx, int by, int bw)
             bmp_draw_rect(COLOR_YELLOW, bx + 12, ry + MP_TEXT_DY - 2, 3, ML_CN_CELL + 4);
         }
 
-        ml_cn_draw(bx + 30, ry + MP_TEXT_DY, bringup_ctl_label(idx),
+        ml_cn_draw(bx + 30, ry + MP_TEXT_DY, ctl_label(which, idx),
                    is_sel ? COLOR_WHITE : COLOR_GRAY(50));
 
         {
             char val[40];
-            bringup_ctl_value(idx, val, sizeof(val));
+            ctl_value(which, idx, val, sizeof(val));
             if (val[0])
             {
                 int color = is_sel ? COLOR_YELLOW : COLOR_GRAY(45);
@@ -2047,22 +2086,45 @@ static void mp_draw_controls(int bx, int by, int bw)
 
     /* Note band: the two numbers that say whether the pipeline is actually
      * painting, then the card benchmark.  Both are the things a card dump used
-     * to be pulled for, now readable while pointing the camera. */
+     * to be pulled for, now readable while pointing the camera.
+     *
+     * Step 98: the 工具 page shows the other half of the same idea - what the
+     * body knows about itself (battery, free space) and what the intervalometer
+     * is doing.  All four are plain struct reads; none of them opens a card. */
     {
         int note_y = by + mp_h - 132;
         bmp_fill(COLOR_GRAY(12), bx, note_y - 12, bw, 1);
 
-        bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
-                   "zebra words %u   buf %x   mirror %x",
-                   (unsigned) ovl_zebra_words, (unsigned) ovl_zebra_buf,
-                   (unsigned)(uintptr_t) get_bvram_mirror());
+        if (which == 0)
+        {
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
+                       "zebra words %u   buf %x   mirror %x",
+                       (unsigned) ovl_zebra_words, (unsigned) ovl_zebra_buf,
+                       (unsigned)(uintptr_t) get_bvram_mirror());
 
-        bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 18,
-                   "sd  write %d.%d MB/s   read %d.%d MB/s   %s",
-                   sd_bench_wr_x10 / 10, sd_bench_wr_x10 % 10,
-                   sd_bench_rd_x10 / 10, sd_bench_rd_x10 % 10,
-                   sd_bench_state == 1 ? "running" :
-                   sd_bench_state == 2 ? "done" : "not run");
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 18,
+                       "sd  write %d.%d MB/s   read %d.%d MB/s   %s",
+                       sd_bench_wr_x10 / 10, sd_bench_wr_x10 % 10,
+                       sd_bench_rd_x10 / 10, sd_bench_rd_x10 % 10,
+                       sd_bench_state == 1 ? "running" :
+                       sd_bench_state == 2 ? "done" : "not run");
+        }
+        else
+        {
+            int fsp  = bringup_free_space_mb();
+
+            if (fsp >= 0)
+                bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
+                           "card free %d.%d GB", fsp / 1024, (fsp % 1024) * 10 / 1024);
+            else
+                bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
+                           "card free --");
+
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 18,
+                       "selftest %u frames   last shot %s",
+                       (unsigned) bringup_selftest_frames(),
+                       shot_state == 1 ? "done" : shot_state == -1 ? "fail" : "none");
+        }
     }
 }
 
@@ -2120,10 +2182,11 @@ static void mp_draw(void)
 
     /* Step 97: the 功能 page is a control panel, not five fixed rows - it
      * renders its own rows and its own note band, so it leaves here and
-     * rejoins at the footer. */
-    if (mp_tab == 3)
+     * rejoins at the footer.  Step 98's 工具 page does the same through the
+     * same renderer. */
+    if (mp_tab >= 3)
     {
-        mp_draw_controls(bx, by, bw);
+        mp_draw_list(mp_tab - 3, bx, by, bw);
         goto footer;
     }
 
@@ -2224,9 +2287,7 @@ static void mp_draw(void)
 footer:
     int foot_y = by + bh - 40;
     bmp_fill(COLOR_GRAY(12), bx, foot_y - 12, bw, 1);
-    if (mp_tab == 3)
-        /* ASCII on purpose: the hint sits next to a numeric value column and
-         * the navigator keys have no Chinese names on the camera anyway. */
+    if (mp_tab >= 3)
         bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(40), COLOR_BG), bx + 26, foot_y,
                    "UP/DOWN value   SET next   INFO run/toggle");
     else
@@ -2425,12 +2486,18 @@ int bringup_menu_demo_key(unsigned int key)
          * BGMT_PRESS_DOWN 0x3d from platform/5DS.114/gui.h); in gui_state IDLE
          * they are plain navigation, and while this menu is up Canon must not
          * see them.  On the other three pages they still fall through, so
-         * nothing about Canon's LV navigation changes. */
-        if (mp_tab == 3 && (key == 0x36 || key == 0x3d))
+         * nothing about Canon's LV navigation changes.
+         *
+         * Step 98: the 工具 page uses the same keys, through the same
+         * wrappers, so "UP changes the number under the cursor" is one rule
+         * on both pages. */
+        if (mp_tab >= 3 && (key == 0x36 || key == 0x3d))
         {
-            if (mp_sel >= bringup_ctl_count()) mp_sel = bringup_ctl_count() - 1;
-            if (mp_sel < 0) mp_sel = 0;
-            bringup_ctl_step_value(mp_sel, key == 0x36 ? -1 : 1);
+            int which = mp_tab - 3;
+            int n = ctl_count(which);
+            if (mp_sel >= n) mp_sel = n - 1;
+            if (mp_sel < 0)  mp_sel = 0;
+            ctl_step(which, mp_sel, key == 0x36 ? -1 : 1);
             mp_draw();
             return 1;
         }
@@ -2447,8 +2514,12 @@ int bringup_menu_demo_key(unsigned int key)
             /* Step 97: the 功能 page has thirteen rows behind a five-row
              * window; coming back to it should start at the top. */
             mp_ctl_scroll = 0;
-            if (mp_tab == 3 && mp_sel >= bringup_ctl_count())
-                mp_sel = bringup_ctl_count() - 1;
+            if (mp_tab >= 3)
+            {
+                int n = ctl_count(mp_tab - 3);
+                if (mp_sel >= n) mp_sel = n - 1;
+                if (mp_sel < 0)  mp_sel = 0;
+            }
             mp_draw();
             return 1;
         }
@@ -2469,15 +2540,21 @@ int bringup_menu_demo_key(unsigned int key)
              * if-chain - the row numbers would collide. */
             extern int bringup_config_dirty;
 
-            if (mp_tab == 3)
+            if (mp_tab >= 3)
             {
                 /* Step 97: step the selected control.  For a value that is an
                  * increment (wrapping), for 保存 it is the config handshake
                  * and for 测速 it is a request the parked task picks up - no
-                 * key press ever touches the card. */
-                if (mp_sel >= bringup_ctl_count()) mp_sel = bringup_ctl_count() - 1;
-                if (mp_sel < 0) mp_sel = 0;
-                bringup_ctl_step_value(mp_sel, 1);
+                 * key press ever touches the card.
+                 *
+                 * Step 98: the 工具 page's first row is the intervalometer's
+                 * start/stop button, which is the same "step by one" gesture
+                 * from the user's side. */
+                int which = mp_tab - 3;
+                int n = ctl_count(which);
+                if (mp_sel >= n) mp_sel = n - 1;
+                if (mp_sel < 0)  mp_sel = 0;
+                ctl_step(which, mp_sel, 1);
                 mp_draw();
                 return 1;
             }

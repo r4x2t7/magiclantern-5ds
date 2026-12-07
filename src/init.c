@@ -1099,6 +1099,221 @@ static void sd_bench_run(void)
     sd_bench_state = 2;
 }
 
+/* =====================================================================
+ * STEP 98 - 截图: write the indexed OSD surface to a BMP on the card.
+ *
+ * This is the one piece of evidence the port has never been able to produce.
+ * OVL.TXT says whether the draw function ran and how many pixels it painted;
+ * it cannot say *where* those pixels are.  A 720x480 dump of the very buffer
+ * refresh_yuv_from_rgb() reads answers that, and it costs one file.
+ *
+ * Written by hand rather than through take_screenshot(): that one converts to
+ * 24-bit RGB through a 1 MB malloc, and malloc of that size is exactly what
+ * fails on this body (the BMP mirror had to fall back to _AllocateMemory).  A
+ * row-at-a-time writer needs 2160 bytes of stack and no allocator at all, so
+ * it either works or fails on FIO_CreateFile - never on memory.
+ *
+ * The pixels are palette indices, not colours.  Grey = index * 4, which is not
+ * the on-screen colour but is enough to see structure: zebra stripes, the
+ * self-test block and the menu all appear at their own distinct levels, and
+ * "the buffer is empty" is unambiguous at a glance.
+ *
+ * Like the SD benchmark, the file I/O runs in the parked task, never in the
+ * key handler.
+ * ===================================================================== */
+
+volatile int shot_request;   /* 1 = write one on the next parked-task tick */
+volatile int shot_state;     /* 0 idle, 1 done, -1 failed                 */
+
+#define SHOT_FILE "ML/DATA/VRAM.BMP"
+
+static void shot_put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v      );
+    p[1] = (uint8_t)(v >>  8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void shot_run(void)
+{
+    uint8_t * const b = bmp_vram_overlay();
+    if (!b) { shot_state = -1; return; }
+
+    const int W = 720;
+    const int H = 480;
+    const int row_bytes = W * 3;            /* 2160, already a multiple of 4 */
+    static uint8_t row[720 * 3];
+
+    FILE *f = FIO_CreateFile(SHOT_FILE);
+    if (!f) { shot_state = -1; return; }
+
+    uint8_t hdr[54];
+    for (int i = 0; i < 54; i++) hdr[i] = 0;
+    hdr[0] = 'B'; hdr[1] = 'M';
+    shot_put32(hdr +  2, 54 + row_bytes * H);   /* file size      */
+    shot_put32(hdr + 10, 54);                   /* pixel offset   */
+    shot_put32(hdr + 14, 40);                   /* header size    */
+    shot_put32(hdr + 18, W);
+    shot_put32(hdr + 22, H);
+    hdr[26] = 1;                                /* planes         */
+    hdr[28] = 24;                               /* bits per pixel */
+    shot_put32(hdr + 34, row_bytes * H);        /* image size     */
+    FIO_WriteFile(f, hdr, 54);
+
+    /* BMP stores bottom row first.  bmp_vram_overlay() already has the HDMI
+     * offset folded in, so BM(0,y) is (y - BMP_H_MINUS) * BMPPITCH. */
+    for (int y = H - 1; y >= 0; y--)
+    {
+        const uint8_t *src = b + (y - BMP_H_MINUS) * BMPPITCH + (-BMP_W_MINUS);
+        for (int x = 0; x < W; x++)
+        {
+            uint8_t v = (uint8_t)(src[x] * 4);
+            row[x * 3 + 0] = v;
+            row[x * 3 + 1] = v;
+            row[x * 3 + 2] = v;
+        }
+        FIO_WriteFile(f, row, row_bytes);
+    }
+
+    FIO_CloseFile(f);
+    shot_state = 1;
+}
+
+/* =====================================================================
+ * STEP 98 - the 工具 page's table.
+ *
+ * The 功能 page is a column of switches for the overlay column: everything on
+ * it is read by a draw path that already runs.  This page is the other half of
+ * "多做点功能" - the tools that answer "is any of this reaching the screen, and
+ * how do I get the evidence off the camera".
+ *
+ * WHY THERE IS NO INTERVALOMETER HERE
+ * -----------------------------------
+ * The obvious feature for this page was 间隔拍摄, and shoot.c still carries a
+ * complete intervalometer: state machine in shoot_task(), trigger logic in
+ * intervalometer_check_trigger(), shutter through take_a_pic().  Two facts
+ * make it unusable on this body right now, and both were found while wiring it
+ * up rather than after a crash:
+ *
+ * 1. shoot_task is not in the keep[] list below, so it is never created.  Its
+ *    first act is CreateRecursiveLock(shoot_task_rlock), and take_a_pic()
+ *    acquires that lock - so with the task absent, the lock is NULL and the
+ *    first shot dereferences it.
+ *
+ * 2. Even bypassing take_a_pic() and calling lens_take_picture() directly does
+ *    not help: the shutter is fired by call("Release"), and "Release" does not
+ *    exist in platform/5DS.114/stubs.S.  call() is a runtime name lookup, so
+ *    the build links happily and the jump target is zero at run time.
+ *
+ * Both are fixable - locate Release in ROM1.BIN the way the FIO entries were
+ * located, then add shoot_task to keep[] - but each is a boot-level change
+ * that can produce exactly the Err 70 this port has already spent twenty steps
+ * on.  Shipping a button that jumps to address zero, on a night when the
+ * tester is asleep and cannot recover the body, is not a trade worth making.
+ * So the page ships what is provably safe, and the notes record the two
+ * blockers for the next session.
+ * ===================================================================== */
+
+enum
+{
+    BTL_SELFTEST = 0,   /* the 200x120 block that proves the path works  */
+    BTL_REC,            /* red dot and elapsed time while recording      */
+    BTL_CLEAR,          /* wipe the OSD layer and let it be repainted    */
+    BTL_SHOT,           /* write the indexed surface to a BMP on the card */
+    BTL_COUNT
+};
+
+extern int  bringup_selftest_get(void);
+extern void bringup_selftest_set(int v);
+extern uint32_t bringup_selftest_frames(void);
+extern int  bringup_rec_get(void);
+extern void bringup_rec_set(int v);
+extern void bringup_clear_overlays(void);
+
+int bringup_tool_count(void) { return BTL_COUNT; }
+
+const char * bringup_tool_label(int i)
+{
+    static const char *n[BTL_COUNT] =
+    {
+        "叠加自检", "录制指示", "清屏", "截图"
+    };
+    return (i >= 0 && i < BTL_COUNT) ? n[i] : "";
+}
+
+/* Rows 3 and 4 are buttons, not values. */
+int bringup_tool_action(int i) { return i == BTL_CLEAR || i == BTL_SHOT; }
+
+void bringup_tool_value(int i, char *out, int outsz)
+{
+    if (!out || outsz <= 0) return;
+    out[0] = 0;
+
+    switch (i)
+    {
+        case BTL_SELFTEST: snprintf(out, outsz, "%s", bringup_selftest_get() ? "开" : "关"); break;
+        case BTL_REC:      snprintf(out, outsz, "%s", bringup_rec_get() ? "开" : "关"); break;
+
+        case BTL_CLEAR:    snprintf(out, outsz, "%s", ""); break;
+
+        case BTL_SHOT:
+            snprintf(out, outsz, "%s",
+                     shot_state == 1  ? "done" :
+                     shot_state == -1 ? "fail" : "idle");
+            break;
+
+        default: break;
+    }
+}
+
+int bringup_tool_step(int i, int dir)
+{
+    extern int bringup_config_dirty;
+
+    switch (i)
+    {
+        case BTL_SELFTEST:
+            /* Deliberately not saved: a diagnostic that survives a reboot is a
+             * diagnostic somebody forgets is on and then blames the firmware
+             * for a red rectangle. */
+            bringup_selftest_set(!bringup_selftest_get());
+            return 1;
+
+        case BTL_REC:
+            bringup_rec_set(!bringup_rec_get());
+            bringup_config_dirty = 1;
+            return 1;
+
+        case BTL_CLEAR:
+            bringup_clear_overlays();
+            return 1;
+
+        case BTL_SHOT:
+            /* The write itself happens in the parked task - a key handler that
+             * opened a 345 KB file would be doing exactly what
+             * CONFIG_BRINGUP_NO_CARD_EARLY exists to prevent. */
+            shot_request = 1;
+            return 1;
+
+        default:
+            return 0;
+    }
+}
+
+/* Free space in MB, or -1 when ML never filled in the card table.  Read from
+ * struct card_info, which the FIO layer owns; nothing here opens the card. */
+int bringup_free_space_mb(void)
+{
+    extern struct card_info * get_shooting_card(void);
+    extern int get_free_space_32k(const struct card_info * card);
+
+    struct card_info * c = get_shooting_card();
+    if (!c || c->free_space_raw <= 0) return -1;
+
+    return get_free_space_32k(c) * 32 / 1024;
+}
+
 /* Bring-up A/B helper: which ML tasks are allowed to exist right now.
  * Temporary - the goal is to confirm or rule out task-table exhaustion. */
 static int ml_task_wanted(const char *name)
@@ -1486,13 +1701,20 @@ static void my_big_init_task()
          * task, never in the GUI hook. */
         for (int w = 0; w < 10; w++)
         {
-            if (sd_bench_request) break;
+            if (sd_bench_request || shot_request) break;
             msleep(500);
         }
         if (sd_bench_request)
         {
             sd_bench_request = 0;
             sd_bench_run();
+        }
+        /* Step 98: same contract for 截图 - the flag is set from the panel and
+         * the file is written here. */
+        if (shot_request)
+        {
+            shot_request = 0;
+            shot_run();
         }
         /* Step 49: the GUI event sniffer in gui.c only starts logging once the
          * body has settled, so boot-time GUI traffic does not use up its
