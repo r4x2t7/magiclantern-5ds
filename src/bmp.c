@@ -30,6 +30,10 @@
 #include "compositor.h"
 #include <stdarg.h>
 #include "propvalues.h"
+/* Step 96: the 功能 tab walks the real ML menu tree.  menu.h is data only -
+ * struct menu / struct menu_entry descriptors - so including it here does not
+ * pull any drawing code into this file. */
+#include "menu.h"
 #include "zebra.h"
 /* Step 64: the menu's open guard is expressed in Canon's own terms -
  * gui_state == GUISTATE_IDLE - exactly like src/menu.c does it. */
@@ -1663,8 +1667,8 @@ static int mp_by(void) { return mp_sy - 30; }
 #define MP_TEXT_DY      ((MP_ROW_H - ML_CN_CELL) / 2)
 #define ML_CN_ASCII_DY  ((ML_CN_CELL - 13) / 2)
 
-#define MP_TABS 3
-static const char *mp_tab_name[MP_TABS] = { "拍摄", "诊断", "自省" };
+#define MP_TABS 4
+static const char *mp_tab_name[MP_TABS] = { "拍摄", "诊断", "自省", "功能" };
 
 #define MP_ROWS_MAX 5
 
@@ -1682,7 +1686,10 @@ static const char *mp_row_name[MP_TABS][MP_ROWS_MAX] =
     { "绘制",     "循环",   "到达",     "镜像", "缺字" },
 };
 
-static const int mp_row_count[MP_TABS] = { 5, 4, 5 };
+/* Step 96: the fourth page has no fixed rows - its length is whatever the
+ * menu tree holds at that moment - so it carries 0 here and mp_draw() routes
+ * it to mp_draw_features() instead of the fixed row loop. */
+static const int mp_row_count[MP_TABS] = { 5, 4, 5, 0 };
 
 /* Notes may mix CJK and ASCII; ml_cn_draw() falls back to FONT_SMALL for the
  * ASCII runs, which is the only place the two fonts have to agree on a
@@ -1815,6 +1822,12 @@ static int mp_sel;
 
 static int mp_sel_max(void)
 {
+    /* Step 96: the 功能 page's length is the menu tree's, not a table's.  It
+     * is declared here because the key handler needs it, and mp_feat_max() is
+     * defined further down with the rest of the browser. */
+    extern int mp_feat_max_public(void);
+    if (mp_tab == 3) return mp_feat_max_public();
+
     int n = mp_row_count[mp_tab];
     return n > 0 ? n : 1;
 }
@@ -1910,6 +1923,224 @@ static void mp_draw_value(int tab, int row, int bx, int bw, int ry, int sel)
         ml_cn_draw(x, ry + MP_TEXT_DY, s, color);
 }
 
+/* =====================================================================
+ * STEP 96 - the 功能 tab: upstream's menu tree, our renderer.
+ *
+ * The question the tester kept asking was "you ported so few of ML's
+ * features - why?".  The answer is that the features were never missing.
+ * menu_init() runs on this body (init.c logs "05d menu_init ok") and the
+ * subsystems register their entries with menu_add() at INIT_FUNC time:
+ * sixteen menus, fifty-nine registrations - Overlay, Expo, Movie, Focus,
+ * Shoot, Audio, Debug, Prefs, Tweaks, Display, VRAM, Config, Scripts,
+ * Modules, Help, and the two My-Menu/Modified placeholders.  Every switch
+ * behind every one of them already lives in RAM.
+ *
+ * What was missing was a way to see them.  This panel showed five toggles
+ * because five was what somebody typed into mp_row_name[][], not because
+ * the firmware only had five.
+ *
+ * ML's menu is data, not code: a struct menu_entry carries .name, .priv
+ * (usually a pointer to the int32 that holds the setting), .min/.max,
+ * .choices, .children for a submenu, and .help.  menu_draw() in menu.c
+ * walks that data and paints it in upstream's style.  This walks the same
+ * data and paints it in ours - UI-DESIGN.md's 720x480 greyscale layout,
+ * yellow selection bar, 44 px rows - which is exactly the arrangement the
+ * tester asked for: upstream's features, this port's interface.
+ *
+ * READ-ONLY on purpose, and this is not timidity.  A menu entry's .select
+ * callback is arbitrary code: on this body the ones behind Expo call
+ * prop_request_change(), which writes Canon properties, which is the class
+ * of operation that produced Err 70 in steps 76 and 89.  Displaying a value
+ * reads one int32 through a pointer that is already in RAM.  Changing one
+ * can reach the property system.  Those are two different experiments and
+ * they get two different builds - step 96 shows the inventory, step 97 will
+ * be allowed to edit a named, whitelisted subset of it.
+ * ===================================================================== */
+
+extern struct menu * menu_get_root(void);
+
+#define MP_FEAT_ROWS 5
+
+static int mp_feat_level;      /* 0 = the sixteen menus, 1 = one menu's entries */
+static int mp_feat_menu;       /* index of the selected top-level menu          */
+static int mp_feat_ent;        /* index of the selected entry within it         */
+static int mp_feat_scroll;     /* first visible row (both levels)               */
+
+static struct menu * mp_feat_menu_at(int i)
+{
+    struct menu * m = menu_get_root();
+    while (m && i-- > 0) m = m->next;
+    return m;
+}
+
+static int mp_feat_menu_count(void)
+{
+    int n = 0;
+    for (struct menu * m = menu_get_root(); m; m = m->next) n++;
+    return n;
+}
+
+static int mp_feat_entry_count(struct menu * m)
+{
+    int n = 0;
+    if (!m) return 0;
+    for (struct menu_entry * e = m->children; e; e = e->next) n++;
+    return n;
+}
+
+static struct menu_entry * mp_feat_entry_at(struct menu * m, int i)
+{
+    struct menu_entry * e = m ? m->children : 0;
+    while (e && i-- > 0) e = e->next;
+    return e;
+}
+
+/* How many selectable rows the 功能 page has right now.  Never returns 0:
+ * a menu with no entries still has to be navigable back out of. */
+static int mp_feat_max(void)
+{
+    int n = mp_feat_level ? mp_feat_entry_count(mp_feat_menu_at(mp_feat_menu))
+                          : mp_feat_menu_count();
+    return n > 0 ? n : 1;
+}
+
+/* mp_sel_max() sits above this block, so it asks for the length through this
+ * alias instead of the whole browser moving up a hundred lines. */
+int mp_feat_max_public(void) { return mp_feat_max(); }
+
+/* Mixed ASCII/CJK text, because a menu name is ASCII ("Expo", "Overlay")
+ * while a page label is Chinese and a .choices entry can be either. */
+static void mp_text(int x, int y, const char * s, int color)
+{
+    if (!s || !s[0]) return;
+    if ((unsigned char) s[0] >= 0x80)
+        ml_cn_draw(x, y, s, color);
+    else
+        bmp_printf(FONT(FONT_SMALL, color, COLOR_BG), x, y + ML_CN_ASCII_DY, "%s", s);
+}
+
+/* The value column.  Three shapes, in the order menu_draw() checks them:
+ * a submenu, a pickbox (.choices), or a plain number.
+ *
+ * .choices is a bare const char *[] with no length, so the only bound
+ * available is .max - and .max is 0 for entries that never set it.  An
+ * out-of-range index would read past the array, so anything that cannot be
+ * bounded is shown as a number instead of guessed at. */
+static void mp_feat_value(struct menu_entry * e, char * out, int outsz)
+{
+    out[0] = 0;
+    if (!e) return;
+
+    if (e->children) { snprintf(out, outsz, ">"); return; }
+    if (!e->priv)    { return; }
+
+    int v = *(int32_t *) e->priv;
+
+    if (e->choices && e->max > 0 && v >= 0 && v <= e->max)
+    {
+        const char * c = e->choices[v];
+        if (c) { snprintf(out, outsz, "%s", c); return; }
+    }
+
+    snprintf(out, outsz, "%d", v);
+}
+
+static void mp_draw_features(int bx, int by, int bw)
+{
+    int row0 = by + MP_ROW0;
+
+    struct menu * m = mp_feat_menu_at(mp_feat_menu);
+    int n   = mp_feat_max();
+    int sel = mp_feat_level ? mp_feat_ent : mp_feat_menu;
+
+    if (sel >= n) sel = n - 1;
+    if (sel < 0)  sel = 0;
+
+    /* Keep the cursor on screen.  Sixteen menus into five rows is the normal
+     * case, not an edge case. */
+    if (sel < mp_feat_scroll) mp_feat_scroll = sel;
+    if (sel >= mp_feat_scroll + MP_FEAT_ROWS) mp_feat_scroll = sel - MP_FEAT_ROWS + 1;
+    if (mp_feat_scroll < 0) mp_feat_scroll = 0;
+
+    for (int i = 0; i < MP_FEAT_ROWS; i++)
+    {
+        int idx = mp_feat_scroll + i;
+        if (idx >= n) break;
+
+        int ry = row0 + i * MP_ROW_H;
+        int is_sel = (idx == sel);
+
+        if (is_sel)
+        {
+            mp_fill_words(ry - 2, MP_ROW_H - 2, indexed2rgb(COLOR_GRAY(9)));
+            bmp_draw_rect(COLOR_YELLOW, bx + 12, ry + MP_TEXT_DY - 2, 3, ML_CN_CELL + 4);
+        }
+
+        const char * label = 0;
+        char val[40];
+        val[0] = 0;
+
+        if (mp_feat_level == 0)
+        {
+            struct menu * mm = mp_feat_menu_at(idx);
+            label = (mm && mm->name) ? mm->name : "?";
+            /* The right-hand column on this level is the entry count: a menu
+             * with 0 entries is a placeholder, and that is worth seeing. */
+            snprintf(val, sizeof(val), "%d", mp_feat_entry_count(mm));
+        }
+        else
+        {
+            struct menu_entry * e = mp_feat_entry_at(m, idx);
+            label = (e && e->name) ? e->name : "?";
+            mp_feat_value(e, val, sizeof(val));
+        }
+
+        mp_text(bx + 30, ry + MP_TEXT_DY, label,
+                is_sel ? COLOR_WHITE : COLOR_GRAY(50));
+
+        if (val[0])
+        {
+            int color = is_sel ? COLOR_YELLOW : COLOR_GRAY(45);
+            int x = bx + bw - 40 - ml_cn_width(val);
+            mp_text(x, ry + MP_TEXT_DY, val, color);
+        }
+
+        if (i < MP_FEAT_ROWS - 1 && idx + 1 < n)
+            bmp_fill(COLOR_GRAY(11), bx, ry + MP_ROW_H - 2, bw, 1);
+    }
+
+    /* Position line, in the note band, so the count is visible even when the
+     * list is longer than the page. */
+    {
+        int note_y = by + mp_h - 132;
+        bmp_fill(COLOR_GRAY(12), bx, note_y - 12, bw, 1);
+
+        if (mp_feat_level == 0)
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
+                       "menus %d/%d   entries in tree   SET next   INFO enter",
+                       sel + 1, n);
+        else
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y,
+                       "%s   %d/%d   INFO back",
+                       (m && m->name) ? m->name : "?", sel + 1, n);
+
+        /* The selected entry's own help string, straight from upstream.  It
+         * is ASCII because that is how upstream wrote it; translating it is
+         * a font-table job, not a layout job. */
+        {
+            const char * help = 0;
+            if (mp_feat_level == 1)
+            {
+                struct menu_entry * e = mp_feat_entry_at(m, sel);
+                if (e) help = e->help;
+            }
+            if (help && help[0])
+                bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(38), COLOR_BG), bx + 26, note_y + 20,
+                           "%s", help);
+        }
+    }
+}
+
 static void mp_draw(void)
 {
     uint32_t *s = mp_surface();
@@ -1962,8 +2193,19 @@ static void mp_draw(void)
     }
     bmp_fill(COLOR_GRAY(12), bx, by + MP_TAB_Y + ML_CN_CELL + 12, bw, 1);
 
+    /* Step 96: the 功能 page is not a table of five rows, it is a view of
+     * whatever the menu tree holds - sixteen menus, or the entries of one of
+     * them.  It renders its own rows and its own note band, so it leaves here
+     * and rejoins at the footer. */
+    if (mp_tab == 3)
+    {
+        mp_draw_features(bx, by, bw);
+        goto footer;
+    }
+
     /* Rows.  Only the rows this page actually has are drawn and only they are
      * selectable, so a page with four rows cannot be walked onto a fifth. */
+    {
     int row0 = by + MP_ROW0;
     int rows = mp_row_count[mp_tab];
     for (int i = 0; i < rows; i++)
@@ -1984,6 +2226,7 @@ static void mp_draw(void)
 
         if (i < rows - 1)
             bmp_fill(COLOR_GRAY(11), bx, ry + MP_ROW_H - 2, bw, 1);
+    }
     }
 
     /* Note band.  The 诊断 page prints raw numbers here rather than prose:
@@ -2046,9 +2289,17 @@ static void mp_draw(void)
         }
     }
 
+footer:
     int foot_y = by + bh - 40;
     bmp_fill(COLOR_GRAY(12), bx, foot_y - 12, bw, 1);
-    ml_cn_draw(bx + 26, foot_y - 2, "左右切页，SET 换行，INFO 切换", COLOR_GRAY(40));
+    if (mp_tab == 3)
+        /* ASCII on purpose: this page is a browser of upstream's own menu,
+         * whose labels are English, and the hint has to fit next to a value
+         * that can be a long .choices string. */
+        bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(40), COLOR_BG), bx + 26, foot_y,
+                   "LEFT/RIGHT page   SET next   INFO enter/back");
+    else
+        ml_cn_draw(bx + 26, foot_y - 2, "左右切页，SET 换行，INFO 切换", COLOR_GRAY(40));
     bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(30), COLOR_BG), bx + bw - 150, foot_y,
                "0x%x", mp_last_key);
 
@@ -2233,6 +2484,18 @@ int bringup_menu_demo_key(unsigned int key)
 
         if (key == 0x04)                            /* SET: next row */
         {
+            /* Step 96: on the 功能 page the cursor lives in the browser's own
+             * two indices - which menu, or which entry inside it - so it
+             * cannot share mp_sel with the three fixed-row pages. */
+            if (mp_tab == 3)
+            {
+                int n = mp_feat_max();
+                if (mp_feat_level == 0) mp_feat_menu = (mp_feat_menu + 1) % n;
+                else                    mp_feat_ent  = (mp_feat_ent  + 1) % n;
+                mp_draw();
+                return 1;
+            }
+
             mp_sel = (mp_sel + 1) % mp_sel_max();
             mp_draw();
             return 1;
@@ -2247,6 +2510,10 @@ int bringup_menu_demo_key(unsigned int key)
             mp_tab = (mp_tab + (key == 0x39 ? 1 : MP_TABS - 1)) % MP_TABS;
             if (mp_sel >= mp_row_count[mp_tab]) mp_sel = mp_row_count[mp_tab] - 1;
             if (mp_sel < 0) mp_sel = 0;
+            /* Step 96: leave the browser at the top level when walking away
+             * from it, so coming back does not land mid-hierarchy. */
+            mp_feat_level = 0;
+            mp_feat_scroll = 0;
             mp_draw();
             return 1;
         }
@@ -2266,6 +2533,26 @@ int bringup_menu_demo_key(unsigned int key)
              * are read-only, so INFO there must not fall through to the same
              * if-chain - the row numbers would collide. */
             extern int bringup_config_dirty;
+
+            if (mp_tab == 3)
+            {
+                /* Step 96: descend into a menu, and back out.  Nothing else.
+                 * This page reads one int32 through a pointer that is already
+                 * in RAM; it never calls an entry's .select, so no
+                 * prop_request_change() can be reached from here. */
+                if (mp_feat_level == 0)
+                {
+                    mp_feat_level = 1;
+                    mp_feat_ent = 0;
+                }
+                else
+                {
+                    mp_feat_level = 0;
+                }
+                mp_feat_scroll = 0;
+                mp_draw();
+                return 1;
+            }
 
             if (mp_tab != 0)
             {

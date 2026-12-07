@@ -58,7 +58,7 @@ THRESHOLD = 0.45
 # instead of a blank cell nobody notices.
 STRINGS = [
     # tabs
-    "拍摄", "诊断", "自省",
+    "拍摄", "诊断", "自省", "功能",
     # page 1 - the photographic switches
     "叠加显示", "斑马纹", "对焦峰值", "直方图", "伪彩",
     # page 2 - diagnostics
