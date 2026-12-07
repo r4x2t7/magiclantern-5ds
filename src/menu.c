@@ -91,11 +91,20 @@ void ml_menu_trace(unsigned int code)
 int ml_menu_trace_dump(void)
 {
     extern void boot_log_hex(const char * label, unsigned int v);
+    extern void boot_log(const char * msg);
 
     static unsigned int seen;
     if (mmt_total == seen) return 0;
     seen = mmt_total;
 
+    /* The tag is the first line of B2.TXT by design, but the log is a 16 KB
+     * ring that discards its older half when it fills - and the last session's
+     * file was already at 15392 B.  So the tag is repeated here: whatever
+     * happens to the head of the log, the build that produced these markers is
+     * stated next to them. */
+#ifdef ML_BUILD_TAG
+    boot_log(ML_BUILD_TAG_FULL);
+#endif
     boot_log_hex("MM count", mmt_total);
     for (int i = 0; i < mmt_n; i++)
         boot_log_hex("MM  ev ", mmt_ev[i]);
