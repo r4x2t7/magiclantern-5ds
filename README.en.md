@@ -98,31 +98,55 @@ Detailed evidence, addresses and the bisect log: **[`platform/5DS.114/PORTING-NO
 | **`card spanning` gate extended to 5DS/5DSR** | wired, awaiting RAW backend |
 | **CF + SD dual-card bandwidth probe (writes `UHS.TXT`)** | added, pending a card run |
 
-### Step 77 — the fast SD card the 5D3 does not have
+### Step 77 / 78 — the fast SD card the 5D3 does not have
 
-The 5D3's SD slot is legacy (~20 MB/s, no UHS-I); the 5Ds / 5Ds R SD slot is
-**UHS-I SDR104** (~79-95 MB/s measured).  `ROM1.BIN` carries the firmware
-proof: `"SD initialize end speed=%d clock=%d UHS=%d"`,
+The 5D3's SD slot is legacy (~20 MB/s, no UHS-I) — worse, **inserting any SD
+card drags the 5D3's entire buffer down to that 20 MB/s**, even with a 1000x
+CF installed; fast burst shooting requires leaving the SD slot empty.  The
+5Ds / 5Ds R SD slot is **UHS-I SDR104**, with **~62-72 MB/s sustained write
+measured in-body** (a card rated 95 MB/s on a PC does not saturate this body;
+SDR104's 104 MB/s is a bus theoretical, and protocol overhead, NAND write
+amplification and controller scheduling land real throughput at 60-85 MB/s).
+`ROM1.BIN` carries the firmware proof:
+`"SD initialize end speed=%d clock=%d UHS=%d"`,
 `SddomUHSSetAccessMode`, `_SwitchSDR50_SD` / `_SwitchSDR104_SD`,
 `SetUHSMod` / `IsUHS`.
+
+**With a single SD card, the 5Ds is ~3.5x faster than the 5D3**, without the
+5D3's "SD card slows the whole body" penalty.  That is a genuine hardware
+advantage unique to this body.
 
 That exposes a real gap in upstream ML: `mlv_lite`'s `card spanning` (striping
 one RAW stream across `A:/` CF and `B:/` SD) is gated to `5D3 / 7D2` — the 5D3
 whose SD is too slow to benefit, while the 5Ds, whose SD is fast enough, is
-excluded.  Step 77 adds 5DS/5DSR to that gate and adds
-`UHS-I dual-card probe (5DS)` under `Debug → Benchmarks → Card Benchmarks`:
-CF alone, SD alone, both concurrently, with results saved to `UHS.TXT` on the
-card.  **Insert a UHS-I SD card and run it once on the next hardware session**
-to get this body's real aggregate bandwidth instead of an estimate.
+excluded.  Step 77 adds 5DS/5DSR to that gate, **but striping needs both cards
+and is useless on a body with only an SD card**.
 
-To be explicit about the limit: even striped to ~210 MB/s, 8K UHD 12-bit 24p
-needs 1194 MB/s (~5.7x short), the firmware has no 4K/8K output mode at all,
-and the LV buffer is already downscaled.  **8K continuous video remains
-impossible.**  What the fast SD does buy is headroom for high-frame-rate
-1080p RAW, 50 MP RAW burst/timelapse writes, and future striped recording.
-`CONFIG_RAW_LIVEVIEW` is not ported, so `mlv_lite` still cannot record — this
-wires up the interface, it does not claim the feature works.  Full accounting:
-PORTING-NOTES §11.4 / §11.6.
+Step 78 fixes exactly that: `UHS-I card write probe (5DS)` under
+`Debug → Benchmarks → Card Benchmarks` now adapts to whichever cards exist —
+single SD, single CF, or both striped (3 passes on a single card, best kept,
+to avoid cold-start / NAND GC skew) — and saves `UHS.TXT` to the card.
+**On the next hardware session, insert just the UHS-I SD card and run it once**
+to get this body's real sustained write speed, plus a check of whether
+`get_shooting_card()` correctly points at `B:/`.
+
+To be explicit about the limit: a single SD at ~70 MB/s leaves 8K UHD 12-bit
+24p (1194 MB/s) **~17x short**; even striped to ~210 MB/s it is ~5.7x short,
+the firmware has no 4K/8K output mode at all, and the LV buffer is already
+downscaled.  **8K continuous video remains impossible.**  What the fast SD
+does buy is 1080p 10-bit 24p RAW (~62 MB/s — fits on one SD, and cannot run
+at all on a 5D3 with only an SD card) and much faster buffer clearing for
+50 MP RAW bursts / timelapse.  `CONFIG_RAW_LIVEVIEW` is not ported, so
+`mlv_lite` still cannot record — this wires up the interface and the
+measurement, it does not claim the feature works.
+
+**Also check on the body:** the `shooting_card` line in `UHS.TXT`.  5DS defines
+`CONFIG_DUAL_SLOT`, so `get_shooting_card()` defaults at compile time to
+`A:/` CF and is switched at runtime by the generic `PROP_CARD_SELECT` prop —
+**never verified on this port**.  If only an SD card is inserted and it still
+says `A`, free space, file numbers and the intervalometer all target a
+non-existent CF card and `fio-ml.c` needs a separate fix.  Full accounting:
+PORTING-NOTES §11.4 / §11.6 / §11.7.
 
 ## Four faults, four causes
 

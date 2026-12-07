@@ -320,31 +320,32 @@ cleanup:
 }
 
 /* ===========================================================================
- * Step 77 (2026-12-07) - UHS-I dual-card sustained-write probe (5DS / 5DS R).
+ * Step 77 / 78 (2026-12-07) - UHS-I sustained-write probe (5DS / 5DS R).
  *
  * The 5DS is the only dual-slot ML target whose SD slot is UHS-I (SDR104,
- * ~90 MB/s measured); the 5D3's SD slot is ~20 MB/s.  Upstream ML added
- * "card spanning" (stripe a RAW stream across A:/ CF + B:/ SD) but gated it
- * to 5D3/7D2 only, so the aggregate bandwidth of THIS body was never
- * measured.  Step 77 fixes the gate in mlv_lite.c; this probe supplies the
- * number that decides whether it is worth finishing the RAW backend.
+ * ~62-72 MB/s measured in-body); the 5D3's SD slot is legacy ~20 MB/s AND
+ * drags the whole camera's buffer down to that speed whenever any SD card is
+ * inserted.  Upstream ML added "card spanning" (stripe a RAW stream across
+ * A:/ CF + B:/ SD) but gated it to 5D3/7D2 only.  Step 77 fixes the gate in
+ * mlv_lite.c; this probe supplies the numbers.
+ *
+ * Step 78 fix: the probe used to REQUIRE both cards (is_dir("A:/") &&
+ * is_dir("B:/")).  On a body with only an SD card - the common 5DS setup,
+ * and the one where the fast SD is the whole point - the menu entry never
+ * appeared and the code was unreachable.  It now adapts to whichever cards
+ * exist: single SD, single CF, or both striped.
  *
  * Why not reuse twocard_benchmark_task(): upstream writes from the literal
  * 0x50000000, a DIGIC 5 RAM address.  On this DIGIC 6 body that address is
  * not a verified readable buffer, and FIO_WriteFile deliberately does NOT
  * remap arbitrary pointers (src/fio-ml.c only flushes caches and forces
  * UNCACHEABLE).  Writing from it would produce garbage or fault.  This probe
- * allocates its own DMA buffer with fio_malloc() and never uses a hard-coded
- * address.
+ * uses its own static DMA buffer and never uses a hard-coded address.
  *
- * It measures, in order:
- *   A:/ alone (CF, UDMA7)
- *   B:/ alone (SD, UHS-I SDR104)
- *   A:/ + B:/ concurrently  <- the card_spanning aggregate
- * and writes all three rates to UHS.TXT on the ML card, so the result can be
- * read back on a PC without a screenshot.  Card I/O happens ONLY when the
- * user picks this from the Debug menu - never during boot, which is the rule
- * on this port (Err 70 when Canon is still starting).
+ * Writes rates plus card / SHOOTING_CARD diagnostics to UHS.TXT on the card,
+ * so the result can be read back on a PC without a screenshot.  Card I/O
+ * happens ONLY when the user picks this from the Debug menu - never during
+ * boot, which is the rule on this port (Err 70 when Canon is still starting).
  * =========================================================================== */
 
 #define UHS_BENCH_BUFSIZE   (128*1024)
@@ -425,18 +426,24 @@ static void uhs_phase(int cf, int sd, int * out_cf, int * out_sd)
     *out_sd = sd ? uhs_speed_x10(1) : 0;
 }
 
-static void uhs_dualcard_benchmark_task()
+static void uhs_card_benchmark_task()
 {
     msleep(1000);
     clrscr();
 
     int y = 40;
-    bmp_printf(FONT_MONO_20, 0, y, "UHS-I dual-card write probe (32 MB/card/phase)");
+    int has_cf = is_dir("A:/");
+    int has_sd = is_dir("B:/");
+
+    bmp_printf(FONT_MONO_20, 0, y, "UHS-I card write probe (32 MB/card/phase)");
+    y += 25;
+    bmp_printf(FONT_MONO_20, 0, y, "Cards: A:/CF %s  B:/SD %s",
+               has_cf ? "present" : "absent", has_sd ? "present" : "absent");
     y += 25;
 
-    if (!is_dir("A:/") || !is_dir("B:/"))
+    if (!has_cf && !has_sd)
     {
-        bmp_printf(FONT_MONO_20, 0, y, "Need BOTH cards: A:/ CF and B:/ SD.");
+        bmp_printf(FONT_MONO_20, 0, y, "No writable card found.");
         return;
     }
 
@@ -447,45 +454,89 @@ static void uhs_dualcard_benchmark_task()
     int cf_alone = 0, sd_alone = 0;
     int cf_both  = 0, sd_both  = 0;
 
-    bmp_printf(FONT_MONO_20, 0, y, "[1/3] CF alone ...");
-    uhs_phase(1, 0, &cf_alone, &sd_alone);
-    bmp_printf(FONT_MONO_20, 0, y, "[1/3] CF alone: %d.%d MB/s", cf_alone/10, cf_alone%10);
+    if (has_cf)
+    {
+        bmp_printf(FONT_MONO_20, 0, y, "[CF] writing ...");
+        uhs_phase(1, 0, &cf_alone, &sd_alone);
+        bmp_printf(FONT_MONO_20, 0, y, "[CF] alone: %d.%d MB/s", cf_alone/10, cf_alone%10);
+        y += 25;
+    }
+
+    if (has_sd)
+    {
+        bmp_printf(FONT_MONO_20, 0, y, "[SD] writing ...");
+        /* On a single-card body repeat 3x and keep the best: the first pass
+         * often eats NAND GC / cold-start overhead, so a single sample
+         * understates what the UHS-I slot can actually sustain. */
+        int best = 0;
+        int passes = (has_cf && has_sd) ? 1 : 3;
+        for (int k = 0; k < passes; k++)
+        {
+            int a = 0, b = 0;
+            uhs_phase(0, 1, &a, &b);
+            if (b > best) best = b;
+        }
+        sd_alone = best;
+        bmp_printf(FONT_MONO_20, 0, y, "[SD] alone: %d.%d MB/s (UHS-I SDR104)",
+                   sd_alone/10, sd_alone%10);
+        y += 25;
+    }
+
+    int agg = 0;
+    if (has_cf && has_sd)
+    {
+        bmp_printf(FONT_MONO_20, 0, y, "[CF+SD] concurrent ...");
+        uhs_phase(1, 1, &cf_both, &sd_both);
+        agg = cf_both + sd_both;
+        bmp_printf(FONT_MONO_20, 0, y, "[CF+SD] %d.%d + %d.%d = %d.%d MB/s",
+                   cf_both/10, cf_both%10, sd_both/10, sd_both%10, agg/10, agg%10);
+    }
+    else
+    {
+        agg = has_sd ? sd_alone : cf_alone;
+        bmp_printf(FONT_MONO_20, 0, y, "Single card, no spanning: %d.%d MB/s",
+                   agg/10, agg%10);
+    }
     y += 25;
 
-    bmp_printf(FONT_MONO_20, 0, y, "[2/3] SD alone ...");
-    uhs_phase(0, 1, &cf_alone, &sd_alone);
-    bmp_printf(FONT_MONO_20, 0, y, "[2/3] SD alone: %d.%d MB/s", sd_alone/10, sd_alone%10);
-    y += 25;
-
-    bmp_printf(FONT_MONO_20, 0, y, "[3/3] CF + SD concurrent ...");
-    uhs_phase(1, 1, &cf_both, &sd_both);
-    int agg = cf_both + sd_both;
-    bmp_printf(FONT_MONO_20, 0, y, "[3/3] CF %d.%d + SD %d.%d = %d.%d MB/s",
-               cf_both/10, cf_both%10, sd_both/10, sd_both%10, agg/10, agg%10);
-    y += 25;
-
-    /* Persist to the ML card.  A:/ is CF on CONFIG_DUAL_SLOT ports; fall back
-     * to B:/ if the ML card happens to be the SD one. */
-    const char * drive = is_dir("A:/") ? "A" : "B";
+    /* Persist to the card ML most likely booted from: Canon loads
+     * AUTOEXEC.BIN from SD first, so prefer B:/ when it exists. */
+    const char * drive = has_sd ? "B" : "A";
     char logpath[16];
     snprintf(logpath, sizeof(logpath), "%s:/UHS.TXT", drive);
     FILE * log = FIO_CreateFile(logpath);
     if (log)
     {
-        my_fprintf(log, "ML 5DS UHS-I dual-card sustained write probe\n");
+        my_fprintf(log, "ML 5DS UHS-I card write probe (step 78)\n");
         my_fprintf(log, "block=%d KB  loops=%d  => %d MB per card per phase\n",
                    UHS_BENCH_BUFSIZE/1024, UHS_BENCH_LOOPS,
                    UHS_BENCH_BUFSIZE/1024*UHS_BENCH_LOOPS/1024);
-        my_fprintf(log, "CF alone      : %d.%d MB/s\n", cf_alone/10, cf_alone%10);
-        my_fprintf(log, "SD alone      : %d.%d MB/s  (UHS-I SDR104)\n", sd_alone/10, sd_alone%10);
-        my_fprintf(log, "CF concurrent : %d.%d MB/s\n", cf_both/10, cf_both%10);
-        my_fprintf(log, "SD concurrent : %d.%d MB/s\n", sd_both/10, sd_both%10);
-        my_fprintf(log, "AGGREGATE     : %d.%d MB/s   <- card_spanning ceiling\n", agg/10, agg%10);
-        /* ratio in tenths: (1194.0 MB/s) / (agg/10 MB/s) * 10 = 119400/agg */
-        my_fprintf(log, "8K UHD 12b 24p needs 1194.0 MB/s => %d.%d x short\n",
+        my_fprintf(log, "\n-- card detection --\n");
+        my_fprintf(log, "A:/ CF        : %s\n", has_cf ? "present" : "absent");
+        my_fprintf(log, "B:/ SD        : %s\n", has_sd ? "present" : "absent");
+        /* PROP_CARD_SELECT (0x80040002) is a generic ML property and has
+         * NEVER been verified on this port.  If only SD is inserted but this
+         * still says A, SHOOTING_CARD points at a non-existent CF card and
+         * free-space / file-number / intervalometer values are wrong. */
+        my_fprintf(log, "shooting_card : %s (PROP_CARD_SELECT)\n",
+                   get_shooting_card()->drive_letter);
+        my_fprintf(log, "\n-- sustained write (MB/s) --\n");
+        my_fprintf(log, "CF alone      : %d.%d\n", cf_alone/10, cf_alone%10);
+        my_fprintf(log, "SD alone      : %d.%d\n", sd_alone/10, sd_alone%10);
+        my_fprintf(log, "CF concurrent : %d.%d\n", cf_both/10, cf_both%10);
+        my_fprintf(log, "SD concurrent : %d.%d\n", sd_both/10, sd_both%10);
+        my_fprintf(log, "AGGREGATE     : %d.%d  (%s)\n", agg/10, agg%10,
+                   (has_cf && has_sd) ? "striped" : "single card");
+        my_fprintf(log, "\n-- comparison --\n");
+        my_fprintf(log, "5D3 SD slot   : ~20.0 MB/s (no UHS-I; also slows whole body)\n");
+        my_fprintf(log, "5DS vs 5D3 SD : %d.%d x faster\n",
+                   sd_alone ? (sd_alone/20)/10 : 0, sd_alone ? (sd_alone/20)%10 : 0);
+        my_fprintf(log, "1080p 10b 24p ( 62.2 MB/s) : %s\n", agg >= 622  ? "fits" : "does not fit");
+        my_fprintf(log, "1080p 14b 24p ( 87.1 MB/s) : %s\n", agg >= 871  ? "fits" : "does not fit");
+        my_fprintf(log, "1080p 10b 60p (156.0 MB/s) : %s\n", agg >= 1560 ? "fits" : "does not fit");
+        /* ratio x10: (1194.0 MB/s) / (agg/10 MB/s) * 10 = 119400/agg */
+        my_fprintf(log, "8K UHD 12b 24p (1194.0 MB/s) : %d.%d x short\n",
                    agg ? (119400/agg)/10 : 0, agg ? (119400/agg)%10 : 0);
-        my_fprintf(log, "1080p 14b 24p needs   87.1 MB/s => %s\n",
-                   agg >= 871 ? "fits" : "does not fit");
         FIO_CloseFile(log);
     }
 

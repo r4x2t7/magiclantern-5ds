@@ -4547,6 +4547,12 @@ static unsigned int raw_rec_init()
     // UHS-I SD slot (SDR104), so A: (CF, UDMA7) + B: (SD, UHS-I) can actually
     // be striped.  See the note next to cam_5ds above for the RAW-backend
     // caveat - the menu entry stays hidden on this port until that lands.
+    //
+    // Step 78: striping REQUIRES both cards.  With only an SD card inserted
+    // (the common 5DS setup, and the one with the fast UHS-I slot) this gate
+    // stays false and recording - once the RAW backend exists - falls through
+    // to the normal single-card path on B:/.  That is correct; do not relax
+    // the is_dir() check to "one of them".
     if ((cam_5d3 || cam_7d2 || cam_5ds || cam_5dsr)
         && (is_dir("A:/") && is_dir("B:/"))
        )

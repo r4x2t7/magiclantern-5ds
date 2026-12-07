@@ -1024,9 +1024,14 @@ FHD (1080p).  Canon's own movie spec for this body tops out at 1080/30.
 | 8688×5792 (full sensor) | 1812 MB/s (14.5 Gbps) | 2264 MB/s (18.1 Gbps) |
 
 The 5Ds writes to CF (UDMA 7, ~101 MB/s measured average, ~120 peak) **or**
-SD UHS-I (~79 MB/s average, ~90-95 peak).  8K/24 needs ~12x the CF and ~15x
-the SD.  Canon's H.264 encoder here is not exposed to ML for realtime
-compression.
+SD UHS-I.  Note the SD figure: **~62-72 MB/s sustained write measured in the
+body** (PConline measured 62.71 MB/s from a card rated 95 MB/s; a body-speed
+survey lists 71.8 MB/s for the 5Ds UHS-I slot).  The often-quoted 95 MB/s is
+the *card's* rating on a PC and 104 MB/s is the SDR104 *bus* theoretical —
+after protocol overhead, NAND write amplification and controller scheduling,
+real UHS-I sustained writes land at 60-85 MB/s.  8K/24 needs ~12x the CF and
+**~17x the SD**.  Canon's H.264 encoder here is not exposed to ML for
+realtime compression.
 
 **Bandwidth, both cards striped (step 77 correction).**  The paragraph above
 originally said "~8x the fastest card" and silently assumed a single card.
@@ -1048,6 +1053,27 @@ the sensor readout and ROM limits below.  What it *does* unlock is real:
 | 4K UHD 12-bit 24p RAW | 299 MB/s | no | no (~1.4x short) |
 | 8K UHD 12-bit 24p RAW | 1194 MB/s | no | no (~5.7x short) |
 | 50 MP RAW still, 1 fps | ~60 MB/s | fits | faster burst / no buffer stall |
+
+**Single-SD configuration (step 78).**  Most 5DS owners — including this
+port's tester — have **no CF card at all**.  In that case card spanning is
+irrelevant (it requires `is_dir("A:/") && is_dir("B:/")`) and the storage
+ceiling is just the one fast SD slot:
+
+| Workload | Need | 5D3, single SD (~20 MB/s) | 5Ds, single UHS-I SD (~70 MB/s) |
+|---|---|---|---|
+| 1080p 10-bit 24p RAW | 62 MB/s | no (~7 fps) | fits (marginal) |
+| 1080p 14-bit 24p RAW | 87 MB/s | no | no (~1.2x short) |
+| 1080p 10-bit 60p RAW | 156 MB/s | no | no (~2.2x short) |
+| 8K UHD 12-bit 24p RAW | 1194 MB/s | no | no (~17x short) |
+| 50 MP RAW still, 1 fps | ~60 MB/s | no | fits |
+
+This is where "the 5Ds is stronger than the 5D3" is unambiguously true: with
+a single SD card the 5Ds has ~3.5x the sustained write of the 5D3.  The 5D3
+also has an extra pathology — inserting *any* SD card drags its entire buffer
+down to the SD's 20 MB/s even when a 1000x CF is present (Jeff Cable's 5D3
+tests), so fast burst shooting on a 5D3 requires leaving the SD slot empty.
+The 5Ds has no such penalty.  A real, 5D3-free advantage — it still does not
+reach 8K.
 
 **ROM evidence for the UHS-I claim** (not just a spec sheet).  `ROM1.BIN`
 contains the SD controller's UHS path:
@@ -1098,10 +1124,13 @@ high-speed SD, but ours does."*  That is correct and it exposes a real gap in
 upstream ML, not just a spec-sheet difference.
 
 **Hardware.**  Both bodies are dual-slot (CF UDMA7 + SD).  The 5D3's SD slot
-is legacy (~20 MB/s, no UHS-I).  The 5Ds / 5Ds R SD slot is UHS-I (SDR104,
-~79 MB/s average / ~90-95 peak).  Canon's own 5DS support page confirms
-"compatible with UHS-I cards", and `ROM1.BIN` carries the full UHS driver
-strings quoted in §11.4.
+is legacy (~20 MB/s, no UHS-I) and drags the whole body's buffer down to that
+speed whenever an SD card is inserted.  The 5Ds / 5Ds R SD slot is UHS-I
+(SDR104), **~62-72 MB/s sustained write measured in-body** (the 79/95 MB/s
+figures in early drafts were *card* ratings, not body throughput — corrected
+in §11.4 and §11.7).  Canon's own 5DS support page confirms "compatible with
+UHS-I cards", and `ROM1.BIN` carries the full UHS driver strings quoted in
+§11.4.
 
 **The upstream gap.**  `modules/raw_video/mlv_lite/mlv_lite.c` implements
 `card spanning` — two writer tasks striping one MLV stream across `A:/` and
@@ -1169,4 +1198,88 @@ for `rst2html`, which is absent on this machine; the generated
 `build/module_strings.h` was produced from the module's own `README.rst`
 metadata so the `.mo` could be linked.  Installing `python-docutils` removes
 that workaround.
+
+**Superseded by step 78.**  The two-card-only probe described above was dead
+code on a body with no CF card.  See §11.7.
+
+### 11.7 Step 78 — single-SD configuration, and a dead-code bug in step 77
+
+Prompted by: *"I don't have a CF card, but I remember this SD can run at full
+speed. So we're bound to be stronger than the 5D3."*  Both halves are right,
+and the first one exposed a real defect in step 77.
+
+**The defect.**  Step 77's menu gate and probe both required two cards:
+
+```c
+if (cf_present && sd_present) bench_menu_show("UHS-I dual-card probe (5DS)");
+...
+if (!is_dir("A:/") || !is_dir("B:/")) { "Need BOTH cards"; return; }
+```
+
+With only an SD card inserted — the tester's actual configuration — the menu
+entry never appeared and the probe body was unreachable.  The one feature
+written to exploit this body's fast SD could not run on the one configuration
+where that SD is the *only* storage.  The `mlv_lite` spanning gate is
+intentionally left unchanged: striping two writer tasks across two drives
+genuinely needs both drives; relaxing it would be wrong.
+
+**What changed.**
+
+- `modules/bench/bench.c`: on 5DS/5DSR, show the probe whenever **any** card
+  is present.  Non-5DS bodies keep the original two-card-only behaviour, so
+  no other platform changes.
+- `modules/bench/card_bench.c`: renamed to `uhs_card_benchmark_task()`, now
+  probes `is_dir("A:/")` / `is_dir("B:/")` and adapts: single SD, single CF,
+  or both striped.  On a single card it repeats the write 3x and keeps the
+  best sample (the first pass often eats NAND GC / cold-start overhead).  Log
+  saved to `B:/UHS.TXT` when SD is present (Canon boots `AUTOEXEC.BIN` from
+  SD first), else `A:/UHS.TXT`.
+- `UHS.TXT` now records card detection, all four rates, the aggregate, the
+  5D3 comparison, 1080p/8K fit verdicts, **and** `shooting_card` — the
+  runtime value of `get_shooting_card()->drive_letter`.
+- `mlv_lite.c`: comment only, documenting that single-card recording (once
+  the RAW backend exists) correctly falls through to the normal `B:/` path.
+
+**A second, unverified risk surfaced while checking this.**  `src/fio-ml.c`
+sets:
+
+```c
+#if defined(CONFIG_DUAL_SLOT) || defined(CONFIG_CF_SLOT)
+static struct card_info * SHOOTING_CARD = &available_cards[CARD_A];  /* A:/ CF */
+#else
+static struct card_info * SHOOTING_CARD = &available_cards[CARD_B];  /* B:/ SD */
+#endif
+```
+
+`internals.h` defines `CONFIG_DUAL_SLOT`, so the compile-time default is
+`A:/` CF.  It is switched at runtime by `PROP_HANDLER(PROP_CARD_SELECT)`
+(`src/property.h:501`, generic `0x80040002`), which has **never been
+verified on this port**.  If that prop is not delivered on the 5DS, a body
+with only an SD card keeps `SHOOTING_CARD = A:/`, and every consumer —
+`get_dcim_dir()`, free-space display, `bitrate.c` remaining-time, file
+numbers, intervalometer, `img_name`, `silent`, `dual_iso` — targets a
+non-existent CF card.  `get_ml_card()` is a separate runtime probe
+(`_find_ml_card()`) and already defaults to `B:/` here, which is why ML
+itself boots from SD; the two can disagree.
+
+This was **not** patched: changing a core pointer used from early boot tasks
+without hardware evidence risks the Err 70 class of failures (§2.3), and the
+fix must be chosen from a real card log.  The `shooting_card` line in
+`UHS.TXT` is the diagnostic.  If it reads `A` while only `B:/` is present,
+patch `get_shooting_card()` to fall back to `is_dir("B:/")` after the card is
+open — never during the boot window.
+
+**Verdict on "bound to be stronger than the 5D3".**  Yes — in the
+configuration that matters here.  Single SD: ~70 MB/s vs ~20 MB/s (~3.5x),
+no 5D3 buffer penalty, and 1080p 10-bit 24p RAW fits on the 5Ds while it
+cannot run at all on a 5D3 with only an SD card.  It is not "full speed" in
+the absolute sense (SDR104's 104 MB/s is a bus spec, not body throughput),
+and it does not make 8K possible (~17x short).  Honest framing: a real
+storage advantage that buys RAW headroom and faster 50 MP buffer clearing,
+not a resolution leap.
+
+**Next hardware run.**  Insert only the UHS-I SD card, run
+`Debug → Benchmarks → Card Benchmarks → UHS-I card write probe (5DS)` once
+after boot, and read `B:/UHS.TXT` on a PC.  Check the `shooting_card` line.
+Steps 75/76/77/78 all remain unverified on the body.
 

@@ -51,12 +51,12 @@ static struct menu_entry bench_menu[] =
                         .shidden = 1,   /* only appears if you have two cards inserted */
                     },
                     {
-                        .name = "UHS-I dual-card probe (5DS)",
+                        .name = "UHS-I card write probe (5DS)",
                         .select = run_in_separate_task,
-                        .priv = uhs_dualcard_benchmark_task,
-                        .help = "CF alone / SD alone / both at once; writes UHS.TXT.",
-                        .help2 = "Uses a safe DMA buffer, not the 5D3-only 0x50000000 source.",
-                        .shidden = 1,   /* shown only when both cards are present */
+                        .priv = uhs_card_benchmark_task,
+                        .help = "Sustained write: single SD, single CF, or CF+SD striped.",
+                        .help2 = "Works with only an SD card. Saves UHS.TXT to the card.",
+                        .shidden = 1,   /* shown on 5DS whenever any card is present */
                     },
                     {
                         .name = "Buffer R/W benchmark (5 min)",
@@ -188,24 +188,24 @@ static unsigned int bench_init()
     int cf_present = is_dir("A:/");
     int sd_present = is_dir("B:/");
 
-    /* Step 77: on 5DS / 5DS R the SD slot is UHS-I, which is exactly the
-     * hardware card spanning was written for.  Expose our safe dual-card
-     * probe there.  Upstream's "CF+SD write benchmark" is deliberately NOT
-     * shown on this body: it writes from the literal 0x50000000 (a DIGIC 5
-     * address that is not a verified buffer on DIGIC 6) and would either
-     * fault or write garbage.  The new probe uses fio_malloc instead. */
+    /* Step 78: the probe must work with a SINGLE SD card.  Step 77 gated it
+     * on both A:/ and B:/ being present, which made it dead code on bodies
+     * with no CF card - the exact configuration most 5DS owners use, and the
+     * one where the UHS-I SD slot matters most.  Non-5DS bodies keep the
+     * original two-card-only behaviour. */
     int is_5ds = is_camera("5DS", "*") || is_camera("5DSR", "*");
 
-    if (cf_present && sd_present)
+    if (is_5ds && (cf_present || sd_present))
     {
-        if (is_5ds)
-        {
-            bench_menu_show("UHS-I dual-card probe (5DS)");
-        }
-        else
-        {
-            twocard_init();
-        }
+        bench_menu_show("UHS-I card write probe (5DS)");
+    }
+    else if (cf_present && sd_present)
+    {
+        /* Upstream's "CF+SD write benchmark" writes from the literal
+         * 0x50000000 (a DIGIC 5 RAM address, not a verified buffer on DIGIC 6)
+         * and calls fio_malloc(), which returns NULL here.  Never expose it
+         * on this body. */
+        twocard_init();
     }
 
     menu_add("Debug", bench_menu, COUNT(bench_menu));
