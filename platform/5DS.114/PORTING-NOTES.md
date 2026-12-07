@@ -3046,3 +3046,209 @@ positioned from `os` would move with the fault and prove nothing.
 3. With zebra on, read the HUD line 1 and compare against the table above.
 4. Photograph the LV frame and send it: `lv`/`gd`/`dc`/`rd`/`li`/`zd` plus the
    `os` extent settle the remaining question in one step.
+
+---
+
+## 11.24 Step 95 (2026-12-08) - the BVRAM mirror, and the flicker
+
+### 11.24.1 What the tester reported
+
+Four statements, and they do not all point the same way:
+
+1. `现在LV 就是一会是ML 的一会是佳能的` - the LV frame alternates between two
+   UIs.  New symptom; not present in step 94.
+2. `直方图这一版准了` - the histogram is finally correct.  Positive confirmation
+   of step 93/94.
+3. `现在这些还是跟上一版本一样，除了字更清楚了` - zebra, focus peaking and
+   false colour are still absent.  The 22 px font is the *only* visible change
+   step 94 produced.
+4. `图片中的纹路是摩尔纹` - the stripes in the photograph are moiré from
+   photographing the LCD, not an overlay.  A correction to an earlier reading.
+
+Items 2 and 3 together are the whole diagnosis.  Three overlays fail while two
+work, and the split is not random - it is exactly the set of overlays that read
+the BVRAM mirror versus the set that does not.
+
+### 11.24.2 The root cause: `bvram_mirror` has always been NULL
+
+`draw_zebra_and_focus()` (`src/zebra.c`) opens with two guards before it draws:
+
+```c
+uint8_t * const bvram = bmp_vram_real();
+if (unlikely(!bvram)) { ovl_bvram_null++; return 0; }
+if (unlikely(!bvram_mirror)) return 0;
+```
+
+Step 93 added a counter to the first and left the second bare.
+`platform/5DS.114/features.h` defined `CONFIG_BVRAM_MIRROR_SKIP`, which makes
+`bvram_mirror_init()` log `07m2b SKIP mirror` and return without allocating
+anything.  So `bvram_mirror` has been NULL on **every build through step 94**,
+and the second guard has been returning from the draw function on every single
+call, before a pixel was touched.
+
+That single line accounts for all three failures:
+
+| Overlay | Reads the mirror? | Result through step 94 |
+|---|---|---|
+| Zebra | yes, `draw_zebras()` writes `b_row`/`m_row` pairs | never drew |
+| Focus peaking | yes, same function, same guard | never drew |
+| False colour | yes, `false_colour.c:58` has its own `if (!bvram_mirror) return;` | never drew |
+| Histogram | **no** | worked |
+| Spotmeter | **no** | worked |
+
+`ovl_bvram_null` was zero on every card dump because `bmp_vram_real()` always
+resolved.  The guard that mattered had no counter, so the dump could not tell
+"the draw call never happened" from "the draw call happened and bailed".  That
+blind spot is why four hardware rounds went into the wrong end of the pipeline.
+
+### 11.24.3 Why the allocation failed, and the one-line answer
+
+The note that justified the skip read:
+
+> Both `__mem_malloc()` and raw `_malloc()` fault on the 518400-byte BVRAM
+> mirror request during boot, while 4-6 KB requests from `_ml_cbr_init`
+> succeed - so the problem is large-block allocation, not the wrapper's pool
+> choice.
+
+Half right.  The large-block part is correct, the conclusion is not.  The
+DryOS pool on this body is only ~800 KB in total with 384 KB already reserved
+by `mem.c`'s malloc entry, so a 518 KB block genuinely cannot come from there.
+
+But `bmp_init()` in `src/bmp.c` needs **the same 518400 bytes** for its indexed
+OSD buffer, twelve lines further down, and gets them:
+
+```c
+extern void *_AllocateMemory(size_t size);
+void *am = _AllocateMemory(BMP_VRAM_SIZE);   /* succeeds */
+bmp_vram_indexed = am;
+```
+
+`_AllocateMemory` (veneer `0xFE3F4510`) reaches a different, much larger pool
+than `_malloc`.  The mirror was asking the wrong allocator, one function away
+from the one that is already proven for this exact size on this exact body.
+
+So `bvram_mirror_init()` now tries `_AllocateMemory` first and `_malloc`
+second, and `CONFIG_BVRAM_MIRROR_SKIP` is **deleted** rather than merely
+undefined, so it cannot come back by accident.
+
+### 11.24.4 Allocation order: the menu wins the race
+
+Both requests are 518400 B from the same pool.  If only one can be served, it
+must be `bmp_vram_indexed` - the layer the menu, the histogram and every
+`bmp_*` call draw into.  Losing it costs the product; losing the mirror costs
+three overlays that are already missing.
+
+So the `bvram_mirror_init()` call moved from `07b3` (before the indexed
+allocation) to the end of `bmp_init`, after `bmp_vram_indexed` is set.  If the
+pool cannot serve both, the port degrades to exactly its step 94 behaviour
+instead of losing the menu.  `ovl_mirror_ok` stays 0 and the 自省 page shows
+`镜像 = 无`, which is the difference between a known limitation and a mystery.
+
+### 11.24.5 The flicker: `redraw()` on a drawing predicate
+
+`livev_hipriority_task()` enters this branch whenever `zebra_should_run()` is
+false:
+
+```c
+if (!zebra_should_run())
+{
+    ...
+    if (lv && !gui_menu_shown()) redraw();      /* <- the flicker */
+    ...
+    while (!zebra_should_run()) msleep(100);
+    ...
+    msleep(500);
+}
+```
+
+`redraw()` is `fake_simple_button(MLEV_REDRAW)` - a full wipe of ML's OSD back
+to Canon's own drawing.  The next time the gate opens the overlays come back.
+That is precisely "一会是 ML 的一会是佳能的".
+
+The bug is that `zebra_should_run()` is a **drawing** predicate, not an
+"is LiveView over" predicate.  It ANDs together Canon internals this port has
+never verified:
+
+```c
+int zebra_should_run()
+{
+    int r = liveview_display_idle() && get_global_draw() &&
+        !is_zoom_mode_so_no_zebras() &&
+        !(clearscreen == 1 && (get_halfshutter_pressed() || dofpreview)) &&
+        !WAVEFORM_FULLSCREEN;
+```
+
+and `liveview_display_idle()` on DIGIC 6 reads `LiveViewApp_dialog` plus
+`gui_state`, `CURRENT_GUI_MODE`, `mirror_down` and
+`job_state_ready_to_take_pic()`.  Any of those flapping for a single frame
+used to cost a screen wipe plus a 100 ms + 500 ms park - about 1 Hz of
+alternating UIs, slow enough to read as two different interfaces rather than
+as one dropped frame.
+
+The wipe is only correct when LiveView has genuinely ended, and that question
+needs none of Canon's GUI state:
+
+```c
+if (DISPLAY_IS_ON && lv) { /* still live: do not wipe */ }
+else                     { if (!gui_menu_shown()) redraw(); }
+```
+
+While LV is up the destructive redraw is skipped and the loop retries after
+20 ms instead of parking.  A one-frame flap now costs one frame.
+
+The 20 ms matters: removing the parking also removed every sleep from this
+path, which would have turned the highest-priority ML task into a 100 % CPU
+spin and starved the low-priority task that draws the histogram.  Trading a
+flicker for a freeze is not a fix.
+
+### 11.24.6 New instrumentation
+
+| Symbol | Where | Meaning |
+|---|---|---|
+| `ovl_mirror_null` | OVL.TXT `g[60]`, HUD `mn` | bails on the second guard (should stay 0) |
+| `ovl_mirror_ok` | OVL.TXT `g[61]`, HUD `mo` | passes it (should climb) |
+| `get_bvram_mirror()` | OVL.TXT `g[59]`, HUD `mi`, 自省 `镜像` | the address; zero = the three overlays are dead |
+| `falsecolor_draw` | OVL.TXT `g[62]`, HUD `fc` | non-zero diverts the whole draw branch away from zebra |
+| `focus_peaking` | OVL.TXT `g[63]` | whether peaking is even switched on |
+| `ovl_gate_false` | OVL.TXT `g[64]` | gate said no while LV was up |
+| `ovl_redraw_skip` | OVL.TXT `g[65]` | ...and the destructive wipe was skipped |
+
+The HUD gained a third line:
+
+```
+mi<addr> mn<u> mo<u> fc<d>
+```
+
+One photograph of the LV frame now answers both open questions: `mi` non-zero
+means the mirror is live and the three overlays are actually running; `fc1`
+means false colour is eating the zebra branch; `mo` climbing with `mn` at zero
+means the draw path is healthy and anything still invisible is geometry.
+
+The 自省 page's fourth row changed from `缓冲` (`ovl_bvram_null`, always 0) to
+`镜像` (`有`/`无`).  A counter that has never moved does not earn a row; the
+one bit that decides whether three features exist does.
+
+### 11.24.7 Build result
+
+| Item | Value |
+|---|---|
+| `autoexec.bin` | **367744 B** (+4384 vs step 94) |
+| MD5 | `02f05e597fbb7680322d9ce7f508b22b` |
+| XOR32 | 0 |
+| `build_id` | `a949250` (= HEAD) |
+| font | 22×22, **130** glyphs, 11440 B |
+| strings | `ML 5DS 1.1.4 s95` |
+| `MAKE_EXIT` | 2 (modules stage only, `rst2html` absent - unchanged) |
+
+### 11.24.8 Verification checklist
+
+1. **Zebra.** 拍摄 page: 叠加显示 = 开, 斑马纹 = 开, 伪彩 = 关.  Point at a
+   window.  Stripes should appear and **stay** - no alternating with Canon.
+2. **Peaking.** 对焦峰值 = 开, half-press and rack focus.  Edges should light up.
+3. **HUD line 3.** `mi` must be non-zero.  If it reads `mi0` the allocation
+   still failed - send the photo, and `07m3a`/`07m4`/`07m5` in B2.TXT says
+   which allocator refused.
+4. **Flicker.**  Watch the LV frame for ten seconds.  The overlays should be
+   continuously present.  A brief dropout on half-press or menu open is
+   expected; a ~1 Hz alternation is not.
+5. **自省 page.** 镜像 should read 有.
