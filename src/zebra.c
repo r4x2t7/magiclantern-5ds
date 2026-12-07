@@ -255,6 +255,33 @@ volatile uint32_t ovl_gate_false;    /* !zebra_should_run() with LV still up */
 volatile uint32_t ovl_redraw_skip;   /* ...where the destructive redraw was skipped */
 volatile uint32_t ovl_zd_ok;         /* draw_zebras(): `zd` was true, body ran */
 
+/* Step 97: the last stretch - "it drew" versus "it drew something visible".
+ *
+ * The 2026-12-07 23:31 card read settles step 95 completely: mirror_ptr is a
+ * real address, mirror_null is 0, mirror_ok is 1096 and zd_ok is 365.  So
+ * draw_zebras() has been running its body a third of a thousand times and the
+ * screen still showed nothing.  Between "the body ran" and "a pixel changed"
+ * there are exactly two questions, and these two counters answer both:
+ *
+ *   ovl_zebra_words - how many 4-pixel words the luma test actually painted.
+ *     Zero means the Y byte read from the LV frame never crossed either
+ *     threshold, i.e. the sampling geometry is wrong.  Non-zero means the
+ *     decision was made and the pixels went somewhere.
+ *
+ *   ovl_zebra_buf - the address those pixels went to.  On a DIGIC 6 body the
+ *     overlay is an 8-bit palette-index surface (bmp_vram_indexed, 960x540),
+ *     and refresh_yuv_from_rgb() is what turns it into the RGBA layer the
+ *     compositor shows.  draw_zebras() used bmp_vram_real(), which on this
+ *     body is rgb_vram_info->bitmap_data - the *RGBA* surface, 32 bits per
+ *     pixel.  Writing 16-bit YUV colour words into it is neither the right
+ *     buffer nor the right format, and the next 20 Hz refresh overwrote the
+ *     whole thing anyway.  bmp_vram() is the indexed buffer, and the packing
+ *     in this file (BMPPITCH bytes per row, four palette bytes per word,
+ *     `c | c << 8`) has been written for it all along.
+ */
+volatile uint32_t ovl_zebra_words;   /* words painted by the last draw_zebras() */
+volatile uint32_t ovl_zebra_buf;     /* ...and the buffer they went into */
+
 #define ZEBRAS_IN_QUICKREVIEW (global_draw > 1)
 #define ZEBRAS_IN_LIVEVIEW (global_draw & 1)
 
@@ -896,7 +923,7 @@ static void FAST draw_zebras_raw_lv()
 {
     if (!raw_update_params()) return;
 
-    uint8_t * const bvram = bmp_vram_real();
+    uint8_t * const bvram = bmp_vram_overlay();
     if (!bvram) return;
     uint8_t * const bvram_mirror = get_bvram_mirror();
     if (!bvram_mirror) return;
@@ -1318,11 +1345,34 @@ static int zebra_digic_dirty = 0;
 
 static void draw_zebras( int Z )
 {
-    uint8_t * const bvram = bmp_vram_real();
+    /* Step 97: bmp_vram_overlay(), not bmp_vram_real().
+     *
+     * On DIGIC 4/5 (5D3 and everything upstream tested this file on) the BMP
+     * buffer Canon hands out *is* the surface the LCD shows, so bmp_vram_real()
+     * and bmp_vram() were the same address and the distinction never mattered.
+     * On DIGIC 6/7 with FEATURE_VRAM_RGBA they are two different things:
+     *
+     *   bmp_vram()         -> bmp_vram_indexed + BMP_HDMI_OFFSET
+     *                         the 960x540 8-bit palette surface ML draws into
+     *   bmp_vram_real()    -> rgb_vram_info->bitmap_data + BMP_HDMI_OFFSET
+     *                         the 960x540 32-bit RGBA layer the compositor reads
+     *
+     * and refresh_yuv_from_rgb() converts the first into the second.  Every
+     * write below is one palette byte per pixel (b_row is uint32_t* and holds
+     * four pixels, BMPPITCH is 960 bytes = 960 pixels, zebra_color_word_row()
+     * packs the same byte four times) - so this function has always been
+     * written for the indexed surface.  Pointing it at the RGBA one wrote 16
+     * bits of YUV colour word per pixel into a 32-bit buffer, and the 20 Hz
+     * refresh then overwrote all 518400 pixels from the indexed buffer anyway.
+     * That is why zd_ok climbed to 365 with an empty screen. */
+    uint8_t * const bvram = bmp_vram_overlay();
+    int painted = 0;
+    if (!bvram) { ovl_zebra_words = 0; return; }
     int zd = Z && zebra_draw && (lv_luma_is_accurate() || PLAY_OR_QR_MODE) && (zebra_rec || NOT_RECORDING); // when to draw zebras
     if (zd)
     {
         ovl_zd_ok++;
+        ovl_zebra_buf = (uint32_t)(uintptr_t) bvram;
         #ifdef FEATURE_RAW_ZEBRAS
         if (RAW_ZEBRA_ENABLE && can_use_raw_overlays())
         {
@@ -1546,15 +1596,21 @@ static void draw_zebras( int Z )
                     {
                         BP = MP = color_over;
                         BN = MN = color_over_2;
+                        painted++;
                     }
                     else if (unlikely(p0 < zll))
                     {
                         BP = MP = color_under;
                         BN = MN = color_under_2;
+                        painted++;
                     }
                     else
                         BN = MN = BP = MP = 0;
                 }
+
+                /* Step 97: the RGB path paints through nine different
+                 * branches; one test after the chain counts all of them. */
+                if (zebra_colorspace == 1 && !EXT_MONITOR_RCA && BP) painted++;
                     
                 #undef MP
                 #undef BP
@@ -1563,6 +1619,11 @@ static void draw_zebras( int Z )
             }
         }
     }
+
+    /* Step 97: zero here means the luma test never fired on a single pixel -
+     * the geometry / threshold question.  Non-zero means the decision was
+     * made and ovl_zebra_buf names where the pixels went. */
+    ovl_zebra_words = (uint32_t) painted;
 }
 #endif
 
@@ -1867,16 +1928,31 @@ draw_zebra_and_focus( int Z, int F )
     if (unlikely(!get_global_draw())) return 0;
     ovl_draw_pass++;
 
-    uint8_t * const bvram = bmp_vram_real();
+    uint8_t * const bvram = bmp_vram_overlay();
     if (unlikely(!bvram)) { ovl_bvram_null++; return 0; }
     if (unlikely(!bvram_mirror)) { ovl_mirror_null++; return 0; }
     ovl_mirror_ok++;
+
+    /* Step 97: everything below paints palette bytes into the indexed surface,
+     * and only refresh_yuv_from_rgb() turns that into pixels on the LCD.  Until
+     * now the flag was set by whoever else drew something (the LV HUD line), so
+     * an overlay could be a frame or two behind the image it describes - or,
+     * with the HUD off, never converted at all. */
+    ml_refresh_display_needed = 1;
     
     #ifdef FEATURE_ZEBRA
     draw_zebras(Z);
     #endif
     
     #ifdef FEATURE_FOCUS_PEAK
+    /* Step 97: focus_peaking_disp == 1 means "draw peaking from Canon's display
+     * filter chain" - the CONFIG_DISPLAY_FILTERS path that 5D3 has and this
+     * body does not.  Upstream still ships the early return, so on a body
+     * without display filters setting that option silently disables peaking
+     * altogether: the hiprio task draws nothing and nothing else ever will.
+     * Compile the branch out instead of trusting a config value the user can
+     * reach from the menu. */
+    #ifdef CONFIG_DISPLAY_FILTERS
     if (focus_peaking && focus_peaking_disp && !EXT_MONITOR_CONNECTED)
     {
         if (lv) 
@@ -1889,6 +1965,9 @@ draw_zebra_and_focus( int Z, int F )
             peak_disp_filter(); return 0; 
         }
     }
+    #else
+    (void) focus_peaking_disp;
+    #endif
 
     static int thr = 50;
     static int thr_increment = 1;
@@ -4935,7 +5014,7 @@ static void show_overlay()
     }
 
     get_yuv422_vram();
-    uint8_t * const bvram = bmp_vram_real();
+    uint8_t * const bvram = bmp_vram_overlay();
     if (!bvram) return;
     
     clrscr();
@@ -5163,6 +5242,14 @@ void bringup_overlay_gates(uint32_t *g)
     g[63] = (uint32_t) focus_peaking;
     g[64] = ovl_gate_false;
     g[65] = ovl_redraw_skip;
+
+    /* Step 97: the two numbers that separate "it drew" from "it showed".  If
+     * zebra_words climbs while the screen stays empty, the pixels are going to
+     * a buffer nobody composites - which is what bmp_vram_real() was on this
+     * body.  zebra_buf is the address they went to, so the two together name
+     * the bug without another guess. */
+    g[66] = ovl_zebra_words;
+    g[67] = ovl_zebra_buf;
 }
 
 /* Step 74: RAM-only dirty handshake.  The GUI hook must never touch the card
@@ -5216,3 +5303,201 @@ void bringup_set_peaking(int v)
 }
 
 int bringup_get_peaking(void) { return focus_peaking; }
+
+/* ---- Step 97: the 功能 page's control table ------------------------------
+ *
+ * Step 96 gave that page a read-only browser of upstream's menu tree: sixteen
+ * menus, fifty-nine entries, every value visible and none of them changeable.
+ * That answered "what does ML have" and not "make my zebras appear", and the
+ * overlays stayed off because the only place to switch them on was Canon's own
+ * menu path, which this port does not route to ML.
+ *
+ * So the page becomes a control panel: thirteen rows, each one a real int32
+ * that a real draw path reads, adjusted from the camera's own navigator keys.
+ * The table lives here rather than in bmp.c because most of these variables
+ * are `static CONFIG_INT` in this file - the same reason bringup_set_peaking()
+ * exists - and because keeping the whole set in one place is what stops the
+ * menu from growing a row that quietly changes nothing.
+ *
+ * Nothing below touches a Canon property, a DIGIC register or a task
+ * notification: every row is a RAM write into an ML configuration variable,
+ * followed by the same bringup_config_dirty handshake the two switches above
+ * already use (the parked task turns it into a config_save() on the card).
+ * The two exceptions are rows 11 and 12, which are actions, not values. */
+
+enum
+{
+    BCTL_ZEBRA = 0,
+    BCTL_ZHI,
+    BCTL_ZLO,
+    BCTL_PEAK,
+    BCTL_PEAKC,
+    BCTL_PEAKT,
+    BCTL_FALSE,
+    BCTL_FCPAL,
+    BCTL_HIST,
+    BCTL_WAVE,
+    BCTL_SPOT,
+    BCTL_SAVE,
+    BCTL_SDBENCH,
+    BCTL_COUNT
+};
+
+/* The two actions write to the parked task, not to the card: a key handler
+ * that called config_save() or opened an 8 MB test file would be doing exactly
+ * what CONFIG_BRINGUP_NO_CARD_EARLY exists to prevent.  These four live in
+ * init.c next to that task. */
+extern volatile int sd_bench_request;   /* 1 = run the SD benchmark */
+extern volatile int sd_bench_state;     /* 0 idle, 1 running, 2 done */
+extern volatile int sd_bench_wr_x10;    /* write MB/s x 10 */
+extern volatile int sd_bench_rd_x10;    /* read  MB/s x 10 */
+
+int bringup_ctl_count(void) { return BCTL_COUNT; }
+
+const char * bringup_ctl_label(int i)
+{
+    static const char *n[BCTL_COUNT] =
+    {
+        "斑马纹", "上限", "下限", "对焦峰值", "峰值颜色", "阈值",
+        "伪彩",   "伪彩板", "直方图", "波形",  "点测光", "保存",
+        "测速"
+    };
+    return (i >= 0 && i < BCTL_COUNT) ? n[i] : "";
+}
+
+int bringup_ctl_action(int i) { return i == BCTL_SAVE || i == BCTL_SDBENCH; }
+
+static int * bringup_ctl_ptr(int i)
+{
+    switch (i)
+    {
+        case BCTL_ZEBRA: return &zebra_draw;
+        case BCTL_ZHI:   return &zebra_level_hi;
+        case BCTL_ZLO:   return &zebra_level_lo;
+        case BCTL_PEAK:  return &focus_peaking;
+        case BCTL_PEAKC: return &focus_peaking_color;
+        case BCTL_PEAKT: return &focus_peaking_pthr;
+        case BCTL_FALSE: return &falsecolor_draw;
+        case BCTL_FCPAL: return &falsecolor_palette;
+        case BCTL_HIST:  return &hist_draw;
+        case BCTL_WAVE:  return &waveform_draw;
+        case BCTL_SPOT:  return &spotmeter_draw;
+    }
+    return 0;
+}
+
+static int bringup_ctl_min(int i) { return i == BCTL_PEAKT ? 1 : 0; }
+
+static int bringup_ctl_max(int i)
+{
+    switch (i)
+    {
+        case BCTL_ZHI:
+        case BCTL_ZLO:   return 100;
+        case BCTL_PEAKC: return 7;
+        case BCTL_PEAKT: return 20;
+        case BCTL_FCPAL: return 5;
+        case BCTL_HIST:  return 2;
+    }
+    return 1;
+}
+
+static int bringup_ctl_step(int i)
+{
+    /* Zebra thresholds are percentages; 5 is the useful granularity and
+     * matches the step upstream's pickbox uses. */
+    return (i == BCTL_ZHI || i == BCTL_ZLO) ? 5 : 1;
+}
+
+/* The value column.  "开"/"关" for the switches, a letter for the peaking
+ * colour (upstream's own R/G/B/C/M/Y order), a number otherwise. */
+void bringup_ctl_value(int i, char *out, int outsz)
+{
+    out[0] = 0;
+    if (i < 0 || i >= BCTL_COUNT) return;
+
+    if (bringup_ctl_action(i))
+    {
+        if (i == BCTL_SAVE)    snprintf(out, outsz, "SET");
+        else if (sd_bench_state == 1) snprintf(out, outsz, "..");
+        else if (sd_bench_state == 2)
+            snprintf(out, outsz, "%d.%d/%d.%d",
+                     sd_bench_wr_x10 / 10, sd_bench_wr_x10 % 10,
+                     sd_bench_rd_x10 / 10, sd_bench_rd_x10 % 10);
+        else                   snprintf(out, outsz, "--");
+        return;
+    }
+
+    int v = *bringup_ctl_ptr(i);
+
+    if (i == BCTL_PEAKC)
+    {
+        static const char *c[8] = { "R", "G", "B", "C", "M", "Y", "C1", "C2" };
+        snprintf(out, outsz, "%s", (v >= 0 && v < 8) ? c[v] : "?");
+        return;
+    }
+
+    if (bringup_ctl_min(i) == 0 && bringup_ctl_max(i) == 1)
+    {
+        snprintf(out, outsz, "%s", v ? "开" : "关");
+        return;
+    }
+
+    if (i == BCTL_HIST)
+    {
+        snprintf(out, outsz, "%s", v == 2 ? "RGB" : (v ? "亮度" : "关"));
+        return;
+    }
+
+    snprintf(out, outsz, "%d", v);
+}
+
+/* One increment, one decrement or one action.  Returns 1 when the value
+ * actually changed, so the caller knows whether to repaint. */
+int bringup_ctl_step_value(int i, int dir)
+{
+    if (i < 0 || i >= BCTL_COUNT) return 0;
+
+    if (bringup_ctl_action(i))
+    {
+        if (i == BCTL_SAVE)
+        {
+            /* Same handshake as every other toggle in this port. */
+            bringup_config_dirty = 1;
+            return 1;
+        }
+        if (sd_bench_state != 1) sd_bench_request = 1;
+        return 1;
+    }
+
+    int *p = bringup_ctl_ptr(i);
+    if (!p) return 0;
+
+    int lo = bringup_ctl_min(i), hi = bringup_ctl_max(i);
+    int v  = *p + dir * bringup_ctl_step(i);
+
+    /* Wrap rather than clamp: the 0..1 switches are the common case and a
+     * clamp there means "press down forever and nothing happens". */
+    if (v > hi) v = lo;
+    if (v < lo) v = hi;
+
+    if (*p == v) return 0;
+    *p = v;
+
+    /* Zebra and false colour share one draw slot upstream -
+     * `if (falsecolor_draw) draw_false_downsampled(); else
+     * draw_zebra_and_focus();` - so enabling one while the other is on looks
+     * exactly like "zebra is broken".  Turning one on turns the other off. */
+    if (i == BCTL_ZEBRA && v)     falsecolor_draw = 0;
+    if (i == BCTL_FALSE && v)     zebra_draw = 0;
+
+    /* Step 74's rule: wipe the stale overlay at once.  Once a draw switch goes
+     * to 0 the hiprio task stops painting but never erases, so the pixels stay
+     * on screen until LV is left and re-entered.  clrscr() only clears ML's
+     * indexed buffer, so Canon's own UI is untouched. */
+    clrscr();
+    ml_refresh_display_needed = 1;
+
+    bringup_config_dirty = 1;
+    return 1;
+}

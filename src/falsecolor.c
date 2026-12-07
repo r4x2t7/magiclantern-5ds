@@ -53,7 +53,13 @@ void draw_false_downsampled( void )
     }
 
     //~ bvram_mirror_init();
-    uint8_t * const bvram = bmp_vram_real();
+    /* Step 97: the indexed overlay surface, not the RGBA compositor layer.
+     * false_colour[][] holds palette indices, this loop writes two of them per
+     * uint16_t and reads luma from the LV frame - it has always been written
+     * for the 8-bit surface that refresh_yuv_from_rgb() converts.  Pointing it
+     * at rgb_vram_info->bitmap_data wrote index bytes into a 32-bit RGBA
+     * surface, and the 20 Hz refresh replaced them from the indexed buffer. */
+    uint8_t * const bvram = bmp_vram_overlay();
     if (!bvram) return;
     uint8_t * const bvram_mirror = get_bvram_mirror();
     if (!bvram_mirror) return;

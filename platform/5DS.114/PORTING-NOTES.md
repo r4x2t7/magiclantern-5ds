@@ -3436,3 +3436,189 @@ bounded is printed as a number rather than indexed.
 `autoexec.bin` is deliberately **step 95, not step 96**.  Two variables in one
 flash is the mistake this port has already paid for twice; if step 95 turns the
 overlays on, that is a clean result, and step 96 is then a separate question.
+
+---
+
+## 11.26 Step 97 (2026-12-08) - the overlays drew into a buffer nobody reads
+
+### 11.26.1 What the tester said
+
+> `还是不行啊，之前不是有一份1-8的自省文件嘛，结合固件逆向你移植功能吧。你直接移植5d3估计不太行，所以结合自省文件把，我要睡觉了，你开任务模式把，多做点功能`
+
+Two instructions in one sentence, and both matter:
+
+* **"你直接移植5d3估计不太行"** - 5D3's LV pipeline is built on
+  `CONFIG_DISPLAY_FILTERS`, `CONFIG_CAN_REDIRECT_DISPLAY_BUFFER` and a
+  YUV422 display buffer ML can hand back to Canon. This body has none of
+  those switches (11.25.3), so copying 5D3's approach would produce code that
+  compiles and cannot work. The tester had already worked that out.
+* **"结合自省文件"** - use what the body itself reported, not what the
+  reference camera's source assumes.
+
+### 11.26.2 The card had already answered it
+
+`OVL.TXT` from the 2026-12-07 23:31 run, 68 values, read against step 95's
+claims:
+
+| counter | value | reading |
+|---|---|---|
+| `mirror_ptr` | `0x00E7818C` | the mirror allocated |
+| `mirror_null` | `0` | the second guard never fired |
+| `mirror_ok` | `1096` | `draw_zebra_and_focus()` passed both guards 1096 times |
+| `zd_ok` | **`365`** | `draw_zebras()` ran its body 365 times |
+
+So step 95 was correct and complete: the mirror is real, the draw path is
+reached, the luma gate is satisfied (`luma_gate = 1`). And the screen was still
+empty. The remaining question was no longer "does it draw" but "where do the
+pixels go", and the same file answered that too:
+
+| counter | value | meaning |
+|---|---|---|
+| `lv_frame_disp` | `0x7F81E800` | `YUV422_LV_BUFFER_DISPLAY_ADDR`, the constant |
+| `lv_frame_raw` | `0x7F035800` | what `DispVCtrl + 0x78` actually named this boot |
+| `vram_lv_ptr` | `0x7F035800` | what `get_yuv422_vram()->vram` returns |
+| `lv_pitch` | `0x0F00` = 3840 | 1920x1080, 2 bytes per pixel |
+| `lv_width` / `lv_height` | `1920` / `1080` | full-resolution LV frame |
+
+The **source** side is consistent (raw frame == `get_yuv422_vram()`, 1920x1080,
+pitch 3840) which is why the histogram is accurate. The **destination** side was
+the bug.
+
+### 11.26.3 `bmp_vram_real()` is not the surface the LCD shows on DIGIC 6
+
+Two different buffers, and this port only has one of them:
+
+| function | returns | format |
+|---|---|---|
+| `bmp_vram()` | `bmp_vram_indexed + BMP_HDMI_OFFSET` | 960x540, **8-bit palette index** |
+| `bmp_vram_real()` | `rgb_vram_info->bitmap_data + BMP_HDMI_OFFSET` | 960x540, **32-bit RGBA** |
+
+`refresh_yuv_from_rgb()` converts the first into the second, twenty times a
+second, and `osd_present()` hands the second to the compositor. `bmp_printf()`
+and `bmp_fill()` draw into the indexed buffer - which is why the menu, the HUD
+line and the histogram all appear.
+
+`draw_zebras()` was written for the indexed buffer all along. The evidence is in
+the code itself: `BMPPITCH` is 960 **bytes** and a row pointer is
+`uint32_t *`, so one word is four pixels; `zebra_color_word_row()` packs the
+same byte four times (`c | c << 8`); `false_colour[][]` holds palette indices
+(`0x0E`, `0x09`, `0x31`); `focus_found_pixel()` writes two `uint16_t` halves,
+i.e. two adjacent palette pixels. Every one of those is a byte-per-pixel
+assumption.
+
+On DIGIC 4/5 `bmp_vram_real()` *is* the visible buffer, so the distinction never
+existed and upstream's `bmp_vram_real()` was correct there. On this body it
+pointed 16-bit YUV colour words at a 32-bit RGBA surface, and then the next
+20 Hz refresh rewrote all 518400 pixels from the indexed buffer anyway. That is
+exactly "`zd_ok` climbs, screen stays clean".
+
+Fix: `bmp_vram_overlay()` in `bmp.c` - the indexed surface with a real NULL
+check (`bmp_vram()` adds `BMP_HDMI_OFFSET` unconditionally, so a failed
+allocation would return `0x71B8`, a non-NULL pointer into low memory). Used by:
+
+* `zebra.c` `draw_zebras()` - zebras
+* `zebra.c` `draw_zebra_and_focus()` - focus peaking
+* `zebra.c` `draw_zebras_raw_lv()` - raw zebras (feature off, kept consistent)
+* `zebra.c` `show_overlay()` - the saved-overlay player
+* `falsecolor.c` `draw_false_downsampled()` - false colour
+
+`draw_zebra_and_focus()` now also sets `ml_refresh_display_needed = 1` after the
+guards, so the conversion happens on the frame the overlay was drawn for rather
+than whenever the HUD text next triggered one.
+
+### 11.26.4 Two more things the self-inspection paid for
+
+**`focus_peaking_disp`** is `#define`d to 0 unless `CONFIG_DISPLAY_FILTERS &&
+FEATURE_FOCUS_PEAK_DISP_FILTER` (zebra.c:410-416), so the early return that
+expects Canon's display-filter chain was already dead code here. Step 97 makes
+that explicit with an `#ifdef` instead of relying on a macro that happens to be
+zero - the day someone defines the switch, the branch must not come back
+without the chain it needs.
+
+**Zebra and false colour share one draw slot**:
+`if (falsecolor_draw) draw_false_downsampled(); else draw_zebra_and_focus();`.
+Turning false colour on therefore stops zebras and peaking, and the reverse.
+The control panel enforces the exclusion in both directions so "zebra is
+broken" cannot be produced by a setting three rows away.
+
+### 11.26.5 The 功能 page becomes a control panel (thirteen rows)
+
+Step 96 shipped a read-only browser of upstream's menu tree - sixteen menus,
+fifty-nine entries, nothing changeable - which answered "what does ML have" and
+not "make my zebras appear". The only place an overlay could be switched on was
+a menu this port does not route to.
+
+`bringup_ctl_*` in `zebra.c` is now the single table, for the same reason
+`bringup_set_peaking()` exists: most of these variables are `static CONFIG_INT`
+there, so no other translation unit can see them.
+
+| # | label | variable | range |
+|---|---|---|---|
+| 0 | 斑马纹 | `zebra_draw` | 0/1 |
+| 1 | 上限 | `zebra_level_hi` | 0..100, step 5 |
+| 2 | 下限 | `zebra_level_lo` | 0..100, step 5 |
+| 3 | 对焦峰值 | `focus_peaking` | 0/1 |
+| 4 | 峰值颜色 | `focus_peaking_color` | 0..7 (R G B C M Y C1 C2) |
+| 5 | 阈值 | `focus_peaking_pthr` | 1..20 |
+| 6 | 伪彩 | `falsecolor_draw` | 0/1 |
+| 7 | 伪彩板 | `falsecolor_palette` | 0..5 |
+| 8 | 直方图 | `hist_draw` | 0 off / 1 luma / 2 RGB |
+| 9 | 波形 | `waveform_draw` | 0/1 |
+| 10 | 点测光 | `spotmeter_draw` | 0/1 |
+| 11 | 保存 | `config_save()` via the dirty flag | action |
+| 12 | 测速 | SD benchmark | action |
+
+Keys on that page: **UP/DOWN** adjust (`BGMT_PRESS_UP 0x36`,
+`BGMT_PRESS_DOWN 0x3d`), **SET** next row, **INFO** step/run, **LEFT/RIGHT**
+still walk the tab strip. UP/DOWN are consumed only on this page, so Canon's own
+LV navigation is unchanged everywhere else. Five rows visible, thirteen behind a
+scroll window.
+
+Every row is a RAM write into an ML variable followed by the same
+`bringup_config_dirty` handshake the two old switches used; the parked task
+turns that into one `config_save()` on the card. No key press touches the card.
+
+### 11.26.6 The SD benchmark, natively
+
+`bench.mo` builds (step 95b) but cannot be loaded: the loader, the relocation
+and the module task are upstream code that has never run on this body. Its job,
+though, is only to call `FIO_*` - which this port already links.
+
+`sd_bench_run()` in `init.c` writes 16 MB in 64 KB chunks to
+`ML/DATA/SPDTEST.BIN`, reads it back, removes it, and reports MB/s x 10 for
+both. It runs from the parked init task, never from the key handler: the menu
+sets `sd_bench_request`, and the park loop - now ten 500 ms slices instead of
+one 5 s sleep, so the 5 s cadence is unchanged but a request starts within
+0.5 s - picks it up. 64 KB because below the card's write granularity a
+"sequential" test measures the buffer cache; the allocator falls back to a 4 KB
+static buffer if `_AllocateMemory` refuses.
+
+This is the one feature that cannot be ported from 5D3 at all - 5D3 has no UHS
+SD slot. The number this prints is the reason the port exists.
+
+### 11.26.7 Build result
+
+```
+autoexec.bin   372544 B
+md5            52ae7fcc00171f3fb794cfe14ab84fc5  (pre-notes build)
+XOR            0x00000000
+build tag      s97
+CJK font       145 glyphs / 12760 B / 22x22
+```
+
+### 11.26.8 Verification checklist
+
+1. Power on, LV, press TRASH, **LEFT/RIGHT** to 功能.
+2. `zebra words` in the note band must be **non-zero** and `buf` must be a
+   `0x...` value ending in a multiple of 4 - if words stays 0, the luma test
+   never fired and the geometry is the next suspect.
+3. **斑马纹 = 开**, 上限 95: point at a blown highlight - red diagonal stripes.
+   下限 10: point at shadow - blue stripes.
+4. **对焦峰值 = 开**, 峰值颜色 R: edges of an in-focus subject light up red.
+5. **伪彩 = 开** (this turns 斑马纹 off by design): the frame becomes a
+   false-colour map.
+6. **测速**: press INFO on row 12; within a second the note band shows
+   `running`, then `write x.y / read x.y MB/s`. `B2.TXT` gains
+   `BS write ms` / `BS read ms` / `BS wr x10` / `BS rd x10`.
+7. The 自省 page's third note line shows `zwords` / `zbuf` / `zd` live, which
+   is the same evidence without pulling the card.

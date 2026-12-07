@@ -921,7 +921,7 @@ void boot_log_hex(const char *label, unsigned int v)
 static void ovl_dump(void)
 {
     extern void bringup_overlay_gates(uint32_t *g);
-    uint32_t g[66];
+    uint32_t g[68];
     bringup_overlay_gates(g);
 
     /* Step 74 logged the LV frame addresses and the luma gate inputs.
@@ -934,7 +934,7 @@ static void ovl_dump(void)
     /* Step 93 adds the six counters that sit between "the gate said yes" and
      * "draw_zebra_and_focus() was called" - the stretch the 2026-12-07 card
      * narrowed the zebra bug down to. */
-    static const char *name[66] = {
+    static const char *name[68] = {
         "global_draw", "zebra_draw", "lv", "lv_paused",
         "lv_disp_mode", "gui_state", "gui_mode", "display_on",
         "bmp_is_on", "job_ready", "LVApp_dialog", "get_global_draw",
@@ -951,13 +951,14 @@ static void ovl_dump(void)
         "loop_iter", "reached_draw", "lv_gate", "lv_fallback",
         "mz_gate", "bvram_null", "zd_ok",
         "mirror_ptr", "mirror_null", "mirror_ok", "falsecolor",
-        "peaking", "gate_false", "redraw_skip"
+        "peaking", "gate_false", "redraw_skip",
+        "zebra_words", "zebra_buf"
     };
 
     char line[96];
-    char buf[6200];
+    char buf[6400];
     int len = 0;
-    for (int i = 0; i < 66; i++)
+    for (int i = 0; i < 68; i++)
     {
         int n = snprintf(line, sizeof(line), "%s = 0x%08X\n", name[i], g[i]);
         if (n < 0) n = 0;
@@ -979,6 +980,120 @@ static void ovl_dump(void)
     }
 }
 #endif
+
+/* =====================================================================
+ * Step 97 - the SD card benchmark.
+ *
+ * "发挥一下 5DS 真正的能力，5D3 不支持高速 SD 啊咱们支持高速 SD 卡" is the one
+ * requirement that no amount of upstream porting answers: ML's own SD speed
+ * test is a module (bench.mo) whose job is to call the same FIO_* entry points
+ * this port already links against.  Modules are not loadable here yet - the
+ * loader, the relocation and the module task are all upstream code that has
+ * never run on this body - so the test is done natively instead: one file, one
+ * sequential write, one sequential read, both through the card driver Canon
+ * itself uses.
+ *
+ * It runs from the parked init task and never from a key handler: opening a
+ * 16 MB file from the GUI task is precisely the kind of card I/O that
+ * CONFIG_BRINGUP_NO_CARD_EARLY exists to keep out of Canon's way.  The menu
+ * only sets sd_bench_request; the numbers come back in sd_bench_*_x10 so they
+ * can be printed as "12.3 MB/s" without floating point.
+ * ===================================================================== */
+volatile int sd_bench_request;   /* 1 = run it on the next parked-task tick */
+volatile int sd_bench_state;     /* 0 idle, 1 running, 2 done              */
+volatile int sd_bench_wr_x10;    /* write MB/s x 10                        */
+volatile int sd_bench_rd_x10;    /* read  MB/s x 10                        */
+
+#define SD_BENCH_CHUNK  (64 * 1024)
+#define SD_BENCH_CHUNKS 256                     /* 16 MB total */
+#define SD_BENCH_FILE   "ML/DATA/SPDTEST.BIN"
+
+static void sd_bench_run(void)
+{
+    extern void *_AllocateMemory(size_t size);
+    extern int get_ms_clock(void);
+
+    sd_bench_state  = 1;
+    sd_bench_wr_x10 = 0;
+    sd_bench_rd_x10 = 0;
+
+    /* 64 KB chunks, not 4 KB: below the card's own erase/write granularity a
+     * "sequential" test measures the buffer cache, not the media.  Falling
+     * back to 4 KB keeps the feature working on a body whose allocator is
+     * already carrying the BMP mirror. */
+    int chunk = SD_BENCH_CHUNK;
+    uint8_t *buf = (uint8_t *) _AllocateMemory(chunk);
+    if (!buf)
+    {
+        static uint8_t small[4096];
+        buf = small;
+        chunk = sizeof(small);
+    }
+
+    for (int i = 0; i < chunk; i++) buf[i] = (uint8_t)(i * 31);
+
+    int chunks = (16 * 1024 * 1024) / chunk;
+    boot_log_hex("BS chunk", (unsigned int) chunk);
+    boot_log_hex("BS chunks", (unsigned int) chunks);
+
+    /* --- write --- */
+    {
+        FILE *f = FIO_CreateFile(SD_BENCH_FILE);
+        if (!f)
+        {
+            boot_log("BS create FAILED");
+            sd_bench_state = 2;
+            return;
+        }
+        int t0 = get_ms_clock();
+        for (int i = 0; i < chunks; i++)
+        {
+            if (FIO_WriteFile(f, buf, chunk) != chunk)
+            {
+                boot_log_hex("BS write short at", (unsigned int) i);
+                break;
+            }
+        }
+        FIO_CloseFile(f);
+        int dt = get_ms_clock() - t0;
+        boot_log_hex("BS write ms", (unsigned int) dt);
+        if (dt > 0)
+            sd_bench_wr_x10 = (int)(((long long) chunks * chunk * 10000 / 1024 / 1024) / dt);
+    }
+
+    /* --- read --- */
+    {
+        FILE *f = FIO_OpenFile(SD_BENCH_FILE, O_RDONLY | O_SYNC);
+        if (f)
+        {
+            int t0 = get_ms_clock();
+            int got = 0;
+            for (int i = 0; i < chunks; i++)
+            {
+                int want = chunk, done = 0;
+                while (done < want)
+                {
+                    int n = FIO_ReadFile(f, buf + done, want - done);
+                    if (n <= 0) break;
+                    done += n;
+                }
+                if (done < want) break;
+                got += done;
+            }
+            FIO_CloseFile(f);
+            int dt = get_ms_clock() - t0;
+            boot_log_hex("BS read ms", (unsigned int) dt);
+            if (dt > 0 && got > 0)
+                sd_bench_rd_x10 = (int)(((long long) got * 10000 / 1024 / 1024) / dt);
+        }
+        else boot_log("BS reopen FAILED");
+    }
+
+    FIO_RemoveFile(SD_BENCH_FILE);
+    boot_log_hex("BS wr x10", (unsigned int) sd_bench_wr_x10);
+    boot_log_hex("BS rd x10", (unsigned int) sd_bench_rd_x10);
+    sd_bench_state = 2;
+}
 
 /* Bring-up A/B helper: which ML tasks are allowed to exist right now.
  * Temporary - the goal is to confirm or rule out task-table exhaustion. */
@@ -1360,7 +1475,21 @@ static void my_big_init_task()
      * its own", while any "0H alive" line says "survived the park". */
     for (int tick = 0; ; tick++)
     {
-        msleep(5000);
+        /* Step 97: the park sleeps 5 s, but the SD benchmark is started from
+         * a key press and should not wait that long to begin.  Ten half-second
+         * slices keep the 5 s cadence exactly while cutting the latency of a
+         * 测速 request to at most 0.5 s.  The card I/O happens here, in this
+         * task, never in the GUI hook. */
+        for (int w = 0; w < 10; w++)
+        {
+            if (sd_bench_request) break;
+            msleep(500);
+        }
+        if (sd_bench_request)
+        {
+            sd_bench_request = 0;
+            sd_bench_run();
+        }
         /* Step 49: the GUI event sniffer in gui.c only starts logging once the
          * body has settled, so boot-time GUI traffic does not use up its
          * budget before anyone has pressed a key. */

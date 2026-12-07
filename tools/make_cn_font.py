@@ -87,6 +87,12 @@ STRINGS = [
     "真正走到绘制那一行的次数。",
     "镜像为空则不画斑马纹与峰值。",
     "字库里找不到的字形个数。",
+    # page 4 - the control panel (step 97).  Thirteen rows, each one an int32
+    # that a live draw path reads; the value column beside them is either
+    # "开"/"关", a letter (R/G/B/C/M/Y/C1/C2 for the peaking colour) or a
+    # number, so no unit characters are needed here.
+    "上限", "下限", "峰值颜色", "阈值", "伪彩板",
+    "波形", "点测光", "保存", "测速",
 ]
 
 

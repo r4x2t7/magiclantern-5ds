@@ -185,6 +185,14 @@ inline uint8_t *bmp_vram_raw() {
     uint8_t* bmp_vram_idle();
 #endif
 
+/* Step 97: the buffer raw-pixel overlays must write to.
+ *
+ * On DIGIC 4/5 this is simply bmp_vram_real(); on DIGIC 6/7 with
+ * FEATURE_VRAM_RGBA it is the indexed 960x540 surface that
+ * refresh_yuv_from_rgb() converts into the RGBA compositor layer.  Returns
+ * NULL when that surface was never allocated, which bmp_vram() does not do. */
+uint8_t* bmp_vram_overlay(void);
+
 
 #define BMP_TOTAL_WIDTH (BMP_W_PLUS - BMP_W_MINUS)
 #define BMP_TOTAL_HEIGHT (BMP_H_PLUS - BMP_H_MINUS)
