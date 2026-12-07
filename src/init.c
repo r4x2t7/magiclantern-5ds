@@ -1343,15 +1343,17 @@ static void my_big_init_task()
          * budget before anyone has pressed a key. */
         ml_alive_ticks = tick;
 
-        /* Step 80: run the runtime introspection payload ONCE, ~20 s after
-         * boot.  This is the fallback path that needs neither the Debug menu
-         * nor ML/MODULES/5DS_114.sym: if the menu bridge or the module symbol
-         * table is stale, the data still lands on the card.  Deliberately not
-         * in the first ticks - Canon's startup window is where card I/O once
-         * produced Err 70 - and only once, so it does not rewrite five files
-         * every 5 s.  The menu entry in bench can re-run it later (e.g. after
-         * switching to M mode / enabling LiveView) for a different snapshot. */
-        if (tick == 4)
+        /* Step 81: run the runtime introspection payload ONCE, ~30 s after
+         * boot (step 80 used tick==4 / 20 s).  Needs neither the Debug menu
+         * nor ML/MODULES/5DS_114.sym.  Moved later so the tester has time to
+         * get into stills mode and switch LiveView on before the snapshot.
+         * Card I/O is now buffered in src/property.c, so the dump is a few
+         * writes instead of 800+ : step 80's dense per-line writes in FHD
+         * ALL-I movie mode produced Err 70 / black LV on the first on-camera
+         * run (all five files still landed intact).  Only once, so it does
+         * not rewrite five files every 5 s.  The bench menu entry can re-run
+         * it later for a different camera state. */
+        if (tick == 6)
         {
             extern void introspect_run(void);
             introspect_run();

@@ -140,10 +140,13 @@ def parse_manifest(txt):
 def parse_props(txt, prop_names):
     rows = []
     for line in txt.splitlines():
-        m = re.match(r"^\s*(\d+)\s+([0-9A-Fa-f]{8})\s+([0-9A-Fa-f]{8})\s+(\S*)", line)
+        # Step 80 firmware used %08u for the seq column; Canon's vsnprintf has
+        # no %u and printed a literal "u".  Keep those rows (the prop_id and
+        # value are still perfectly valid) so a step-80 dump is not discarded.
+        m = re.match(r"^\s*(\d+|u)\s+([0-9A-Fa-f]{8})\s+([0-9A-Fa-f]{8})\s+(\S*)", line)
         if m:
             rows.append({
-                "seq": int(m.group(1)),
+                "seq": int(m.group(1)) if m.group(1).isdigit() else -1,
                 "prop": int(m.group(2), 16),
                 "value": int(m.group(3), 16),
                 "ascii": m.group(4),
@@ -168,8 +171,11 @@ def parse_hooks(txt):
         if not s or s.startswith("#") or s.startswith("count="):
             continue
         if section == "hooks":
-            m = re.match(r"^(\d+)\s+(\S+)\s+(\d+)", s)
-            if m: hooks.append((int(m.group(1)), m.group(2), int(m.group(3))))
+            # Step 80 printed "u" for the %u counters (Canon vsnprintf has no
+            # %u); map that to -1 = "unknown, %u bug" instead of dropping it.
+            m = re.match(r"^(\d+)\s+(\S+)\s+(\d+|u)", s)
+            if m: hooks.append((int(m.group(1)), m.group(2),
+                                int(m.group(3)) if m.group(3).isdigit() else -1))
         elif section == "tasks":
             m = re.match(r"^(\d+)\s+name=(\S+)\s+entry=(0x[0-9A-Fa-f]+)", s)
             if m: tasks.append((int(m.group(1)), m.group(2), int(m.group(3), 16)))

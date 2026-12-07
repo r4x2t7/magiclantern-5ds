@@ -1452,4 +1452,91 @@ Then run the parser.  Steps 75/76/77/78/79/80 all remain unverified on the
 body; this release is the measurement instrument, not a claimed working
 feature.
 
+---
+
+## 11.10 Step 81 — first on-camera run of step 80, Err 70, and the fixes
+
+**Step 80 ran on the body once (2026-12-07 17:32) and delivered.**  All five
+files landed on `B:/` intact: `INTRO.TXT` (922 B), `PROPS.TXT` (873 B),
+`HOOKS.TXT` (2860 B), `MEMXREF.TXT` (14108 B), `MEMIDX.TXT` (501 B).  The
+screen showed `Introspection dump -> B:/ ...` followed by
+`Done: INTRO/PROPS/HOOKS/MEMXREF/MEMIDX.TXT`, so `introspect_run()` completed.
+Archived under `logs/step80-oncamera-20261207-1732/` with the parser outputs.
+
+**What came back.**  633 RAM->ROM pointer candidates / 400 distinct targets
+(none matching a known `stubs.S` name — all new disassembly candidates),
+41 named Canon tasks with entry addresses (`Cave2*`, `TricEnc*`, `ShootMgr`,
+`Aproc*`, `GuiMainTask`, ...), 52 overlay gates, and 32 prop notifications /
+31 distinct IDs — all resolvable to `PROP_*` names.  `PROP_LV_MOVIE_SELECT=2`
+and `PROP_SHOOTING_MODE=3` confirm the body was in **movie mode / M**.
+ROM strings near the hot targets include `LVZOOM1[%d](%d)` (`0xFE28E9B7`),
+`/ImgPA/ImgPA_HQZoomPostS` (`0xFE280CAC`) and `DST_PrintAddrStore`
+(`0xFE256158`) — exactly the LV/image pipeline area the missing backend
+lives in.  See `INTRO_SUMMARY.md` / `MEMXREF_RESOLVED.TXT`.
+
+**The two defects found.**
+
+1. **`%u` printed the letter `u`.**  Canon's `vsnprintf` has no `%u`
+   (already noted in `src/bmp.c:1050`).  Every unsigned counter in
+   `introspect_run()` — `t_ms`, prop seq, 8 hook counters, task switches,
+   geometry and histogram numbers — became a literal `u`.  The prop IDs and
+   values were still fine, but `introspect_parse.py` initially reported
+   "0 prop events / 0 hooks / PROPS.TXT missing".  Fixed by using `%d`
+   everywhere in `src/property.c`, and the parser now tolerates a `u` seq
+   or counter (maps to `-1` = unknown) so **step-80 dumps remain readable**:
+   re-parsing the archived data yields 32 events / 31 IDs / 8 hooks.
+2. **Err 70 + black LV.**  `intro_create()` called `FIO_RemoveFile()`
+   before `FIO_CreateFile()` — but `FIO_CreateFile()` already removes the
+   old file inside `_FIO_CreateFileEx()` (`src/fio-ml.c:585`), so each of
+   the five files was deleted twice.  Worse, every line was a separate
+   `FIO_WriteFile` (~800 calls, 633 of them for `MEMXREF.TXT`), with
+   `msleep()` calls interleaved.  In FHD 29.97P ALL-I movie mode that dense
+   card I/O collided with Canon's storage tasks: **Err 70 on the shoulder
+   LCD and a black LV image**.  ML's parked task kept ticking to `0x1D`
+   (~145 s) and all five files were written, so this is a Canon-side
+   storage/GUI lockup, not an ML crash and not a damaged card or body —
+   power-cycle (pull the battery) clears it.  Note `lv=0`, `should_run=0`
+   and all LV frame pointers `0` in that dump: LiveView was **not active**,
+   so `MEMIDX.TXT` had no structures to hexdump.
+
+**Step 81 changes.**
+
+| File | Change |
+|---|---|
+| `src/property.c` | 8 KB static output buffer; `intro_put()` appends, `intro_flush()` / `intro_close()` flush at most a few times per file. Removed the redundant `FIO_RemoveFile()`, the per-line `msleep()` calls, and all `%u`. `vsnprintf` now gets `sizeof(line)-1` (Canon writes n+1 bytes). Final `msleep(2000)` -> `500`. |
+| `src/init.c` | Automatic dump moved from `tick==4` (~20 s) to `tick==6` (~30 s) so there is time to leave movie mode and switch LiveView on. |
+| `tools/introspect_parse.py` | Accept `u` in the prop seq column and hook counters, so step-80 data is not discarded. |
+| `PORTING-NOTES.md` | This section. |
+
+Net effect: 5 `FIO_CreateFile` + ~5 `FIO_WriteFile` + 5 `FIO_CloseFile`
+instead of ~800 writes and 10 deletes.  `bench.c` was untouched, so
+`bench.step81.mo` is byte-identical to `bench.step80.mo`; the symbol table
+**must** be updated because `introspect_run` moved from `0x001F0548`
+(step 80) to `0x001F0610` (step 81).
+
+**Build (msys64 make + ARM toolchain override):**
+```
+cd magiclantern-5ds/platform/5DS.114
+/c/msys64/usr/bin/make ARM_BINPATH=/c/Users/jw/arm-toolchain/bin \
+    READELF=/c/Users/jw/arm-toolchain/bin/arm-none-eabi-readelf
+```
+The full `make` also tries to build every module and dies in
+`raw_video/mlv_play` for a missing `rst2html` (python-docutils); the main
+firmware, `build/5DS_114.sym` and the bench module are already complete at
+that point, so the failure is harmless for this port
+(`modules.included` only ships `bench` + `file_man`).
+
+**Assets (flashed to the card):**
+
+| File | Size | MD5 |
+|---|---|---|
+| `autoexec.step81.bin` | 442272 B | `8a82a1d3955ea395aa0f70a24398a308` |
+| `5DS_114.step81.sym` | 35243 B | `b58c818fb0d3cb3cff5db0a7c6bb1fe8` |
+| `bench.step81.mo` | 29332 B | `9abdb774c491c5c024ace4509f6ea0c9` |
+
+Full-file u32 XOR = 0 (bootable).  Step 81 is **not yet verified on the
+body**.  Next run: stills mode (not the movie position), LiveView on, keep
+the camera awake ~40 s, power down, bring the card back; the dump should
+now produce real LV frame pointers in `MEMIDX.TXT` and no Err 70.
+
 

@@ -647,18 +647,54 @@ REGISTER_PROP_HANDLER(PROP_LV_AF_RESULT, NULL);
 
 #define INTRO_DRV "B:/"
 
+/* Step 81: batch the card writes.  Step 80 issued one FIO_WriteFile per line
+ * (MEMXREF.TXT alone was 633 calls, ~800 writes total) and called
+ * FIO_RemoveFile explicitly before every FIO_CreateFile - but FIO_CreateFile
+ * already removes the old file inside _FIO_CreateFileEx().  On the first
+ * on-camera run that dense card I/O in FHD ALL-I movie mode collided with
+ * Canon's storage tasks: Err 70 on the shoulder LCD and a black LV image
+ * (the dump itself completed - "Done: INTRO/..." was on screen and all five
+ * files landed intact).  Now each file is assembled in a static buffer and
+ * flushed only a handful of times; no redundant deletes, no per-line sleeps. */
+#define INTRO_BUF_SIZE 8192
+static char intro_buf[INTRO_BUF_SIZE];
+static int intro_buf_len = 0;
+static FILE * intro_cur = NULL;
+
+static void intro_flush(void)
+{
+    if (intro_cur && intro_cur != (FILE *) -1 && intro_buf_len > 0)
+    {
+        FIO_WriteFile(intro_cur, intro_buf, (size_t) intro_buf_len);
+    }
+    intro_buf_len = 0;
+}
+
 static FILE * intro_create(const char * name)
 {
     char path[24];
     snprintf(path, sizeof(path), "%s%s", INTRO_DRV, name);
-    FIO_RemoveFile(path);
-    return FIO_CreateFile(path);
+    intro_buf_len = 0;
+    intro_cur = FIO_CreateFile(path);   /* removes any old file internally */
+    return intro_cur;
+}
+
+static void intro_close(FILE * f)
+{
+    intro_flush();
+    if (f && f != (FILE *) -1) FIO_CloseFile(f);
+    intro_cur = NULL;
 }
 
 static void intro_put(FILE * f, const char * s)
 {
     if (!f || f == (FILE *) -1 || !s) return;
-    FIO_WriteFile(f, (void *) s, strlen(s));
+    int n = (int) strlen(s);
+    if (n <= 0) return;
+    if (n > INTRO_BUF_SIZE) n = INTRO_BUF_SIZE;
+    if (intro_buf_len + n >= INTRO_BUF_SIZE) intro_flush();
+    memcpy(intro_buf + intro_buf_len, s, (size_t) n);
+    intro_buf_len += n;
 }
 
 static void intro_putf(FILE * f, const char * fmt, ...)
@@ -666,7 +702,8 @@ static void intro_putf(FILE * f, const char * fmt, ...)
     char line[256];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof(line), fmt, ap);
+    /* Canon's vsnprintf writes n+1 bytes (see src/stdio.c), so pass n-1. */
+    vsnprintf(line, sizeof(line) - 1, fmt, ap);
     va_end(ap);
     intro_put(f, line);
 }
@@ -739,7 +776,6 @@ static void intro_memxref(FILE * f)
         {
             intro_putf(f, "0x%08X 0x%08X\n", a, v);
             hits++;
-            if ((hits & 255) == 0) msleep(20);
         }
     }
     intro_putf(f, "# total %d candidates (cap 4096)\n", hits);
@@ -751,7 +787,7 @@ static void intro_memxref(FILE * f)
 static void intro_props(FILE * f)
 {
     intro_put(f, "# seq prop_id value ascii\n");
-    intro_putf(f, "# ring: %d of %d entries, %u notifications seen\n",
+    intro_putf(f, "# ring: %d of %d entries, %d notifications seen\n",
                pw_n, PW_N, pw_total);
 
     int first = (pw_head + PW_N - pw_n) % PW_N;
@@ -767,8 +803,8 @@ static void intro_props(FILE * f)
             a[b] = (c >= 32 && c < 127) ? (char) c : '.';
         }
         a[4] = '\0';
-        intro_putf(f, "%08u %08X %08X %s\n", pw[k].seq, p, v, a);
-        if ((i & 7) == 7) msleep(10);
+        /* Canon's vsnprintf has NO %u (it prints the letter u) - %d only. */
+        intro_putf(f, "%08d %08X %08X %s\n", pw[k].seq, p, v, a);
     }
 }
 #else
@@ -814,10 +850,11 @@ void introspect_run(void)
     /* ---- manifest ---------------------------------------------------- */
     FILE * m = intro_create("INTRO.TXT");
     intro_put(m,
-        "ML 5DS runtime introspection payload (step 80)\n"
-        "READ-ONLY. Triggered from Debug menu after boot. No registers written.\n"
+        "ML 5DS runtime introspection payload (step 81)\n"
+        "READ-ONLY. Auto once ~30 s after boot, or Debug menu. No registers written.\n"
+        "Step 81: buffered card writes, unsigned-printf bug fixed.\n"
         "Parsed by tools/introspect_parse.py -> INTRO_SUMMARY.md\n\n");
-    intro_putf(m, "t_ms=%u\n", t0);
+    intro_putf(m, "t_ms=%d\n", t0);
     intro_putf(m, "A:/=%d  B:/=%d\n", is_dir("A:/"), is_dir("B:/"));
     intro_putf(m, "ROM1 base=0xFE0A0000 size=0x02000000 (32 MB, already dumped)\n");
     intro_putf(m, "ROM pointer range for MEMXREF.TXT: 0xFE000000..0xFEFFFFFF\n\n");
@@ -833,20 +870,20 @@ void introspect_run(void)
         "  - MEMXREF.TXT candidates are raw words, not verified code entry\n"
         "    points; resolve them against ROM1.BIN offline.\n"
         "  - All paths are B:/ because SHOOTING_CARD defaults to A:/ CF here.\n");
-    if (m) FIO_CloseFile(m);
+    intro_close(m);
 
     /* ---- prop event stream ------------------------------------------- */
     FILE * f = intro_create("PROPS.TXT");
     intro_props(f);
-    if (f) FIO_CloseFile(f);
+    intro_close(f);
 
     /* ---- hooks, tasks, overlay gates --------------------------------- */
     f = intro_create("HOOKS.TXT");
     intro_put(f, "[hook counters]\n");
     for (int i = 0; i < 8; i++)
-        intro_putf(f, "%d %s %u\n", i, hook_label[i], ml_hook_get(i));
+        intro_putf(f, "%d %s %d\n", i, hook_label[i], ml_hook_get(i));
 
-    intro_putf(f, "\n[task table] count=%d switches=%u\n",
+    intro_putf(f, "\n[task table] count=%d switches=%d\n",
                ml_hook_task_count(), ml_hook_task_switches());
     for (int i = 0; i < ml_hook_task_count() && i < 64; i++)
         intro_putf(f, "%d name=%s entry=0x%08X\n",
@@ -857,12 +894,12 @@ void introspect_run(void)
     intro_put(f, "\n[overlay gates]\n");
     for (int i = 0; i < 52; i++)
         intro_putf(f, "%s = 0x%08X\n", gate_name[i], g[i]);
-    if (f) FIO_CloseFile(f);
+    intro_close(f);
 
     /* ---- live function pointers --------------------------------------- */
     f = intro_create("MEMXREF.TXT");
     intro_memxref(f);
-    if (f) FIO_CloseFile(f);
+    intro_close(f);
 
     /* ---- raw bytes around the live frame pointers --------------------- */
     f = intro_create("MEMIDX.TXT");
@@ -872,13 +909,13 @@ void introspect_run(void)
     intro_hexdump(f, "vram_lv_ptr",     g[37], 64);
     intro_hexdump(f, "lcd_422_ptr",     g[38], 64);
     intro_hexdump(f, "fastrefresh_ptr", g[39], 64);
-    intro_putf(f, "\nGeometry: pitch=%u width=%u height=%u bm2lv=(%u,%u,%u,%u)\n",
+    intro_putf(f, "\nGeometry: pitch=%d width=%d height=%d bm2lv=(%d,%d,%d,%d)\n",
                g[44], g[45], g[46], g[40], g[41], g[42], g[43]);
-    intro_putf(f, "Histogram: total=%u bin0=%u bin127=%u peak=%u\n",
+    intro_putf(f, "Histogram: total=%d bin0=%d bin127=%d peak=%d\n",
                g[48], g[49], g[50], g[51]);
-    if (f) FIO_CloseFile(f);
+    intro_close(f);
 
     bmp_printf(FONT_MONO_20, 0, 65, "Done: INTRO/PROPS/HOOKS/MEMXREF/MEMIDX.TXT");
-    msleep(2000);
+    msleep(500);
 }
 
