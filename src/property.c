@@ -605,3 +605,280 @@ REGISTER_PROP_HANDLER(PROP_ICU_AUTO_POWEROFF, NULL);
 REGISTER_PROP_HANDLER(PROP_REBOOT, NULL);
 REGISTER_PROP_HANDLER(PROP_NUMBER_OF_CONTINUOUS_MODE, NULL);
 REGISTER_PROP_HANDLER(PROP_LV_AF_RESULT, NULL);
+
+/* ===========================================================================
+ * Step 80 (2026-12-07) - runtime introspection payload.
+ *
+ * "Reverse engineering from the inside": instead of grinding the static ROM
+ * disassembly for symbols that are not there, ask the body to dump what it
+ * already has in RAM while it is alive.  The static ROM1.BIN tells us code;
+ * these files tell us which code is wired to which data structure at runtime.
+ *
+ * Why not the official prop_dump() in src/debug.c: it needs prop_get_value(),
+ * and that stub is NOT resolved on this port (every platform's
+ * _prop_get_value entry is commented out as "unsafe" / "might be good"; 5DS
+ * has no entry at all).  What this port DOES have is a passive tap: every
+ * property notification Canon issues is recorded by bringup_prop_note() into
+ * a small ring (see the CONFIG_BRINGUP_PROP_WATCH block above).  That is a
+ * genuine event stream - arguably more useful than a snapshot - but until
+ * now it only ever reached B2.TXT, an 8 KB ring log that overwrites itself.
+ *
+ * What is exported (all to B:/, explicitly):
+ *
+ *   INTRO.TXT    manifest: versions, memory map, card detection, file list
+ *   PROPS.TXT    full prop event ring (seq, id, value, ASCII preview)
+ *   HOOKS.TXT    hook hit counters, sampled task table, 52 overlay gates
+ *   MEMXREF.TXT  every 32-bit word in the DryOS object pool that points
+ *                into Canon ROM (0xFE000000..0xFF000000) -> live function
+ *                pointers / vtables, ready for offline xref into ROM1.BIN
+ *   MEMIDX.TXT   64-byte hexdumps around the live LV frame / vram pointers
+ *
+ * Hard constraints, learned the expensive way on this port:
+ *   - NO card I/O from a scheduler hook, GUI hook or PropMgr (Err 70).  This
+ *     is called from bench's run_in_separate_task, i.e. its own ML task, and
+ *     only when the user picks the menu entry after boot has settled.
+ *   - NO registers are written, NO prop_request_change, NO clock/MMIO pokes.
+ *     Every read is from an address ML already dereferences.
+ *   - Explicit "B:/" paths: CONFIG_DUAL_SLOT makes SHOOTING_CARD default to
+ *     A:/ CF (step 78), and the tester has no CF card, so a relative path
+ *     would silently target a drive that does not exist.
+ *   - Every address is range-checked before dereference; all output is bounded.
+ * =========================================================================== */
+
+#define INTRO_DRV "B:/"
+
+static FILE * intro_create(const char * name)
+{
+    char path[24];
+    snprintf(path, sizeof(path), "%s%s", INTRO_DRV, name);
+    FIO_RemoveFile(path);
+    return FIO_CreateFile(path);
+}
+
+static void intro_put(FILE * f, const char * s)
+{
+    if (!f || f == (FILE *) -1 || !s) return;
+    FIO_WriteFile(f, (void *) s, strlen(s));
+}
+
+static void intro_putf(FILE * f, const char * fmt, ...)
+{
+    char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    intro_put(f, line);
+}
+
+/* 64 bytes around a live pointer, with an ASCII column.  Addresses are Canon
+ * uncached aliases (0x7F...) or plain RAM; both are already read by ML. */
+static void intro_hexdump(FILE * f, const char * label, uint32_t addr, int n)
+{
+    char line[192];
+    if (!f || f == (FILE *) -1) return;
+
+    intro_putf(f, "\n[%s] 0x%08X\n", label, addr);
+    if (addr < 0x00001000u || addr >= 0x80000000u || (addr & 3u))
+    {
+        intro_put(f, "  skipped: not a sane, aligned RAM pointer\n");
+        return;
+    }
+
+    const uint8_t * p = (const uint8_t *) addr;
+    for (int off = 0; off < n; off += 16)
+    {
+        int m = n - off;
+        if (m > 16) m = 16;
+
+        int o = snprintf(line, sizeof(line), "  0x%08X :", addr + off);
+        for (int i = 0; i < m && o < (int) sizeof(line) - 8; i++)
+            o += snprintf(line + o, sizeof(line) - o, " %02X", p[off + i]);
+        for (int i = m; i < 16 && o < (int) sizeof(line) - 24; i++)
+            o += snprintf(line + o, sizeof(line) - o, "   ");
+        o += snprintf(line + o, sizeof(line) - o, " |");
+        for (int i = 0; i < m && o < (int) sizeof(line) - 3; i++)
+        {
+            uint8_t c = p[off + i];
+            o += snprintf(line + o, sizeof(line) - o, "%c",
+                          (c >= 32 && c < 127) ? (char) c : '.');
+        }
+        o += snprintf(line + o, sizeof(line) - o, "|\n");
+        intro_put(f, line);
+    }
+}
+
+/* Sweep the DryOS object pool for words pointing into Canon ROM.  This is
+ * the "other kind of decompilation": no disassembler, just live vtables and
+ * callback pointers that map data structures straight to ROM code. */
+static void intro_memxref(FILE * f)
+{
+    extern uint32_t ml_dryos_user_start, ml_dryos_user_len;
+    extern uint32_t ml_dryos_objs_start, ml_dryos_objs_end;
+
+    uint32_t s = ml_dryos_objs_start;
+    uint32_t e = ml_dryos_objs_end;
+
+    intro_putf(f, "# RAM -> ROM pointer candidates\n");
+    intro_putf(f, "# user_start=0x%08X user_len=0x%08X objs_start=0x%08X objs_end=0x%08X\n",
+               ml_dryos_user_start, ml_dryos_user_len, s, e);
+    intro_put(f, "# format: RAM_ADDR ROM_TARGET\n");
+
+    if (!s || !e || e <= s || (e - s) > 0x80000u ||
+        s < 0x00001000u || e >= 0x80000000u)
+    {
+        intro_put(f, "# skipped: object-pool bounds not sane on this boot\n");
+        return;
+    }
+
+    int hits = 0;
+    for (uint32_t a = (s + 3u) & ~3u; a + 4 <= e && hits < 4096; a += 4)
+    {
+        uint32_t v = *(const uint32_t *) a;
+        if (v >= 0xFE000000u && v < 0xFF000000u)
+        {
+            intro_putf(f, "0x%08X 0x%08X\n", a, v);
+            hits++;
+            if ((hits & 255) == 0) msleep(20);
+        }
+    }
+    intro_putf(f, "# total %d candidates (cap 4096)\n", hits);
+}
+
+/* The prop ring lives in the CONFIG_BRINGUP_PROP_WATCH block above and is
+ * static, so the snapshot has to be produced in this file. */
+#ifdef CONFIG_BRINGUP_PROP_WATCH
+static void intro_props(FILE * f)
+{
+    intro_put(f, "# seq prop_id value ascii\n");
+    intro_putf(f, "# ring: %d of %d entries, %u notifications seen\n",
+               pw_n, PW_N, pw_total);
+
+    int first = (pw_head + PW_N - pw_n) % PW_N;
+    for (int i = 0; i < pw_n; i++)
+    {
+        int k = (first + i) % PW_N;
+        uint32_t p = pw[k].prop;
+        uint32_t v = pw[k].value;
+        char a[5];
+        for (int b = 0; b < 4; b++)
+        {
+            uint8_t c = (v >> (24 - 8 * b)) & 0xFF;
+            a[b] = (c >= 32 && c < 127) ? (char) c : '.';
+        }
+        a[4] = '\0';
+        intro_putf(f, "%08u %08X %08X %s\n", pw[k].seq, p, v, a);
+        if ((i & 7) == 7) msleep(10);
+    }
+}
+#else
+static void intro_props(FILE * f)
+{
+    intro_put(f, "# CONFIG_BRINGUP_PROP_WATCH not enabled in this build\n");
+}
+#endif
+
+/* Core entry point; resolved by bench through the module symbol table. */
+void introspect_run(void)
+{
+    extern unsigned int ml_hook_get(int id);
+    extern int ml_hook_task_count(void);
+    extern uint32_t ml_hook_task_switches(void);
+    extern const char * ml_hook_task_name(int i);
+    extern uint32_t ml_hook_task_entry(int i);
+    extern void bringup_overlay_gates(uint32_t * g);
+
+    static const char * const hook_label[8] = {
+        "switch", "newtask", "override", "named",
+        "gui_evt", "gui_key", "prop", "lv"
+    };
+    static const char * const gate_name[52] = {
+        "global_draw", "zebra_draw", "lv", "lv_paused",
+        "lv_disp_mode", "gui_state", "gui_mode", "display_on",
+        "bmp_is_on", "job_ready", "LVApp_dialog", "get_global_draw",
+        "lv_idle", "should_run", "is_movie", "expsim",
+        "idle_gdraw_off", "is_zoom_no_z", "hiprio_beat", "loprio_beat",
+        "draw_call", "draw_pass", "shouldrun_hit", "reserved",
+        "GD_ml_started", "GD_recording", "GD_play_mode", "GD_console",
+        "GD_disp_mode0", "GD_idle_ok", "GD_disp_on", "GD_paused_ready",
+        "luma_gate", "luma_official", "iso_gain", "lv_frame_raw",
+        "lv_frame_disp", "vram_lv_ptr", "lcd_422_ptr", "fastrefresh_ptr",
+        "bm2lv_sx", "bm2lv_sy", "bm2lv_tx", "bm2lv_ty",
+        "lv_pitch", "lv_width", "lv_height", "os_ex",
+        "hist_total", "hist_bin0", "hist_bin127", "hist_peak"
+    };
+
+    uint32_t t0 = (uint32_t) get_ms_clock();
+    bmp_printf(FONT_MONO_20, 0, 40, "Introspection dump -> B:/ ...");
+
+    /* ---- manifest ---------------------------------------------------- */
+    FILE * m = intro_create("INTRO.TXT");
+    intro_put(m,
+        "ML 5DS runtime introspection payload (step 80)\n"
+        "READ-ONLY. Triggered from Debug menu after boot. No registers written.\n"
+        "Parsed by tools/introspect_parse.py -> INTRO_SUMMARY.md\n\n");
+    intro_putf(m, "t_ms=%u\n", t0);
+    intro_putf(m, "A:/=%d  B:/=%d\n", is_dir("A:/"), is_dir("B:/"));
+    intro_putf(m, "ROM1 base=0xFE0A0000 size=0x02000000 (32 MB, already dumped)\n");
+    intro_putf(m, "ROM pointer range for MEMXREF.TXT: 0xFE000000..0xFEFFFFFF\n\n");
+    intro_put(m,
+        "Files:\n"
+        "  PROPS.TXT    prop notification event stream (seq / id / value / ascii)\n"
+        "  HOOKS.TXT    hook counters, sampled task table, 52 overlay gates\n"
+        "  MEMXREF.TXT  RAM->ROM pointers from DryOS object pool (live vtables)\n"
+        "  MEMIDX.TXT   64-byte hexdumps around live LV frame / vram pointers\n\n"
+        "Caveats:\n"
+        "  - prop_get_value() is NOT resolved on this port; PROPS.TXT is the\n"
+        "    passive event ring, not a full property-space scan.\n"
+        "  - MEMXREF.TXT candidates are raw words, not verified code entry\n"
+        "    points; resolve them against ROM1.BIN offline.\n"
+        "  - All paths are B:/ because SHOOTING_CARD defaults to A:/ CF here.\n");
+    if (m) FIO_CloseFile(m);
+
+    /* ---- prop event stream ------------------------------------------- */
+    FILE * f = intro_create("PROPS.TXT");
+    intro_props(f);
+    if (f) FIO_CloseFile(f);
+
+    /* ---- hooks, tasks, overlay gates --------------------------------- */
+    f = intro_create("HOOKS.TXT");
+    intro_put(f, "[hook counters]\n");
+    for (int i = 0; i < 8; i++)
+        intro_putf(f, "%d %s %u\n", i, hook_label[i], ml_hook_get(i));
+
+    intro_putf(f, "\n[task table] count=%d switches=%u\n",
+               ml_hook_task_count(), ml_hook_task_switches());
+    for (int i = 0; i < ml_hook_task_count() && i < 64; i++)
+        intro_putf(f, "%d name=%s entry=0x%08X\n",
+                   i, ml_hook_task_name(i), ml_hook_task_entry(i));
+
+    uint32_t g[52] = {0};
+    bringup_overlay_gates(g);
+    intro_put(f, "\n[overlay gates]\n");
+    for (int i = 0; i < 52; i++)
+        intro_putf(f, "%s = 0x%08X\n", gate_name[i], g[i]);
+    if (f) FIO_CloseFile(f);
+
+    /* ---- live function pointers --------------------------------------- */
+    f = intro_create("MEMXREF.TXT");
+    intro_memxref(f);
+    if (f) FIO_CloseFile(f);
+
+    /* ---- raw bytes around the live frame pointers --------------------- */
+    f = intro_create("MEMIDX.TXT");
+    intro_put(f, "Live structure bytes (64 bytes per pointer, read-only)\n");
+    intro_hexdump(f, "lv_frame_raw",    g[35], 64);
+    intro_hexdump(f, "lv_frame_disp",   g[36], 64);
+    intro_hexdump(f, "vram_lv_ptr",     g[37], 64);
+    intro_hexdump(f, "lcd_422_ptr",     g[38], 64);
+    intro_hexdump(f, "fastrefresh_ptr", g[39], 64);
+    intro_putf(f, "\nGeometry: pitch=%u width=%u height=%u bm2lv=(%u,%u,%u,%u)\n",
+               g[44], g[45], g[46], g[40], g[41], g[42], g[43]);
+    intro_putf(f, "Histogram: total=%u bin0=%u bin127=%u peak=%u\n",
+               g[48], g[49], g[50], g[51]);
+    if (f) FIO_CloseFile(f);
+
+    bmp_printf(FONT_MONO_20, 0, 65, "Done: INTRO/PROPS/HOOKS/MEMXREF/MEMIDX.TXT");
+    msleep(2000);
+}
+

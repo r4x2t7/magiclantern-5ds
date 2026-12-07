@@ -1353,3 +1353,103 @@ no unverified hardware poking (Err 70 / data corruption, §2.3).
 DIGIC 5 module.  The fast SD advantage is already real without it (§11.7).
 Steps 75/76/77/78/79 all remain unverified on the body.
 
+---
+
+## 11.9 Step 80 — runtime introspection payload ("decompiling from the inside")
+
+**The question.**  Can we put a program on the card that brings back as much
+data as possible for offline analysis — a different kind of reverse
+engineering than disassembling ROM?  Yes, and it is the highest-leverage thing
+to do on this body, because the static ROM is *missing* the symbols we keep
+needing (`mvr_config`, EDMAC, RAW backend), while the running firmware has
+all of them wired up in RAM.
+
+**Why the obvious route does not work.**  Upstream `src/debug.c::prop_dump()`
+would be the classic answer: walk the whole property space with
+`prop_get_value()` and log everything.  That function is **not available on
+this port**.  Every platform's `_prop_get_value` / `prop_get_value` stub is
+commented out as `unsafe` / `might be good`, and `platform/5DS.114/stubs.S`
+has no entry at all.  That is also why this port uses a *passive* tap
+(`bringup_prop_note()` in `global_property_handler`) instead of querying.
+
+**What exists instead, and what step 80 changes.**  The port already had:
+a 32-entry prop notification ring, per-hook hit counters, a sampled task
+table, GUI/key traces and 52 overlay gate values — but they all funnel into
+`B2.TXT`, an 8 KB ring log that overwrites itself every few seconds, so by
+the time the card is pulled most of the boot-time evidence is gone.  Step 80
+does not add new instrumentation; it **gives each stream its own file** and
+adds two kinds of data that were never exported at all.
+
+`src/property.c::introspect_run()` writes five files, always to `B:/`:
+
+| File | Contents |
+|---|---|
+| `INTRO.TXT` | Manifest: time, card detection, ROM base/size, memory map, file index, caveats |
+| `PROPS.TXT` | Full prop notification ring: `seq prop_id value ascii` |
+| `HOOKS.TXT` | 8 hook counters, sampled task table (name + entry address), all 52 overlay gates |
+| `MEMXREF.TXT` | Every 32-bit word in the DryOS object pool pointing into Canon ROM (`0xFE000000..0xFEFFFFFF`) → live vtables / callback pointers |
+| `MEMIDX.TXT` | 64-byte hex+ASCII dumps around the live LV frame / vram pointers, plus geometry and histogram numbers |
+
+`MEMXREF.TXT` is the actual payoff.  No disassembler is involved: the object
+pool is full of Canon structures holding function pointers, and each candidate
+`VA` maps straight to `file_offset = VA - 0xFE0A0000` in the 32 MB `ROM1.BIN`
+we already have.  A target referenced from many pool words is usually a core
+dispatcher; the ones that do *not* match any known `stubs.S` name are new
+function-entry candidates to disassemble next.
+
+**Triggering.**  Two independent paths, deliberately redundant:
+
+1. **Automatic, once.**  `src/init.c`'s parked task calls `introspect_run()` at
+   `tick == 4` (~20 s after boot, well clear of Canon's startup window where
+   card I/O caused Err 70).  This needs no menu and no symbol file.
+2. **Manual, repeatable.**  `Debug → Benchmarks → Runtime Introspection →
+   Introspection dump (5DS)` in the bench module, via
+   `run_in_separate_task`, so a second snapshot can be taken in a different
+   state (M mode / LiveView on) to diff which fields change.  This path
+   requires `ML/MODULES/5DS_114.sym` on the card to contain
+   `introspect_run` — **step 80 ships that updated `.sym`**; a stale one makes
+   the module fail to load, but path 1 still produces the data.
+
+**Hard safety constraints** (all inherited from §2.3 and the step 74/77
+incidents): no card I/O from a scheduler/GUI/PropMgr hook, no register
+writes, no `prop_request_change`, no clock or MMIO pokes.  Every pointer is
+range- and alignment-checked before dereference; the object-pool sweep is
+capped at 512 KB / 4096 hits; writes go to explicit `B:/` paths because
+`CONFIG_DUAL_SLOT` makes `SHOOTING_CARD` default to `A:/` CF (§11.7) and the
+tester has no CF card.
+
+**Offline half — `tools/introspect_parse.py`.**  Run it on the dumped directory:
+
+```
+python tools/introspect_parse.py <dir> --repo . --out <dir>
+```
+
+It produces `INTRO_SUMMARY.md` and `MEMXREF_RESOLVED.TXT`, cross-referencing
+three static sources: `src/property.h` (255 `PROP_*` names),
+`platform/5DS.114` + `5DSR.112` `stubs.S` (87 known addresses — deliberately
+*not* all platforms, which would give thousands of coincidental false hits),
+and `5ds-files/dump/ROM1.BIN` (bytes + ASCII at every target).  It names the
+prop IDs, flags hooks that never fired, decodes the LV frame pointer alias,
+clusters ROM targets by reference count, and prints structure bytes with
+embedded ROM pointers highlighted.  Verified locally against synthetic input;
+it degrades gracefully if any file is missing.
+
+**Why this is not "just a dump".**  Static analysis answers *what code
+exists*; this answers *what code is actually wired to what data on this
+firmware*, which is exactly the information needed to finish the EDMAC / RAW
+backend without guessing addresses.  It is the same trick as the LED-blink
+dumper (`tools/led_blink_dumper`) and the ROM dumper in
+`minimal/digic-explorer`, but with the card as the transport and with ML's
+own hooks as the sensors.  Canon's own `dump_file` stub
+(`0xFE1B1690`, marked `UNVERIFIED - mid-function` in `stubs.S`) was found but
+**not used** — calling an unverified mid-function entry is exactly the kind
+of blind poke this port refuses to make.
+
+**Next hardware run.**  Put `autoexec.step80.bin` on the SD card (plus the
+updated `bench.step80.mo` and `ML/MODULES/5DS_114.sym` if the manual menu is
+wanted), boot, wait ~30 s, power down, and bring back the five `.TXT` files.
+Then run the parser.  Steps 75/76/77/78/79/80 all remain unverified on the
+body; this release is the measurement instrument, not a claimed working
+feature.
+
+

@@ -160,6 +160,60 @@ computes measured / 104 MB/s bus utilisation; only below 60 percent is it
 worth reverse-engineering `SddomChangeClockSpeed`, otherwise the card is the
 bottleneck and overclocking buys nothing.
 
+### Step 80 — let the camera be its own debugger
+
+> "Could we put a program on the card that brings back as much data as
+> possible for offline analysis — a different kind of reverse engineering?"
+
+Yes, and it is the highest-leverage move on this body: the static ROM is
+*missing* the symbols we keep needing (`mvr_config`, EDMAC, RAW backend),
+while the running firmware has all of them wired up in RAM.
+
+Upstream `src/debug.c::prop_dump()` is not an option: it needs
+`prop_get_value()`, and that stub was **never resolved on this port** (every
+platform comments it out as `unsafe`; `5DS.114/stubs.S` has no entry). That is
+why this port uses a passive tap in `global_property_handler` instead.
+
+Step 80 adds no new probes. It gives each existing stream its **own file**
+instead of funneling everything into `B2.TXT` (an 8 KB ring that overwrites
+itself every few seconds), and exports two kinds of data never dumped before.
+It runs once automatically ~20 s after boot (clear of Canon's startup window
+where card I/O caused Err 70), and can be re-run from
+`Debug → Benchmarks → Runtime Introspection`:
+
+| File | Contents |
+|---|---|
+| `INTRO.TXT` | Manifest: time, card detection, ROM map, memory layout |
+| `PROPS.TXT` | Full prop notification event stream (`seq id value ascii`) |
+| `HOOKS.TXT` | 8 hook counters, sampled task table, all 52 overlay gates |
+| `MEMXREF.TXT` | Every 32-bit word in the DryOS object pool pointing into Canon ROM → live vtables / callbacks |
+| `MEMIDX.TXT` | 64-byte hex+ASCII dumps around live LV frame / vram pointers |
+
+`MEMXREF.TXT` is the actual payoff: no disassembler needed, each candidate
+`VA` maps straight to `file_offset = VA - 0xFE0A0000` in the 32 MB `ROM1.BIN`
+we already have. Targets referenced from many pool words are usually core
+dispatchers; those not matching any `stubs.S` name are the new entry points to
+disassemble next.
+
+`tools/introspect_parse.py` is the **offline half**: it turns the five files
+into `INTRO_SUMMARY.md` and `MEMXREF_RESOLVED.TXT`, cross-referencing
+`src/property.h` (255 `PROP_*` names), the 5DS-only `stubs.S` (87 addresses —
+deliberately not all platforms, which would give coincidental false hits),
+and `ROM1.BIN`. It names prop IDs, flags hooks that never fired, decodes the
+LV frame alias, clusters ROM targets by reference count, and highlights
+embedded ROM pointers in structure bytes. Verified locally on synthetic input.
+
+Strictly read-only: no register writes, no `prop_request_change`, no startup
+window I/O, every pointer range/alignment-checked, all output to explicit
+`B:/` (`SHOOTING_CARD` defaults to `A:/` CF and the tester has no CF card).
+Canon's own `dump_file` stub was found but marked
+`UNVERIFIED - mid-function` and was **not called**. Full details:
+PORTING-NOTES §11.9.
+
+**Next hardware run:** put only `autoexec.step80.bin` on the SD card (add
+`bench.step80.mo` and the updated `ML/MODULES/5DS_114.sym` if the manual menu
+is wanted), boot, wait ~30 s, power down, and bring back the five `.TXT` files.
+
 ## Four faults, four causes
 
 1. **Err 70 at boot** — `platform_post_init()` polled the GUI layer with a

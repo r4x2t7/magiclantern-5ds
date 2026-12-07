@@ -135,6 +135,49 @@ MMIO 寄存器。5DS 是 DIGIC 6，ROM 里连 `sd_setup_mode` 都零命中，用
 只读诊断：`UHS.TXT` 会算「实测 / 104 MB/s 总线」达成率，低于 60% 才值得
 去逆向 `SddomChangeClockSpeed`，否则瓶颈在卡，超频没意义。
 
+### Step 80：把相机当成自己的调试器（运行时自省）
+
+「能不能放个程序在卡里，一次上机带回来尽可能多的数据？」—— 能，而且对
+这台机身特别值：静态 ROM 里缺 `mvr_config`、EDMAC、RAW 这些符号，但运行时
+RAM 里它们全都被接好了。
+
+**为什么不直接用官方 `prop_dump()`**：它依赖 `prop_get_value()`，而这个
+stub 在本移植**从来没接上**（所有机型都把它注释成 `unsafe`，5DS 的
+`stubs.S` 里干脆没有）。所以这个 port 一直用的是被动监听
+`global_property_handler`，而不是主动查询。
+
+step 80 没有新增探针，而是把**原本全挤进 `B2.TXT`（8 KB 环形日志，几秒就
+覆盖）的各路数据各自写成独立文件**，另外补上两类从没导出过的东西。开机约
+20 秒后（避开 Canon 启动窗口，Err 70）自动跑一次，也可以从
+`Debug → Benchmarks → Runtime Introspection` 手动重跑：
+
+| 文件 | 内容 |
+|---|---|
+| `INTRO.TXT` | 清单：时间、卡槽检测、ROM 映射、内存布局 |
+| `PROPS.TXT` | 完整 prop 通知事件流（序号 / ID / 值 / ASCII） |
+| `HOOKS.TXT` | 8 个钩子命中数、采样到的任务表、52 项 overlay 状态 |
+| `MEMXREF.TXT` | DryOS 对象池里**所有指向 Canon ROM 的 32 位指针** → 活的虚函数表 / 回调 |
+| `MEMIDX.TXT` | LV 帧 / vram 指针周围 64 字节的 hex+ASCII 原始字节 |
+
+`MEMXREF.TXT` 是真正的「另类反编译」：不用反汇编器，直接拿运行时结构体里的
+函数指针，按 `file_offset = VA - 0xFE0A0000` 回查已有的 32 MB `ROM1.BIN`。
+被多处引用的大概率是核心分发器，没匹配上 `stubs.S` 的就是下一步要反汇编的
+新入口。
+
+配套 `tools/introspect_parse.py` 是**给我用的离线解析器**：把五个文件变成
+`INTRO_SUMMARY.md`，自动跟 `property.h`（255 个 `PROP_*` 名）、5DS 专属
+stubs（87 个地址）和 `ROM1.BIN` 做交叉引用，命名 prop、标出从未触发的钩子、
+聚类 ROM 目标、解析结构体字节。已用合成数据本地自测通过。
+
+全程只读：不写寄存器、不做 `prop_request_change`、不碰启动窗口，所有指针
+先做范围/对齐检查；输出显式写 `B:/`（因为 `SHOOTING_CARD` 默认是 `A:/` CF，
+而你没有 CF 卡）。固件自带的 `dump_file` stub 虽被找到，但标注是
+`UNVERIFIED - mid-function`，**没有调用**。完整说明见 PORTING-NOTES §11.9。
+
+**下次上机**：只放 `autoexec.step80.bin`（若要手动重跑再放 `bench.step80.mo`
+和更新后的 `ML/MODULES/5DS_114.sym`），开机等约 30 秒、关机取卡，把五个
+`.TXT` 拿回来跑解析器即可。
+
 ## 四个故障，四个根因
 
 1. **开机 Err 70** —— `platform_post_init()` 用自己写的 CPU 自旋
