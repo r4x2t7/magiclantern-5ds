@@ -2581,3 +2581,144 @@ together.
 If step 2 still fails, the card goes back to the PC and `B2.TXT` now answers the
 question by itself: find the `MM` block and match it against §11.19.3.  No
 photograph needed.
+
+## 11.20 Step 91 — the panel is the product, and step 89 broke it
+
+### 11.20.1 What went wrong, stated plainly
+
+Step 89 read the tester's photo of the five-row panel as evidence that the port
+was stuck on a leftover step 55 demo, and that upstream Magic Lantern's menu
+was the thing to reach for.  Both halves were wrong.
+
+The panel is the menu this port builds.  `UI-DESIGN.md` is its specification -
+grayscale hierarchy instead of colour, 1 px chamfered borders instead of 2–3 px
+frames, a 2 px yellow selection bar instead of full-row inversion, 44 px rows,
+a note line per entry.  The tester had photographed the product and was told it
+was scaffolding.  That is the second time in three steps that the answer was in
+a document already in this directory.
+
+The cost arrived on the next boot, and it arrived in both directions at once:
+
+| Symptom | Cause |
+|---|---|
+| **ERR 70 in LiveView** | the bridge put `handle_buttons()` back on the event path, and that function calls `handle_common_events_by_feature()`, i.e. every `FEATURE_*` key handler. Step 76 had already measured this exact combination as unsafe; step 84 reverted it. Step 89 reintroduced it calling it "a one-variable experiment" without checking that the variable had been measured. |
+| **Erase key dead in stills mode** | the panel that owns TRASH had been moved to RATE (0x21), a key nobody presses. |
+
+### 11.20.2 The revert, and how it was verified
+
+Two changes, both in the opposite direction from step 89:
+
+- `src/bmp.c`: `key == 0x21` → `key == 0x0D`, log labels back to `GB trash *`.
+- `platform/5DS.114/features.h`: `CONFIG_BRINGUP_MENU_BRIDGE` undefined again.
+
+Verification is mechanical, not argued: `git diff a6fb142 -- src/bmp.c src/gui.c`
+now shows **only comments and the inert trace calls**.  The behavioural diff
+against step 88 is empty, so the build cannot behave differently from step 88
+except for the build tag.  349856 → 350176 B was step 91's trace code, and the
+next build returns to 349856.
+
+The `MM` trace from step 90 stays.  With the bridge off it is inert - it costs
+one `if` in `handle_buttons()`, which is never called, plus one `0x501` write
+from `menu_task` when it clears its `ml_started` gate.  It is left in place
+because it will be needed the day upstream's menu gets its own experiment, and
+removing it now would be another edit to the same two files that just caused a
+regression.
+
+### 11.20.3 The two rules this establishes
+
+1. **"Upstream ML does it this way" is not an argument here.**  This port has
+   its own menu with its own design document.  Upstream's menu is a different
+   program that happens to share a source tree; its features are not reachable
+   through it and its conventions do not apply.
+2. **A screenshot shows what the product does.**  When the screenshot matches
+   the design document, the product is working and the question is *what is
+   missing from it* - not *what is this thing hiding*.
+
+## 11.21 Step 92 — five switches that were in the binary all along
+
+### 11.21.1 The gap this closes
+
+Step 85 compiled focus peaking, histogram, zebra, false colour, cropmarks,
+spotmeter, waveform and vectorscope into the firmware.  Step 86 added seventeen
+more features.  **Not one of them could be switched on.**  Every one is a row
+in upstream's menu, and upstream's menu is unreachable by design on this body.
+So the honest description of steps 85–86 was "the code is linked in and the
+tester cannot reach it", which is why the report kept coming back as "you have
+given me almost nothing".
+
+The menu now has eight rows, and rows 0–4 are switches:
+
+| Row | Variable | Where it lives | Status |
+|---|---|---|---|
+| Overlay | `global_draw` | zebra.c | already wired (step 70) |
+| Zebra | `zebra_draw` | zebra.c | already wired (step 70) |
+| Focus peak | `focus_peaking` | zebra.c (static) | **new accessor** |
+| Histogram | `hist_draw` 0/1/2 | histogram.c (global) | **new** |
+| False color | `falsecolor_draw` | falsecolor.c (global) | **new** |
+| LV frame | `lvp_*` | bmp.c | diagnostic, unchanged |
+| Key codes | `pkb_*` | bmp.c | diagnostic, unchanged |
+| Hooks | `ml_hook_*` | init.c | diagnostic, unchanged |
+
+`focus_peaking` is `static CONFIG_INT`, so `bringup_set_peaking()` /
+`bringup_get_peaking()` follow the exact shape of the existing Global Draw pair,
+including `bringup_config_dirty = 1` so the parked task writes `magic.cfg`.
+`hist_draw` and `falsecolor_draw` are already plain globals with externs in
+`histogram.h` / `falsecolor.h`; bmp.c declares them locally rather than
+including those headers, because both pull in drawing code bmp.c duplicates.
+
+**Why these five are safe and step 89's bridge was not.**  All five are ML draw
+flags read by ML's own draw tasks.  None writes a Canon property, a DIGIC
+register, or a task notification.  The Err 70 family lives entirely on the
+other side of that line - which is the same filter §11.15.1 established for
+step 86, now applied to the menu that can actually show the result.
+
+### 11.21.2 Layout
+
+Row pitch drops 44 → 36 so eight rows still end at 360:
+
+```
+  0     title "ML 5DS"                      by + 10
+  54    separator
+  72    row 0 .. row 7   (8 × 36 = 288)     ends 360
+  364   note separator
+  374   note band (3 lines max, 18 px)      ends 428
+  428   footer separator
+  440   footer line                         ends ~454
+```
+
+The Hooks page loses two of its five lines (they were 20 px apart and now have
+18), and the LV frame histogram thumbnail is removed: it was drawn at
+`by + bh - 132` with height 56, i.e. 348..404, which now sits on top of rows 6
+and 7.  The histogram is a menu entry of its own, which is a better home for it
+than a thumbnail inside a diagnostic page.
+
+### 11.21.3 Build result
+
+| Item | Value |
+|---|---|
+| `autoexec.bin` | **349856 B**, MD5 `3692f1d5a9d28b2e1b3764846d03e5da`, XOR = 0 ✅ |
+| `build_id` | `682cf64 dev` (= `HEAD`) |
+| strings | `ML 5DS 1.1.4 s92` @ 0x043C0F, `Focus peak` @ 0x04582E, `Histogram` @ 0x045839, `False color` @ 0x045843 |
+
+Card state:
+
+| Card path | Size | MD5 | Role |
+|---|---|---|---|
+| `autoexec.bin` | 349856 | `3692f1d5…` | step 92, enabled |
+| `autoexec.step92.bin` | 349856 | `3692f1d5…` | same file |
+| `autoexec.step91.bin` | 350176 | `c81017f3…` | pure revert to step 88 behaviour |
+| `autoexec.step89.bin` | 350048 | `113426ac…` | broken: ERR 70, keep only as evidence |
+| `autoexec.step88.bin` | 349856 | `8712df97…` | fallback |
+| `autoexec.step75.bin` | 320256 | `133db146…` | fallback, confirmed good |
+
+### 11.21.4 Verification checklist
+
+1. Boot: `ML 5DS 1.1.4 s92` bottom right of the LV frame.
+2. Erase key: the menu opens, **eight rows**, in both stills and LiveView.
+3. `SET` walks the eight rows; the yellow bar moves and the note line follows.
+4. `INFO` on **Focus peak** → peaking appears on the LV frame. This is the first
+   time step 85's code has been reachable at all.
+5. `INFO` on **Histogram** → cycles off / luma / rgb.  `INFO` on **False color**
+   → exposure map on the LV frame.
+6. `MENU`, `TRASH` or `Q` closes.  No Err 70 in LiveView, none on switching to
+   movie mode.
