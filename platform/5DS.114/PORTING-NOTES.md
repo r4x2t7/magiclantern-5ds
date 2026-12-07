@@ -2528,8 +2528,8 @@ That should be the rule from here on — commit, then build, then copy.
 
 | Item | Value |
 |---|---|
-| `autoexec.bin` | **350368 B**, MD5 `8fce40efeab316501730b2b5b1a3433f`, XOR = 0 ✅ |
-| `build_id` | `693248b dev` (= `HEAD`) |
+| `autoexec.bin` | **350368 B**, MD5 `5e4949fcc143e3b8f37a55d8631470f2`, XOR = 0 ✅ |
+| `build_id` | `c9aa5c0 dev` (= `HEAD`) |
 | strings | `ML 5DS 1.1.4 s90` @ 0x043E3F, `MM count` @ 0x044535, `MM  ev ` @ 0x04453E |
 | `MAKE_EXIT` | 2 (modules stage, `rst2html` missing — unchanged, harmless) |
 
@@ -2537,13 +2537,32 @@ Card state:
 
 | Card path | Size | MD5 | Role |
 |---|---|---|---|
-| `autoexec.bin` | 350368 | `8fce40ef…` | step 90, enabled |
-| `autoexec.step90.bin` | 350368 | `8fce40ef…` | same file |
+| `autoexec.bin` | 350368 | `5e4949fc…` | step 90, enabled |
+| `autoexec.step90.bin` | 350368 | `5e4949fc…` | same file |
 | `autoexec.step89.bin` | 350048 | `113426ac…` | fallback 1 |
-| `autoexec.step89a.bin` | 350048 | `113426ac…` | same as above (pre-sync build) |
+| `autoexec.step89a.bin` | 350048 | `113426ac…` | identical to the above |
+| `autoexec.step89b.bin` | 350048 | `113426ac…` | identical to the above |
 | `autoexec.step88.bin` | 349856 | `8712df97…` | fallback 2 |
 | `autoexec.step87.bin` | 349664 | `37f7077a…` | fallback 3 |
 | `autoexec.step75.bin` | 320256 | `133db146…` | fallback 4 (confirmed good) |
+
+### 11.19.5.1 The log ring nearly ate the tag
+
+`B2.TXT` is not appended to — `boot_log_flush_to()` rewrites the whole file
+from a 16 KB RAM buffer every 250 ms.  When that buffer fills, it discards its
+older half and keeps the newer one.  The last session's file was **15392 B of
+16384**, i.e. about 1 KB of headroom, so the very line step 88 put at the top
+("the channel that cannot lie") was one busy boot away from being dropped —
+and the `MM` markers are written last, which is exactly what pushes it out.
+
+Growing `BOOT_LOG_CAP` was the obvious fix and the wrong one: `boot_log_buf`
+lives in ML's own `.bss`, which is already 83456 B inside a stolen region whose
+size is fixed at load time.  Another 16 KB of BSS is not a change to make in
+the same build as a menu fix.
+
+So the tag is now printed a second time, as the first line of the `MM` block.
+Wherever the ring truncates, the markers and the build that produced them stay
+together.
 
 ### 11.19.6 Verification checklist
 
