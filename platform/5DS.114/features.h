@@ -17,7 +17,7 @@
  * (MAGIC.CFG on the card carried its commit hash 16112be), but its badge was
  * invisible because the "first 10 s of LV" window had already expired by the
  * time anyone looked.  Hence the extra channels and the "always" default. */
-#define ML_BUILD_TAG "s93"
+#define ML_BUILD_TAG "s94"
 #define ML_BUILD_TAG_FULL "ML 5DS 1.1.4 " ML_BUILD_TAG
 
 /* Step 91 (2026-12-07, 22:00) - STEP 89 REVERSED.  THE PANEL IS THE PRODUCT.
@@ -438,6 +438,11 @@
  * (0x7F424000/0x7F81E800 double buffering) and the real 1080p geometry is
  * now fed into vram_lv by the probe, so zebra/peak/waveform can finally draw
  * into the OSD layer. */
+/* Step 94: two lines of live numbers on the LV frame, at fixed coordinates.
+ * Off once the overlay geometry is settled; until then it is the cheapest way
+ * to answer "why is nothing drawing" from a single photograph. */
+#define CONFIG_BRINGUP_LV_HUD
+
 #define CONFIG_BRINGUP_LV_OVERLAYS
 
 /* Step 66 also settles the LiveView frame pointer, and that one is a

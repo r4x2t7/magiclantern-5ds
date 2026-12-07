@@ -220,6 +220,7 @@ volatile uint32_t ovl_lv_gate;       /* ...with lv != 0 (the upstream condition)
 volatile uint32_t ovl_lv_fallback;   /* ...with lv == 0, liveview_display_idle() stood in */
 volatile uint32_t ovl_mz_gate;       /* passes diverted into the magic-zoom branch */
 volatile uint32_t ovl_bvram_null;    /* draw_zebra_and_focus() found no bmp_vram */
+volatile uint32_t ovl_zd_ok;         /* draw_zebras(): `zd` was true, body ran */
 
 #define ZEBRAS_IN_QUICKREVIEW (global_draw > 1)
 #define ZEBRAS_IN_LIVEVIEW (global_draw & 1)
@@ -1250,6 +1251,7 @@ static void draw_zebras( int Z )
     int zd = Z && zebra_draw && (lv_luma_is_accurate() || PLAY_OR_QR_MODE) && (zebra_rec || NOT_RECORDING); // when to draw zebras
     if (zd)
     {
+        ovl_zd_ok++;
         #ifdef FEATURE_RAW_ZEBRAS
         if (RAW_ZEBRA_ENABLE && can_use_raw_overlays())
         {
@@ -4399,6 +4401,46 @@ uint32_t last_lv_overlays_mode = 0;
 #endif
 // Items which do not need a high FPS, but are CPU intensive
 // histogram, waveform...
+#ifdef CONFIG_BRINGUP_LV_HUD
+/* Step 94: the numbers that decide the overlay question, printed where the
+ * evidence is collected.
+ *
+ * Three hardware rounds have been spent inferring why zebras do not appear, and
+ * each round's evidence arrived as a photograph of the screen.  This puts the
+ * five values that settle it onto that photograph:
+ *
+ *   lv  ML's "LiveView is active" flag, written only by PROP_LV_ACTION
+ *   gd  get_global_draw(), the master switch every overlay reads
+ *   dc  ovl_draw_call      - entries into draw_zebra_and_focus()
+ *   rd  ovl_reached_draw   - times the loop reached that call site
+ *   li  ovl_loop_iter      - times the hiprio loop turned at all
+ *   zd  ovl_zd_ok          - times draw_zebras() decided it had something to do
+ *
+ * and, on the second line, the geometry every overlay is laid out from plus the
+ * BMP->LV transform.  If `os` or `bm2lv` are degenerate then zebra, peaking and
+ * false colour all draw zero pixels while the histogram and spotmeter still
+ * produce something plausible-looking - which is the current report.
+ *
+ * Fixed coordinates on purpose: everything else is positioned from `os`, so a
+ * readout positioned from `os` would move with the fault and prove nothing.
+ *
+ * Drawn from the low-priority task because that is the one path this port has
+ * proved can put pixels on the LV frame - the histogram arrives from here. */
+void bringup_lv_hud(void)
+{
+    int f = FONT(FONT_SMALL, COLOR_YELLOW, COLOR_BLACK);
+
+    bmp_printf(f, 8, 8, "lv%d gd%d dc%u rd%u li%u zd%u",
+               (int) lv, get_global_draw(),
+               (unsigned) ovl_draw_call, (unsigned) ovl_reached_draw,
+               (unsigned) ovl_loop_iter, (unsigned) ovl_zd_ok);
+
+    bmp_printf(f, 8, 22, "os %d,%d %dx%d bm %d,%d %d,%d",
+               os.x0, os.y0, os.x_ex, os.y_ex,
+               bm2lv.sx, bm2lv.sy, bm2lv.tx, bm2lv.ty);
+}
+#endif
+
 static void
 livev_lopriority_task( void* unused )
 {
@@ -4457,6 +4499,9 @@ livev_lopriority_task( void* unused )
         if (!gui_menu_shown())
         {
             draw_histogram_and_waveform(0);
+            #ifdef CONFIG_BRINGUP_LV_HUD
+            bringup_lv_hud();
+            #endif
         }
     }
 }
@@ -4960,6 +5005,7 @@ void bringup_overlay_gates(uint32_t *g)
     g[55] = ovl_lv_fallback;
     g[56] = ovl_mz_gate;
     g[57] = ovl_bvram_null;
+    g[58] = ovl_zd_ok;
 }
 
 /* Step 74: RAM-only dirty handshake.  The GUI hook must never touch the card

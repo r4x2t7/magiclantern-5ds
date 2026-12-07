@@ -2927,3 +2927,122 @@ Reading them together answers the question without pulling the card:
    both frozen means the loop is not running.
 7. `对焦峰值` and `伪彩` on the same page should also start drawing.
 8. No Err 70 in LiveView, none on switching to movie mode.
+
+---
+
+## 11.23 Step 94 — a bigger font, and a correction to step 93's diagnosis
+
+Report after step 93:
+
+> 字有点小了，毕竟屏幕很小。然后说一下，斑马纹依旧没有峰值对焦依旧没有，直方图有，
+> 但是切换了好像也没啥变化，伪彩是啥，看着也没有，唯独有这个ML的lv劫持界面，中间的
+> 框子。框子下的数字，然后这一次直方图和框子下边的数字又不准了，不知道从哪读取的数据
+
+### 11.23.1 The font was too small, and that was measurable
+
+16 px on a 720×480 panel that is 3 inches across is about 1.4 mm per glyph.
+That is below the size at which a 糸 or 言 radical survives, and the report
+"字有点小了" is the correct reading of it.  `SIZE` goes 16 → **22** (1.9 mm).
+
+Consequences in the generator:
+
+* rows become `uint32_t`.  A 22-bit row does not fit in the 16-bit word the
+  step 93 table used, and an overflow there would shear every glyph
+  horizontally instead of failing to build.
+* the table grows 3904 → **11088 B** (126 characters after the new note).
+
+Consequences in the layout: `MP_TEXT_DY` and `ML_CN_ASCII_DY` are now derived
+from `ML_CN_CELL` instead of being the literals 14 and 2.  The row origin moves
+96 → 92 and the tab strip to 48 so a 22 px glyph still centres in a 44 px row.
+Nothing in `bmp.c` hard-codes the cell size any more, so the next size change
+is a one-line edit in the generator.
+
+### 11.23.2 Step 93's diagnosis was wrong, and the report says so
+
+Step 93 concluded that `if (lv)` was the reason nothing drew, on the evidence
+that `OVL.TXT` read `lv = 0` while `shouldrun_hit = 0x740`.  That evidence is
+still true, but the conclusion does not survive the new report:
+
+> 唯独有这个ML的lv劫持界面，中间的框子。框子下的数字
+
+That is the **spotmeter** - `spotmeter_step()` draws exactly
+`bmp_draw_rect(COLOR_WHITE, xcb-dxb, ycb-dxb, ...)` and then a `%3d%%` under it
+- and it is reached from inside the same hiprio loop, on the line after
+`draw_zebra_and_focus()`, behind the same `BMP_LOCK( if (lv) ... )`.
+
+**If the spotmeter box is on the screen, `lv` is 1.**  So `if (lv)` was never
+shut, and step 93's change - while harmless and still worth having, since it
+removes a dependency on an unverified property handler - cannot have been the
+fix.  The step 93 note is left in place as written; this is the correction.
+
+`draw_call = 0` with the spotmeter drawing narrows it to the two lines above:
+
+```c
+#ifdef FEATURE_FALSE_COLOR
+if (falsecolor_draw) { if (k % 4 == 0) BMP_LOCK( if (lv) draw_false_downsampled(); ) }
+else
+#endif
+{ ... draw_zebra_and_focus(...) ... }
+```
+
+**False colour and zebra/peaking are mutually exclusive by construction.**  If
+`falsecolor_draw` is 1 - and it persists in `MAGIC.CFG`, so one press of INFO
+on that row in step 92 carries into every later build - then
+`draw_zebra_and_focus()` is never called, so zebra and focus peaking are both
+dead, and `ovl_draw_call` stays at 0 while `ovl_loop_iter` climbs.  That is
+exactly the observed combination.
+
+Nothing on the screen said so.  The 伪彩 note now reads
+**「打开伪彩会停止斑马纹与峰值。」**
+
+### 11.23.3 The LV HUD
+
+Three hardware rounds have been spent inferring this from photographs, so the
+numbers that decide it are now printed on the frame itself, at **fixed**
+coordinates, from the low-priority task (the one path this port has proved can
+put pixels on the LV frame - the histogram arrives from there):
+
+```
+lv1 gd1 dc0 rd0 li982 zd0
+os 0,0 720x480 bm 2048,2048 240,60
+```
+
+| Field | Meaning |
+|---|---|
+| `lv` | ML's LiveView flag - only ever written by `PROP_HANDLER(PROP_LV_ACTION)` |
+| `gd` | `get_global_draw()`, the master switch every overlay reads |
+| `dc` | `ovl_draw_call` - entries into `draw_zebra_and_focus()` |
+| `rd` | `ovl_reached_draw` - times the loop reached that call site |
+| `li` | `ovl_loop_iter` - times the hiprio loop turned at all |
+| `zd` | `ovl_zd_ok` - times `draw_zebras()` decided it had work to do |
+| `os` | screen layout: origin and extent every overlay is positioned from |
+| `bm` | `bm2lv` transform: sx, sy, tx, ty |
+
+Reading it:
+
+| Pattern | Meaning |
+|---|---|
+| `dc0 rd0 li↑` | the false-colour branch is eating the draw - turn 伪彩 off |
+| `dc↑ rd↑ zd0` | `draw_zebra_and_focus()` runs, `draw_zebras()` bails on `zd` |
+| `dc↑ rd↑ zd↑` | zebras are computed and painted but invisible → geometry |
+| `os` extent not 720×480 | the layout is degenerate; zebra/peaking/false colour all draw zero pixels while histogram and spotmeter still look plausible |
+
+Fixed coordinates matter: everything else is positioned from `os`, so a readout
+positioned from `os` would move with the fault and prove nothing.
+
+### 11.23.4 Build result
+
+| Item | Value |
+|---|---|
+| `autoexec.bin` | **363360 B**, XOR = 0 |
+| font | 22×22, 126 glyphs, 11088 B |
+| strings | `ML 5DS 1.1.4 s94` |
+
+### 11.23.5 Verification checklist
+
+1. Menu text is visibly larger; nothing clipped at the right or bottom edge.
+2. 拍摄 page, **伪彩 row**: if it reads 开, press INFO to make it 关.  Zebra and
+   peaking should come back immediately - that is the whole test.
+3. With zebra on, read the HUD line 1 and compare against the table above.
+4. Photograph the LV frame and send it: `lv`/`gd`/`dc`/`rd`/`li`/`zd` plus the
+   `os` extent settle the remaining question in one step.

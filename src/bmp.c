@@ -1657,6 +1657,12 @@ static int mp_by(void) { return mp_sy - 30; }
  * whoever is porting the firmware. */
 #include "ml-cn-font.h"
 
+/* Vertical centring, derived from the font rather than hard-coded: a 22 px
+ * glyph in a 44 px row sits at +11, and ML's 13 px small font sits at +4
+ * inside the same cell.  Both were literal numbers while the cell was 16. */
+#define MP_TEXT_DY      ((MP_ROW_H - ML_CN_CELL) / 2)
+#define ML_CN_ASCII_DY  ((ML_CN_CELL - 13) / 2)
+
 #define MP_TABS 3
 static const char *mp_tab_name[MP_TABS] = { "拍摄", "诊断", "自省" };
 
@@ -1688,7 +1694,11 @@ static const char *mp_row_note[MP_TABS][MP_ROWS_MAX] =
         "过曝与欠曝的条纹提示。",
         "合焦边缘高亮，需实时取景。",
         "关闭、亮度、RGB 三档循环。",
-        "曝光分布伪彩图。",
+        /* Step 94: upstream's hiprio loop is `if (falsecolor_draw) ... else
+         * draw_zebra_and_focus(...)`, so false colour and zebra/peaking are
+         * mutually exclusive by construction.  Nothing said so on the screen,
+         * and "zebra does not work" is exactly what that looks like. */
+        "打开伪彩会停止斑马纹与峰值。",
     },
     {
         "实时取景帧指针与几何。",
@@ -1747,7 +1757,7 @@ static int ml_cn_draw(int x, int y, const char *s, int color)
         if (cp < 0x80)
         {
             char one[2] = { (char) cp, 0 };
-            bmp_printf(FONT(FONT_SMALL, color, COLOR_BG), x, y + 2, "%s", one);
+            bmp_printf(FONT(FONT_SMALL, color, COLOR_BG), x, y + ML_CN_ASCII_DY, "%s", one);
             x += bmp_string_width(FONT_SMALL, one);
             continue;
         }
@@ -1757,7 +1767,7 @@ static int ml_cn_draw(int x, int y, const char *s, int color)
 
         for (int r = 0; r < ML_CN_CELL; r++)
         {
-            uint16_t bits = ml_cn_bits[g][r];
+            uint32_t bits = ml_cn_bits[g][r];
             if (!bits) continue;
             for (int c = 0; c < ML_CN_CELL; c++)
                 if (bits & (1 << (ML_CN_CELL - 1 - c)))
@@ -1839,8 +1849,9 @@ static void mp_fill_words(int y_bmp, int h, uint32_t value)
  * 44 px is not a density choice.  UI-DESIGN.md fixes the row pitch at 44 and
  * step 92 broke it to 36 only to squeeze eight rows into one page.  With tabs
  * no page holds more than five, so the spec number comes back. */
-#define MP_ROW0   96
+#define MP_ROW0   92
 #define MP_ROW_H  44
+#define MP_TAB_Y  48
 
 #ifdef ML_BUILD_TAG
 #define MP_VERSION_TEXT ML_BUILD_TAG_FULL
@@ -1888,9 +1899,9 @@ static void mp_draw_value(int tab, int row, int bx, int bw, int ry, int sel)
 
     int x = bx + bw - 40 - ml_cn_width(s);
     if ((unsigned char) s[0] < 0x80)
-        bmp_printf(FONT(FONT_SMALL, color, COLOR_BG), x, ry + 14, "%s", s);
+        bmp_printf(FONT(FONT_SMALL, color, COLOR_BG), x, ry + MP_TEXT_DY + ML_CN_ASCII_DY, "%s", s);
     else
-        ml_cn_draw(x, ry + 14, s, color);
+        ml_cn_draw(x, ry + MP_TEXT_DY, s, color);
 }
 
 static void mp_draw(void)
@@ -1936,14 +1947,14 @@ static void mp_draw(void)
         for (int t = 0; t < MP_TABS; t++)
         {
             int tw = ml_cn_width(mp_tab_name[t]);
-            ml_cn_draw(tx, by + 56, mp_tab_name[t],
+            ml_cn_draw(tx, by + MP_TAB_Y, mp_tab_name[t],
                        t == mp_tab ? COLOR_WHITE : COLOR_GRAY(38));
             if (t == mp_tab)
-                bmp_draw_rect(COLOR_YELLOW, tx, by + 76, tw, 2);
+                bmp_draw_rect(COLOR_YELLOW, tx, by + MP_TAB_Y + ML_CN_CELL + 4, tw, 2);
             tx += tw + 30;
         }
     }
-    bmp_fill(COLOR_GRAY(12), bx, by + 84, bw, 1);
+    bmp_fill(COLOR_GRAY(12), bx, by + MP_TAB_Y + ML_CN_CELL + 12, bw, 1);
 
     /* Rows.  Only the rows this page actually has are drawn and only they are
      * selectable, so a page with four rows cannot be walked onto a fifth. */
@@ -1957,10 +1968,10 @@ static void mp_draw(void)
         if (sel)
         {
             mp_fill_words(ry - 2, MP_ROW_H - 2, indexed2rgb(COLOR_GRAY(9)));
-            bmp_draw_rect(COLOR_YELLOW, bx + 12, ry + 11, 3, 22);
+            bmp_draw_rect(COLOR_YELLOW, bx + 12, ry + MP_TEXT_DY - 2, 3, ML_CN_CELL + 4);
         }
 
-        ml_cn_draw(bx + 30, ry + 14, mp_row_name[mp_tab][i],
+        ml_cn_draw(bx + 30, ry + MP_TEXT_DY, mp_row_name[mp_tab][i],
                    sel ? COLOR_WHITE : COLOR_GRAY(50));
 
         mp_draw_value(mp_tab, i, bx, bw, ry, sel);
