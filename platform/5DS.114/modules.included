@@ -1,7 +1,6 @@
 # Module names in this file will be included in the cam magiclantern.zip
 bench
 file_man
-
 # NOTE (step 79): sd_clock (SD UHS overclocking) is deliberately NOT included.
 # modules/sd_clock/sd_uhs.c is DIGIC 4/5 only.  It hooks sd_setup_mode at
 # hard-coded 0xFF........ ROM addresses and writes the 0xC04006xx SD
