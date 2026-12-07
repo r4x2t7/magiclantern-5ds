@@ -1772,6 +1772,19 @@ void boot_pre_init_task()
 /* called right after Canon's init_task, while their initialization continues in background */
 void boot_post_init_task(void)
 {
+#ifdef ML_BUILD_TAG
+    /* Step 88: the first line of B2.TXT is now the build identity.
+     *
+     * This is the only channel that cannot lie.  The badge can be missed, the
+     * menu can be unreadable, the screen can be dark - but if the firmware
+     * ran at all, it ran this line, and the card gets written.  Reading B2.TXT
+     * therefore answers "did the flash take?" with certainty, which is a
+     * question that cost this project two rounds of guessing: at step 87 the
+     * badge was invisible and the build looked absent, while MAGIC.CFG on the
+     * same card carried that build's own commit hash.  Never again infer it
+     * from the screen. */
+    boot_log(ML_BUILD_TAG_FULL);
+#endif
     boot_log("P0 post_init entered");
 #if defined(CONFIG_PLATFORM_POST_INIT)
     platform_post_init();

@@ -683,7 +683,7 @@ void free_space_show_photomode()
  * Bottom right, one small-font line above the frame edge: that band is empty
  * unless the free-space indicator is on, and when it is, the two stack rather
  * than overlap (that one sits at y=452). */
-CONFIG_INT("ml.badge", ml_badge, 1);   /* 0 = off, 1 = first 10 s, 2 = always */
+CONFIG_INT("ml.badge", ml_badge, 2);   /* 0 = off, 1 = first 10 s, 2 = always */
 
 void draw_build_badge()
 {
@@ -691,18 +691,26 @@ void draw_build_badge()
     if (gui_menu_shown()) return;
     if (!get_global_draw()) return;
 
+    /* Step 88: the window used to start on the first call to this function,
+     * which is not the same thing as "the first time the tester is looking at
+     * LiveView".  draw_ml_topbar() is also reached from the menu's transparent
+     * mode and from early bring-up, so by the time LV was actually up the ten
+     * seconds had often already gone - which is exactly what happened at step
+     * 87: the build was running and the badge had silently expired.  The
+     * timer now starts on the first call that happens while `lv` is true. */
     static int badge_started = 0;
     if (ml_badge == 1)
     {
+        if (!lv) return;
         if (!badge_started) badge_started = get_ms_clock();
         if (get_ms_clock() - badge_started > 10000) return;
     }
 
     const char * s = ML_BUILD_TAG_FULL;
-    int w = bmp_string_width(FONT_SMALL, s);
+    int w = bmp_string_width(FONT_MED, s);
     bmp_printf(
-        SHADOW_FONT(FONT_SMALL),
-        720 - w - 3, 480 - (int)font_small.height - 1,
+        SHADOW_FONT(FONT_MED),
+        720 - w - 3, 480 - (int)font_med.height - 1,
         "%s", s
     );
 }

@@ -2393,6 +2393,26 @@ static void menu_clean_footer()
     bmp_fill(bgu, 0, 480-h, 720, h);
 }
 
+#ifdef ML_BUILD_TAG
+/* Step 88: the build tag, bottom right of the menu footer.
+ *
+ * Drawn on every menu page, including submenus, so "which build is this?"
+ * is answerable without navigating to Help and without going back to
+ * LiveView.  Step 87 put it only on the LV frame and on the Help page; the
+ * tester opened the menu, saw no tag, and reasonably concluded the flash had
+ * not taken - while MAGIC.CFG on the card proved the opposite.  A tag that is
+ * only visible in one place is a tag that gets missed. */
+static void draw_menu_build_tag()
+{
+    int w = bmp_string_width(FONT_SMALL, ML_BUILD_TAG_FULL);
+    bmp_printf(
+        FONT(FONT_SMALL, COLOR_YELLOW, MENU_BG_COLOR_HEADER_FOOTER),
+        720 - w - 4, 480 - (int)font_small.height - 1,
+        "%s", ML_BUILD_TAG_FULL
+    );
+}
+#endif
+
 static int check_default_warnings(struct menu_entry * entry, char* warning)
 {
     warning[0] = 0;
@@ -2689,11 +2709,19 @@ static void print_help_line(int color, int x, int y, char* msg)
     int fnt = FONT(FONT_MED, color, MENU_BG_COLOR_HEADER_FOOTER);
     int len = bmp_string_width(fnt, msg);
     
-    if (len > 720 - 2*x)
+#ifdef ML_BUILD_TAG
+    /* Step 88: reserve the bottom-right corner for the build tag, otherwise a
+     * long help line is squeezed across it and both become unreadable. */
+    int max_w = 720 - 2*x - bmp_string_width(FONT_SMALL, ML_BUILD_TAG_FULL) - 10;
+#else
+    int max_w = 720 - 2*x;
+#endif
+
+    if (len > max_w)
     {
         /* squeeze long lines (if the help text is just a bit too long) */
         /* TODO: detect if squeezing fails and beep or print the help line in red; requires changes in the font backend */
-        fnt |= FONT_ALIGN_JUSTIFIED | FONT_TEXT_WIDTH(720 - 2*x);
+        fnt |= FONT_ALIGN_JUSTIFIED | FONT_TEXT_WIDTH(max_w);
     }
     
     bmp_printf(
@@ -4808,6 +4836,14 @@ menu_redraw_do()
             if (is_menu_active("Help"))
                 menu_show_version();
         }
+
+#ifdef ML_BUILD_TAG
+        /* Step 88: last thing drawn in the menu pass, so nothing can paint
+         * over it.  Skipped in transparent mode, where the footer belongs to
+         * the LiveView image. */
+        if (!menu_lv_transparent_mode)
+            draw_menu_build_tag();
+#endif
         
         if (menu_lv_transparent_mode) 
         {

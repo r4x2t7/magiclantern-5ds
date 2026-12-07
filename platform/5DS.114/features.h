@@ -8,10 +8,16 @@
  * same for every build made today.
  *
  * So the step number is a first-class string here.  It is drawn on the
- * LiveView frame (bottom right, "ML s87"), on the ML menu Help page, and it is
- * the first thing to check after a flash.  BUMP THIS ON EVERY BUILD - it is
- * the only reliable way to tell a successful flash from a silent no-op. */
-#define ML_BUILD_TAG "s87"
+ * LiveView frame, in the ML menu footer, on the menu Help page, and - the
+ * channel that cannot lie - as the first line of B2.TXT on every boot.
+ * BUMP THIS ON EVERY BUILD; it is the only reliable way to tell a successful
+ * flash from a silent no-op.
+ *
+ * Step 88: the tag itself is the proof-of-boot.  Step 87 was in fact running
+ * (MAGIC.CFG on the card carried its commit hash 16112be), but its badge was
+ * invisible because the "first 10 s of LV" window had already expired by the
+ * time anyone looked.  Hence the extra channels and the "always" default. */
+#define ML_BUILD_TAG "s88"
 #define ML_BUILD_TAG_FULL "ML 5DS 1.1.4 " ML_BUILD_TAG
 
 /* Step 76 master switch.  Defined at the very top so the

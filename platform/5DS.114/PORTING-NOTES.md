@@ -2214,3 +2214,93 @@ baseline with no change in behaviour, and it retires the hypothesis that step
 The remaining difference between step 76 and step 86 is now narrow, and it is
 exactly the three filters in 11.15.1.  Group 3 (`CONFIG_PROP_REQUEST_CHANGE`)
 is therefore the prime suspect and the next thing worth one flash.
+
+---
+
+## 11.17 Step 88 — the badge was invisible, and the card said so
+
+### 11.17.1 The report and the evidence
+
+Report on step 87: *"no [badge], looks like it is still the s7x version."*
+
+The card disagreed, and it was right.  `ML/SETTINGS/MAGIC.CFG` — written by the
+camera itself, not by me — began:
+
+```
+# Magic Lantern 2026-12-07.5DS.114 (16112be dev)
+# Built on 2026-12-07 13:17:19 UTC by jw@DESKTOP-37G94JM
+# Configuration saved on 2026/12/07 13:32:36
+disp.mode.x = 199
+```
+
+`16112be` is step 87's commit and `13:17:19 UTC` is 21:17 local, i.e. the
+minute the card was written.  `B2.TXT` was rewritten at the same boot and
+contains the whole bring-up sequence, fonts included.  **So step 87 was
+running.**  The badge was simply not on the screen.
+
+### 11.17.2 Why
+
+`draw_build_badge()` started its ten-second window on the first call, and the
+first call is not the same moment as "the tester is looking at LiveView":
+`draw_ml_topbar()` is also reached from the menu's transparent mode and from
+early bring-up.  The window had expired before anyone looked at the frame.
+
+This is a self-inflicted wound of exactly the kind this port keeps producing:
+**one observation channel, and it was the fragile one.**  The build had been
+proven three different ways on the card the whole time; nobody looked there
+because nobody knew to.
+
+### 11.17.3 Four channels now, and one of them cannot lie
+
+| Channel | Survives | Shown |
+|---|---|---|
+| `B2.TXT` line 1 | everything — written before any display exists | every boot |
+| LV frame, bottom right | broken menu, broken fonts | always (new default) |
+| ML menu footer, bottom right | LV not running | every menu page, including submenus |
+| ML menu → Help, first line | — | Help open |
+| ML menu → Debug → Build badge | — | always, and controls the LV badge |
+
+The `B2.TXT` line is the important one.  `boot_post_init_task()` now logs
+`ML_BUILD_TAG_FULL` **before** `"P0 post_init entered"`, so the first line of
+the boot log *is* the build identity.  If the firmware ran at all, that line
+exists, and the card can be read from any PC without touching the camera.
+"Did the flash take?" is no longer a question that requires an opinion.
+
+### 11.17.4 Changes
+
+- `features.h`: tag → `"s88"`.
+- `lens.c`: `ml_badge` default `1` → `2` (always); the `1` = "first 10 s" mode
+  now refuses to start its timer until `lv` is true; font `FONT_SMALL` →
+  `FONT_MED` so it is readable at arm's length.
+- `menu.c`: new `draw_menu_build_tag()`, drawn last in the menu pass so
+  nothing paints over it, skipped only in transparent mode.
+  `print_help_line()` reserves the tag's width so a long help line is not
+  squeezed across it.
+- `init.c`: `boot_log(ML_BUILD_TAG_FULL)` as the first line of `B2.TXT`.
+
+### 11.17.5 Build result
+
+| Item | Value |
+|---|---|
+| `autoexec.bin` | **349856 B**, MD5 `ff745ab71b32ceb6dab1f69b741c0291`, XOR = 0 ✅ |
+| `5DS_114.sym` | 1274 lines |
+| `build_id` | `f65d0be dev` |
+| strings | `ML 5DS 1.1.4 s88` @ 0x043C6F; the string `s87` is gone from the image |
+
+Card state:
+
+| Card path | Size | MD5 | Role |
+|---|---|---|---|
+| `autoexec.bin` | 349856 | `ff745ab7…` | step 88, enabled |
+| `autoexec.step88.bin` | 349856 | `ff745ab7…` | same file |
+| `autoexec.step87.bin` | 349664 | `37f7077a…` | fallback 1 |
+| `autoexec.step86.bin` | 349184 | `cda21838…` | fallback 2 |
+| `autoexec.step75.bin` | 320256 | `133db146…` | fallback 3 (confirmed good) |
+
+### 11.17.6 The rule this establishes
+
+**Never conclude "the build did not load" from the screen.**  Read
+`B2.TXT` line 1.  Three separate times now a screen-only observation has been
+read as a firmware fact and been wrong; the boot log has never once been
+wrong, because it is written by the firmware itself before anything else can
+interfere.
