@@ -3948,10 +3948,10 @@ read: anything coloured on screen from now on is 斑马纹 / 对焦峰值 / 伪�
 ### 11.28.9 Build result
 
 ```
-autoexec.bin   377984 B
-md5            b0062cf0a5f99f01ea5766ae488760df
+autoexec.bin   378112 B
+md5            879e10741f53df46d9ed0762e374a170
 XOR            0x00000000
-build id       423b31c dev
+build id       7c3efb2 dev
 build tag      s99
 CJK font       152 glyphs / 13376 B / 22x22   (unchanged - no new labels)
 ```
@@ -3979,3 +3979,52 @@ at the end of the run, so it never accumulates.
    work in the step-78 log becomes the next task, not a footnote.
 7. 工具 page: 叠加自检 now reads 关 at boot.  Turn it on to confirm the overlay
    still draws; it clears itself after 30 s.
+
+### 11.28.11 Added at the same time: `gdin`, because the red block proved the pipeline
+
+The tester's "红方块出现了" is worth more than it looks.  The block and the
+zebra stripes go through the same buffer, the same task and the same
+`BMP_LOCK`, so the block appearing means the plumbing is sound and every
+missing overlay is a **gate inside its own draw path**.  There is exactly one
+gate that the block never passes through:
+
+```c
+static int draw_zebra_and_focus( int Z, int F )
+{
+    ovl_draw_call++;
+    if (unlikely(!get_global_draw())) return 0;    /* <-- here */
+```
+
+`get_global_draw()` (`src/zebra.c:529`) ANDs eight conditions and returns a
+bare 0 with no hint which one failed.  The 自省 page printed `gdraw`, but
+`bringup_get_gdraw()` returns `global_draw` - the *menu setting* - not the
+verdict, so a setting of 1 next to a dead overlay said nothing.  That is a
+reporting bug of this port's own making and it is now fixed:
+
+`bringup_gdraw_inputs()` returns the eight conditions as a bitmask and the 自省
+page prints it as `gdin %x`:
+
+| bit | condition |
+|---|---|
+| 0x01 | `ml_started` |
+| 0x02 | `global_draw` (the menu setting) |
+| 0x04 | `lv_disp_mode == 0` |
+| 0x08 | `!idle_globaldraw_disable` |
+| 0x10 | `bmp_is_on()` |
+| 0x20 | `DISPLAY_IS_ON` |
+| 0x40 | `!LV_PAUSED` |
+| 0x80 | `job_state_ready_to_take_pic()` |
+
+A set bit is satisfied, so **the lowest clear bit names the shut gate**.  The
+one to expect first is 0x04: upstream's own warning string is "Press INFO
+(outside ML menu) to turn Canon displays off", i.e. Canon's own info bar has to
+be cycled off before `lv_disp_mode` reaches 0 and ML is allowed to draw.  On
+this body Canon's default LV display has never been checked, so this is the
+first thing to look at rather than the last.
+
+`0xFF` with a dead overlay would mean `get_global_draw()` is not compiled in at
+all (`FEATURE_GLOBAL_DRAW` off), which is the only way past the function.
+
+Everything here is read-only.  Every term is one `get_global_draw()` already
+evaluates on each hiprio pass, so the extra line adds no contact with Canon and
+cannot change what the pipeline does.
