@@ -2753,47 +2753,52 @@ static int mp_pgm_write(const char *name, const uint8_t *src, int w, int h,
     return f ? 1 : 0;
 }
 
+int bringup_dump_luma(const char *name)
+{
+    struct vram_info *vi = get_yuv422_vram();
+    if (!vi || !vi->vram || !vi->pitch) return 0;
+
+    /* The zebra reads Y at byte offset BM2LV_R(y) + BM2LV_X(x)*2 + 1 - the
+     * second byte of the 32-bit word, which is Y1.  Sample the same way, so
+     * LUMA.PGM and the zebra's own lvmax cannot disagree. */
+    const int W = 360, H = 240;
+    uint8_t *buf = malloc(W * H + 16);
+    if (!buf) return 0;
+
+    char hdr[32];
+    int n = snprintf(hdr, sizeof(hdr), "P5\n360 240\n255\n");
+    for (int i = 0; i < n; i++) buf[i] = (uint8_t) hdr[i];
+
+    uint8_t *lv = (uint8_t *) vi->vram;
+    uint8_t *out = buf + n;
+    for (int y = 0; y < H; y++)
+    {
+        for (int x = 0; x < W; x++)
+        {
+            int off = BM2LV_R(y * 2) + BM2LV_X(x * 2) * 2 + 1;
+            out[y * W + x] = lv[off];
+        }
+    }
+
+    for (int i = 0; i < 4; i++)
+        if (FIO_RemoveFile(name) != 0) break;
+    FILE *f = FIO_CreateFile(name);
+    if (f)
+    {
+        FIO_WriteFile(f, buf, n + W * H);
+        FIO_CloseFile(f);
+    }
+    free(buf);
+    return f ? 1 : 0;
+}
+
 int bringup_dump_overlay(void)
 {
     uint8_t *b = bmp_vram_overlay();
     if (b)
         mp_pgm_write("ML/OVL.PGM", b, 720, 480, BMPPITCH, 0, 0, 0, 2, 2);
 
-    struct vram_info *vi = get_yuv422_vram();
-    if (vi && vi->vram && vi->pitch)
-    {
-        /* The zebra reads Y at byte offset BM2LV_R(y) + BM2LV_X(x)*2 + 1 -
-         * the second byte of the 32-bit word, which is Y1.  Sample the same
-         * way, so LUMA.PGM and the zebra's own lvmax cannot disagree. */
-        const int W = 360, H = 240;
-        uint8_t *buf = malloc(W * H + 16);
-        if (!buf) return 0;
-
-        char hdr[32];
-        int n = snprintf(hdr, sizeof(hdr), "P5\n360 240\n255\n");
-        for (int i = 0; i < n; i++) buf[i] = (uint8_t) hdr[i];
-
-        uint8_t *lv = (uint8_t *) vi->vram;
-        uint8_t *out = buf + n;
-        for (int y = 0; y < H; y++)
-        {
-            for (int x = 0; x < W; x++)
-            {
-                int off = BM2LV_R(y * 2) + BM2LV_X(x * 2) * 2 + 1;
-                out[y * W + x] = lv[off];
-            }
-        }
-
-        for (int i = 0; i < 4; i++)
-            if (FIO_RemoveFile("ML/LUMA.PGM") != 0) break;
-        FILE *f = FIO_CreateFile("ML/LUMA.PGM");
-        if (f)
-        {
-            FIO_WriteFile(f, buf, n + W * H);
-            FIO_CloseFile(f);
-        }
-        free(buf);
-    }
+    bringup_dump_luma("ML/LUMA.PGM");
     return 1;
 }
 

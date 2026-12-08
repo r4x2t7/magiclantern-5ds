@@ -496,7 +496,7 @@ int nondigic_zoom_overlay_enabled()
         should_draw_zoom_overlay();
 }
 
-static CONFIG_INT( "focus.peaking", focus_peaking, 0);
+static CONFIG_INT( "focus.peaking", focus_peaking, 1);
 //~ static CONFIG_INT( "focus.peaking.method", focus_peaking_method, 1);
 static CONFIG_INT( "focus.peaking.filter.edges", focus_peaking_filter_edges, 0); // prefer texture details rather than strong edges
 static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 2); // per mille: 2 = 0.2% of the frame
@@ -1374,13 +1374,15 @@ static int get_focus_color(int thr, int d)
  * four pixels - which is see-through on a 5D3 but reads as a solid pink wash on
  * this body's smaller, higher-DPI panel: "斑马纹换个透明一些不太影响视频的颜色".
  *
- * `zebra.thin` (default 1) drops it to one pixel in four, a 1 px diagonal with
- * 3 px gaps.  That is the closest thing to transparency an 8-bit palette
- * overlay can do - there is no alpha channel to blend with - and it leaves the
- * picture readable while the marks are still unmistakable.
+ * `zebra.thin` (default 0 = off) drops it to one pixel in four, a 1 px diagonal
+ * with 3 px gaps.  That was tried in step 111 and is wrong: at 25% coverage the
+ * hatching stops reading as stripes and becomes a field of dots, which the
+ * tester correctly reported as "斑马纹又成点了".  Stripes need two adjacent
+ * pixels to be perceived as a line; one is a speck.  Kept as an option, off by
+ * default.
  *
  * `zebra.color`: 0 red (upstream), 1 yellow, 2 blue, 3 neutral grey. */
-static CONFIG_INT( "zebra.thin",  zebra_thin, 1 );
+static CONFIG_INT( "zebra.thin",  zebra_thin, 0 );
 static CONFIG_INT( "zebra.color", zebra_color_sel, 0 );
 
 static inline int zebra_color_word_row(int c, int y)
@@ -4199,26 +4201,6 @@ int liveview_display_idle()
 // when it's safe to draw zebras and other on-screen stuff
 int zebra_should_run()
 {
-    /* Step 111: normalise disp.mode.x once, here rather than only in
-     * zebra_init() - the config file is parsed after the init pass, so an
-     * override there can be undone by a saved value.  This runs from the
-     * overlay loop, which is after everything else is loaded.
-     *
-     * The value has now turned up non-default twice (455, then 197), and both
-     * times the histogram and spotmeter were wrong in the same session: it
-     * changes which display mode ML allows, and the overlay transform is
-     * measured for one mode.  Writing 1 back also rewrites MAGIC.CFG through
-     * the normal dirty handshake, so the bad value stops coming back. */
-    {
-        static int fixed;
-        if (!fixed)
-        {
-            extern volatile int bringup_config_dirty;
-            fixed = 1;
-            if (disp_mode_x != 1) { disp_mode_x = 1; bringup_config_dirty = 1; }
-        }
-    }
-
     int r = liveview_display_idle() && get_global_draw() &&
         !is_zoom_mode_so_no_zebras() &&
         !(clearscreen == 1 && (get_halfshutter_pressed() || dofpreview)) &&
@@ -4781,7 +4763,10 @@ static void ovl_paint_both(int x, int y, int w, int h, uint8_t color)
  * that offset.  The quarter lines say whether the error is a shift or a scale.
  *
  * Drawn outside every gate, like the self-test, so nothing can suppress it. */
-static int ovl_calib;
+/* Step 113: ON at boot.  The tester should not have to navigate to produce the
+ * one measurement this port still needs - boot, photograph the screen, done.
+ * INFO on the 诊断 page turns it off again. */
+static int ovl_calib = 1;
 
 void bringup_calib_set(int v)
 {
@@ -5598,19 +5583,13 @@ static void zebra_init()
     menu_add( "Overlay", cropmarks_menu, COUNT(cropmarks_menu) );
     #endif
 
-    /* Step 111: force disp.mode.x back to its default.
-     *
-     * `disp.mode.x` is a bitmask of which display modes ML allows.  It has now
-     * been found in MAGIC.CFG twice with a non-default value - 455 on the 18:11
-     * card, 197 on the 21:26 one - and both times the histogram and spotmeter
-     * were wrong in the same session.  Changing the allowed display mode
-     * changes which LV buffer and crop Canon uses, and every overlay samples
-     * through a transform measured for one particular mode.
-     *
-     * Nothing in this port needs to restrict display modes yet, so put the
-     * default back on every boot.  When the transform is verified per mode this
-     * line goes away. */
-    disp_mode_x = 1;
+    /* Step 113: no disp.mode.x forcing.  Step 111 tried to pin it to 1 and was
+     * simply wrong: `update_disp_mode_bits_from_params()` writes that variable
+     * from Canon's own display-mode property, so it is a mirror, not a setting.
+     * Forcing it did nothing except get overwritten - the values seen on the
+     * cards (455, 197, 199) were Canon's real bits at those moments, and the
+     * three steps spent chasing them were wasted.  The histogram problem was
+     * the stale frame pointer (step 104), not this. */
 }
 
 INIT_FUNC(__FILE__, zebra_init);

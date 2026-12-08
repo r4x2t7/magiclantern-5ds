@@ -5212,3 +5212,95 @@ zebra.colorspace = 0
 1. 诊断 page -> **INFO** -> photograph the grid.
 2. Read off: does the white border touch the LCD edges?  Is the red centre line
    in the middle of the panel, or above/below it?
+
+---
+
+## 11.40 step 113 (2026-12-08) - three of the four faults were mine, and one line was never a setting
+
+### 11.40.1 `zebra_thin` turned the zebra into dots
+
+`zebra_words = 0x099E` (2462) in the 22:13 dump - the zebra was painting the
+whole time.  But step 111's `zebra.thin = 1` had dropped the pattern from two
+pixels in four to one, and at 25% coverage the hatching stops reading as stripes
+and becomes a field of specks:
+
+> 斑马纹又成点了
+
+Stripes need two adjacent pixels to be seen as a line.  Default is back to 0;
+`zebra.thin` stays as an option.
+
+### 11.40.2 Peaking was simply off
+
+`peak_ntotal = 0` in the same dump means the peaking loop never executed at all.
+`focus_peaking`'s default is 0 (upstream's), and the card's `MAGIC.CFG` no
+longer carried `focus.peaking = 1`, so the feature was disabled - and the specks
+the tester took for peaking were the zebra.  Default is now 1.
+
+### 11.40.3 `disp.mode.x` is a mirror, not a setting - three steps wasted
+
+```
+455  ->  197  ->  199
+```
+
+`update_disp_mode_bits_from_params()` writes `disp_mode_x` from Canon's own
+display-mode property (`else disp_mode_x = bits;`).  It is an output, not an
+input.  Step 111's "normalise it to 1" therefore did nothing except get
+overwritten, and the two steps spent correlating it with the histogram were
+chasing noise - the histogram fault was the stale frame pointer, fixed in step
+104.
+
+Both forcings are removed and the variable is left alone.
+
+### 11.40.4 One boot now produces everything, without a key press
+
+Every round so far cost a menu walk plus a card pull, and several were spent
+establishing something two files would have shown in one look.  So:
+
+* the **calibration grid is on at boot** (`INFO` on 诊断 turns it off) - boot,
+  photograph the screen, done;
+* four seconds after the display comes up, the parked task writes
+  `ML/OVL.PGM` and `ML/LUMA.PGM` by itself;
+* two seconds later it writes `ML/LUMA2.PGM`.
+
+Two luma dumps are the point: byte-identical means the frame is frozen (the
+pointer is wrong again), different means it is live and the fault is elsewhere.
+No navigation, no key presses, one card pull.
+
+### 11.40.5 On QEMU
+
+Asked whether to stand up a 5DS emulator instead.  It is the wrong tool for this
+class of fault, and worth recording why:
+
+* `qemu-eos` models DIGIC 3/4/5 bodies.  A DIGIC 6 (5DS) board model - SoC,
+  display controller, LV pipeline - does not exist and is not a weekend's work.
+* Even a working 5DS model would not answer the open question.  "Where does
+  Canon put the 1920x1080 LV frame inside the 720x480 panel" is decided by the
+  display controller's scaler, which is precisely the part an emulator stubs.
+  A QEMU run would boot the menu happily and say nothing about the transform.
+* What QEMU *is* good for - boot logic, menu logic, crash reproduction - is not
+  what is blocking.
+
+The measurement is cheaper and certain: one photo of the grid.
+
+### 11.40.6 Build and deployment
+
+```
+build/autoexec.bin  383904 bytes   md5 c0df6fc29f165c00e8777f64ad43a91a
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step113.bin`.  Card config:
+
+```
+keys.down = 63
+keys.right = 59
+```
+
+(zebra, peaking and colours all at their defaults now, which is why they are
+absent.)
+
+### 11.40.7 One boot, then
+
+1. Power on, enter LiveView, wait ~10 s, power off, pull the card.
+2. Photograph the screen once - the grid is already drawn.
+3. `ML/OVL.PGM`, `ML/LUMA.PGM`, `ML/LUMA2.PGM` will be on the card.

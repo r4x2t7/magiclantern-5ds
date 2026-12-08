@@ -1000,6 +1000,48 @@ static void ovl_dump(void)
             bringup_dump_overlay();
         }
     }
+
+    /* Step 113: and once per boot, without being asked.
+     *
+     * Every round so far has cost the tester a menu walk plus a card pull, and
+     * half of them were spent establishing something the two PGMs would have
+     * shown in one look.  So: four seconds after the display comes up, write
+     * ML/OVL.PGM and ML/LUMA.PGM by itself; two seconds later write LUMA2.PGM.
+     *
+     * Two luma dumps are the point - if they are byte-identical the frame is
+     * frozen (the pointer is wrong again), and if they differ it is live and
+     * the fault is somewhere else.  One boot, one card pull, no key presses. */
+    {
+        extern int get_ms_clock(void);
+        extern int bringup_dump_overlay(void);
+        extern int bringup_dump_luma(const char *name);
+        static int auto_state;
+        static int auto_t0;
+
+        if (auto_state == 0)
+        {
+            if (DISPLAY_IS_ON)
+            {
+                int now = get_ms_clock();
+                if (!auto_t0) auto_t0 = now;
+                if (now - auto_t0 > 4000)
+                {
+                    bringup_dump_overlay();
+                    auto_state = 1;
+                    auto_t0 = now;
+                }
+            }
+        }
+        else if (auto_state == 1)
+        {
+            int now = get_ms_clock();
+            if (now - auto_t0 > 2000)
+            {
+                bringup_dump_luma("ML/LUMA2.PGM");
+                auto_state = 2;
+            }
+        }
+    }
 }
 #endif
 
