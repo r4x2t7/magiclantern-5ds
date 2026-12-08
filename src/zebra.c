@@ -344,6 +344,10 @@ volatile uint32_t ovl_peak_alloc;    /* 1 = dirty_pixels could not be malloc'd *
 volatile uint32_t ovl_peak_ntotal;   /* samples the Laplacian walked */
 volatile uint32_t ovl_peak_gm;       /* Step 102: refused by the mirror bit-7 test */
 
+/* Step 105: the brightest luma the last pass saw, so the next pass can keep
+ * its threshold below it.  255 until a real measurement exists. */
+static int zebra_prev_lvmax = 255;
+
 #define ZEBRAS_IN_QUICKREVIEW (global_draw > 1)
 #define ZEBRAS_IN_LIVEVIEW (global_draw & 1)
 
@@ -495,7 +499,7 @@ int nondigic_zoom_overlay_enabled()
 static CONFIG_INT( "focus.peaking", focus_peaking, 0);
 //~ static CONFIG_INT( "focus.peaking.method", focus_peaking_method, 1);
 static CONFIG_INT( "focus.peaking.filter.edges", focus_peaking_filter_edges, 0); // prefer texture details rather than strong edges
-static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 5); // 1%
+static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 2); // per mille: 2 = 0.2% of the frame
 static CONFIG_INT( "focus.peaking.color", focus_peaking_color, 7); // R,G,B,C,M,Y,cc1,cc2
 CONFIG_INT( "focus.peaking.grayscale", focus_peaking_grayscale, 0); // R,G,B,C,M,Y,cc1,cc2
 
@@ -1476,6 +1480,32 @@ static void draw_zebras( int Z )
         int zlh = zebra_level_hi * 255 / 100 - 1;
         int zll = zebra_level_lo * 255 / 100;
 
+        /* Step 105: a threshold above the brightest pixel in the frame cannot
+         * mark anything, and on this body that is the normal case.
+         *
+         * The 19:41 card measured `hist_peak` at bin 85 of 128 and left bin 127
+         * empty; the 19:09 card did the same.  This body's LV luma tops out
+         * around 200, so `zebra_level_hi = 70` -> 177 is already near the
+         * ceiling and 95 -> 242 is unreachable.  Every "斑马纹不触发" report
+         * since step 95 has been this, not a broken draw path.
+         *
+         * So clamp the threshold to just under the brightest luma the previous
+         * pass actually measured.  The zebra then always marks the brightest
+         * part of whatever is on screen, which is what the user is asking it to
+         * do, and the number in 自省 still says what was used.
+         *
+         * Note the scaling: `zebra_level_hi` is applied to the *measured*
+         * maximum, not to 255.  Level 70 on a frame whose brightest pixel is
+         * 200 means 140, not 177 - the brightest 30% of the range this body
+         * actually delivers.  Clamping to `max - 4` instead would mark only the
+         * last five levels and look exactly as dead as no zebra at all.
+         * Lower only: a user who asks for a high level keeps it. */
+        if (zebra_prev_lvmax > 40)
+        {
+            int scaled = zebra_prev_lvmax * zebra_level_hi / 100;
+            if (scaled < zlh) zlh = scaled;
+        }
+
         /* Step 100: what the thresholds actually became, and what they were
          * compared against.  A 99 here means 251, and a frame whose brightest
          * pixel is 246 will never show a zebra - which is correct behaviour and
@@ -1768,6 +1798,10 @@ static void draw_zebras( int Z )
     {
         ovl_zebra_lvmax = (uint32_t) lvmax;
         ovl_zebra_lvmin = (uint32_t) lvmin;
+        /* Step 105: feed the clamp above.  Only when the pass actually sampled
+         * something - a pass that walked no pixels leaves lvmax at 0, and 0
+         * would drive the threshold to the floor. */
+        if (lvmax > 0) zebra_prev_lvmax = lvmax;
     }
 }
 #endif
@@ -2243,7 +2277,17 @@ draw_zebra_and_focus( int Z, int F )
                     {
                         n_over++;
                         if (unlikely(dirty_pixels_num >= MAX_DIRTY_PIXELS)) break; // threshold too low, abort
-                        peak_painted += focus_found_pixel(x, y, e, thr, bvram);
+                        /* Step 105: a hard ceiling on the drawn pixels.
+                         *
+                         * The percentile selector targets 0.2% of the frame,
+                         * but a frame can have one region - the textured bottom
+                         * fifth in the 19:53 report - where almost every sample
+                         * clears the threshold, and the selector cannot help
+                         * because it balances the frame as a whole.  Capping
+                         * the painted count keeps peaking a line drawing instead
+                         * of a carpet in that region. */
+                        if (peak_painted < 900)
+                            peak_painted += focus_found_pixel(x, y, e, thr, bvram);
                     }
                 }
             }

@@ -749,8 +749,8 @@ struct vram_info * get_yuv422_vram()
      * lvp_draw_hist() reads the raw pointer and always showed real changes,
      * so use exactly that pointer here.  No-op until the probe completes. */
     {
-        extern uint32_t lvp_frame_ptr(void);
-        uint32_t p = lvp_frame_ptr();
+        extern uint32_t lvp_frame_ptr_fresh(void);
+        uint32_t p = lvp_frame_ptr_fresh();
         if (p) vram_lv.vram = (void *) p;
     }
     #endif

@@ -1431,6 +1431,31 @@ uint32_t lvp_frame_ptr(void)
     return lvp_geometry_ready() ? lvp_ptr : 0;
 }
 
+/* Step 105: the frame Canon is displaying *right now*.
+ *
+ * Step 104 unblocked the probe, and the spotmeter came alive - but the probe
+ * only samples DispVCtrl five times a second while Canon flips the double
+ * buffer thirty times, so `lvp_ptr` lags by up to 200 ms and alternates
+ * between the two halves.  Every consumer that cached it therefore read one
+ * frame, then the other, then the first - a histogram that jumps between two
+ * shapes and a zebra whose threshold is compared against a different frame
+ * than the one on the screen.
+ *
+ * Two volatile reads per call is nothing next to a 46 KB scan, so read the
+ * field directly and keep the probe only as a fallback.  The pointer is in the
+ * 0x7F...... alias Canon writes through, which is not cached, so no cache
+ * maintenance is needed here - that is the same reason the probe reads it. */
+uint32_t lvp_frame_ptr_fresh(void)
+{
+    uint32_t base = *(volatile uint32_t *) 0xA4BC;
+    if (base)
+    {
+        uint32_t p = *(volatile uint32_t *)(base + 0x78);
+        if (lvp_plausible(p)) return p;
+    }
+    return lvp_frame_ptr();
+}
+
 static void lvp_step(void)
 {
     /* Step 104: no longer gated on `lv`.

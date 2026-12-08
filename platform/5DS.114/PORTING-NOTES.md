@@ -4743,3 +4743,75 @@ Deployed to `H:/autoexec.bin` and `H:/autoexec.step104.bin`.
 3. 峰值对焦 should now mark real edges on a real frame (and the percentile
    threshold from step 103 keeps it sparse).
 4. Pull the card: `KEYS.TXT` next to `OVL.TXT`.  Report its four or five lines.
+
+---
+
+## 11.34 step 105 (2026-12-08) - the pointer is alive, so the thresholds have to be too
+
+"点测光正常" - so step 104's pointer fix was right.  The three remaining faults
+all follow from that fix, because the numbers being compared are now real.
+
+### 11.34.1 The zebra threshold was above the frame, permanently
+
+`zebra_level_hi = 70` maps to `70 * 255 / 100 - 1 = 177`, and this body's LV luma
+tops out near 200 - `hist_peak` has sat at bin 85 of 128 on two separate cards,
+with bin 127 empty both times.  So 177 is at the very top of the range and 95
+(242) is unreachable.  Every "斑马纹不触发" since step 95 is this one fact.
+
+Step 105 applies `zebra_level_hi` to the **measured maximum** instead of to 255:
+
+```c
+int scaled = zebra_prev_lvmax * zebra_level_hi / 100;
+if (scaled < zlh) zlh = scaled;
+```
+
+Level 70 on a frame whose brightest pixel is 200 now means 140 - the brightest
+30% of the range the body actually delivers - instead of 177, which marked
+nothing.  Lower only, so a user who asks for a high level keeps it.  The
+measured maximum comes from the previous pass (`zebra_prev_lvmax`, updated from
+`lvmax` only when a pass actually sampled something).
+
+Clamping to `max - 4` was the first attempt and was wrong: it marks the last
+five luma levels and looks exactly as dead as no zebra at all.
+
+### 11.34.2 The pointer was alive but 200 ms behind, so the histogram jumped
+
+`lvp_step()` samples DispVCtrl five times a second; Canon flips the double
+buffer thirty.  So `lvp_ptr` lagged and alternated between the two halves, and
+anything that cached it read one frame, then the other - a histogram that
+jumps between two shapes.
+
+`lvp_frame_ptr_fresh()` reads DispVCtrl+0x78 directly (two volatile loads) and
+falls back to the probe.  `get_yuv422_vram()` uses it, so every consumer gets
+the frame Canon is displaying at the moment of the scan.  The 0x7F...... alias
+is uncached, so no cache maintenance is needed - the same reason the probe can
+read it.
+
+### 11.34.3 Peaking density: 0.5% -> 0.2%, and a hard cap
+
+The 19:53 report - "好多红点再屏幕下边五分之一有很多，上边一点没有" - is
+peaking behaving *correctly* on a real frame: the bottom fifth is textured and
+the top is a flat wall.  The problem is only that 0.5% of 46464 samples is ~230
+pixels, and when they all land in one fifth of the frame that fifth is carpeted.
+
+`focus.peaking.thr` default goes 5 -> 2 (0.2%), and the paint loop stops at 900
+pixels per pass.  The percentile selector balances the frame as a whole and
+cannot fix a regionally concentrated frame; the cap can.
+
+### 11.34.4 Build and deployment
+
+```
+build/autoexec.bin  380416 bytes   md5 d767275be5bf7738e6f63d86bd123408
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step105.bin`.
+
+### 11.34.5 What to check
+
+1. `s105`.  斑马纹 should now appear on the brightest part of any frame.
+2. 峰值对焦 should be a sparse outline, not a carpet, in the textured area.
+3. 直方图: if it still looks wrong, the three numbers that decide it are in
+   `OVL.TXT` - `hist_total` (should be 86400 in LV), `hist_peak` (the modal bin,
+   0..127) and `hist_bin127` (the clipped count).  A photo of the rear screen
+   next to those three numbers says whether the reader or the drawing is wrong.
