@@ -2123,9 +2123,10 @@ draw_zebra_and_focus( int Z, int F )
     (void) focus_peaking_disp;
     #endif
 
-    static int thr = 50;
-    static int thr_increment = 1;
-    static int prev_thr = 50;
+    /* Step 103: `thr` starts at a value that is deliberately not tiny - on a
+     * noisy LV frame the first pass should already be selective, and the
+     * percentile selector takes over from the second pass. */
+    static int thr = 96;
     static int thr_delta = 0;
 
     if (F && focus_peaking)
@@ -2199,6 +2200,30 @@ draw_zebra_and_focus( int Z, int F )
          */
 
         int n_total = 0;
+
+        /* Step 103: the edge-strength distribution, measured while we walk.
+         *
+         * The 19:26 frame was covered in red and blue speckle: peaking was
+         * painting sensor noise.  The reason is visible in the numbers -
+         * `peak_thr` was pinned at 255, its clamp, and `peak_nover` was still
+         * 7183 of 46464 samples (15%).  The adaptation loop is
+         *
+         *     if (1000 * n_over / n_total > focus_peaking_pthr) thr += inc;
+         *
+         * which assumes `e` lives in 0..255 like a pixel value.  It does not:
+         * peak_d2xy() sums absolute differences, so noise easily reaches
+         * several hundred, the clamp stops the loop from ever catching up, and
+         * the threshold stays below the noise floor forever.
+         *
+         * So stop guessing an absolute number.  Bin `e` into 64 buckets of 16
+         * during the pass, then set the next pass's threshold at the bucket
+         * that leaves focus_peaking_pthr per-mille of samples above it.  That
+         * is scale-free: it works whatever peak_d2xy() returns, and it targets
+         * a visible density instead of a magic constant. */
+        static uint16_t ehist[64];
+        memset(ehist, 0, sizeof(ehist));
+        int e_measured = 0;
+
         if (lv) // fast, realtime
         {
             n_total = ((yEnd - yStart) * (xEnd - xStart)) / 6;
@@ -2211,6 +2236,7 @@ draw_zebra_and_focus( int Z, int F )
                     p8 = (uint8_t *)(row + bm_lv_x_cache[x - BMP_W_MINUS]);
                      
                     int e = peak_d2xy(p8);
+                    if (e > 0 && e < 1024) { ehist[e >> 4]++; e_measured++; }
                     
                     /* executed for 1% of pixels */
                     if (unlikely(e >= thr))
@@ -2251,24 +2277,46 @@ draw_zebra_and_focus( int Z, int F )
 
         //~ bmp_printf(FONT_LARGE, 10, 50, "%d ", thr);
         
-        if (1000 * n_over / n_total > (int)focus_peaking_pthr)
+        /* Step 103: pick the threshold from the distribution instead of
+         * integrating towards it.  `want` is how many samples should end up
+         * above the threshold: focus_peaking_pthr per mille of the frame, at
+         * least one.  Walk the buckets from the top and stop where that many
+         * samples have been accumulated; the bucket's lower edge is the new
+         * threshold.  One frame of lag, which is invisible.
+         *
+         * If the pass produced no usable measurements (playback, or a buffer
+         * full of zeros) keep the previous threshold rather than dropping to
+         * zero and painting the whole screen. */
+        if (e_measured > 0 && n_total > 0)
         {
-            if (thr_delta > 0) thr_increment++; else thr_increment = 1;
-            thr += thr_increment;
+            int pthr = focus_peaking_pthr;
+            if (pthr <= 0) pthr = 10;                 /* 1% */
+            if (pthr > 200) pthr = 200;               /* never more than 20% */
+            uint32_t want = (uint32_t) n_total * (uint32_t) pthr / 1000;
+            if (want < 1) want = 1;
+
+            uint32_t acc = 0;
+            int b = 63;
+            for (; b > 0; b--)
+            {
+                acc += ehist[b];
+                if (acc >= want) break;
+            }
+            int next_thr = b * 16;
+            if (next_thr < 24) next_thr = 24;
+            thr = next_thr;
+            thr_delta = 0;
         }
         else
         {
-            if (thr_delta < 0) thr_increment++; else thr_increment = 1;
-            thr -= thr_increment;
+            /* No measurements: hold, and keep the old integrator alive only so
+             * a body that never fills the histogram still does something. */
+            if (1000 * n_over / (n_total ? n_total : 1) > (int)focus_peaking_pthr)
+                thr += 2;
+            else
+                thr -= 2;
+            thr = COERCE(thr, 24, 1000);
         }
-
-        thr_increment = COERCE(thr_increment, -5, 5);
-        int thr_min = 15;
-        thr = COERCE(thr, thr_min, 255);
-
-
-        thr_delta = thr - prev_thr;
-        prev_thr = thr;
 
         /* Step 100: the three numbers that say which way peaking failed.
          * thr pinned at 15 with n_over = 0 means the Laplacian found nothing at

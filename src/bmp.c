@@ -1973,7 +1973,14 @@ static void mp_draw_value(int tab, int row, int bx, int bw, int ry, int sel)
     else if (tab == 1)
     {
         if      (row == 0) txt = lvp_ptr ? "有" : "无";
-        else if (row == 1) snprintf(num, sizeof(num), "0x%x", mp_last_key);
+        else if (row == 1)
+        {
+            /* Step 103: the last eight codes, oldest first.  Press up, down,
+             * left, right once each and this row reads the four codes plus
+             * their releases. */
+            extern void bringup_key_ring(char *, int);
+            bringup_key_ring(num, sizeof(num));
+        }
         else if (row == 2) snprintf(num, sizeof(num), "%d", ml_hook_task_count());
         else               txt = MP_VERSION_TEXT;
     }
@@ -2453,19 +2460,46 @@ static void mp_close(void)
  * gmt_hook_0 would be an SD transaction inside the GUI task, so the hook only
  * appends here and the dump happens later from ML's own task, the same rule
  * the task dispatch hook follows (see tdh_dump() in init.c). */
-#define PKB_MAX 24
+#define PKB_MAX 8
 static volatile unsigned int pkb_codes[PKB_MAX];
-static volatile int pkb_n;
+static volatile int pkb_n;      /* how many entries are valid (<= PKB_MAX) */
+static volatile int pkb_pos;    /* next slot to write */
 static volatile unsigned int pkb_total;
 
+/* Step 103: the ring is rolling now.
+ *
+ * Step 64 kept the FIRST 24 codes after boot, which is useless for the
+ * question that is actually open: "which code does the down key send?"  By
+ * the time the tester reaches the 诊断 page the first 24 slots are long gone.
+ * Keeping the LAST eight means one press of up, down, left and right fills the
+ * window with exactly the four codes plus their releases, readable on the rear
+ * screen without pulling the card. */
 void bringup_menu_key_note(unsigned int key)
 {
     /* framing bytes, not buttons - and releases are implied by the press */
     if (key == 0x54 || key == 0x11 || key == 0x0F || key == 0x6A || key == 0x05) return;
 
-    if (pkb_n < PKB_MAX)
-        pkb_codes[pkb_n++] = key;
+    pkb_codes[pkb_pos] = key;
+    pkb_pos = (pkb_pos + 1) % PKB_MAX;
+    if (pkb_n < PKB_MAX) pkb_n++;
     pkb_total++;
+}
+
+/* The last `n` codes, oldest first, as "0x36 0x37 ...".  Safe to call from the
+ * draw path: it only reads the ring. */
+void bringup_key_ring(char *out, int size)
+{
+    int len = 0;
+    out[0] = 0;
+    if (size < 8) return;
+
+    for (int i = 0; i < pkb_n; i++)
+    {
+        int idx = (pkb_pos - pkb_n + i + PKB_MAX * 2) % PKB_MAX;
+        int w = snprintf(out + len, size - len, "%s0x%x", i ? " " : "", pkb_codes[idx]);
+        if (w < 0 || len + w >= size - 6) break;
+        len += w;
+    }
 }
 
 int bringup_menu_key_dump(void)

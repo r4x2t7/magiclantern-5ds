@@ -4569,3 +4569,100 @@ double lock, `Release` / `shoot_task`, SD overclock (write 56.7 MB/s measured,
 read still 0.0 - the read pass hands `_FIO_ReadFile` an uncacheable alias and
 gets nothing back, which is the next thing to look at once the overlays are
 settled), the module loader, and nothing pushed or released.
+
+---
+
+## 11.32 step 103 (2026-12-08) - peaking was painting noise, and the D-pad codes are not what we thought
+
+### 11.32.1 红色乱码 is focus peaking, and it is the threshold algorithm's fault
+
+`IMG_20261208_192636.jpg` shows the LV frame covered in red and blue speckle.
+That is `focus_found_pixel()` painting sensor noise: the two colours come from
+`get_focus_color(thr, e)`, which picks by edge strength, and the density comes
+from the threshold being far too low.  `OVL.TXT` at 19:09 said it plainly -
+`peak_thr = 0xFF` (255, the clamp) and `peak_nover = 7183` of 46464 samples
+(15%).
+
+The adaptation loop is
+
+```c
+if (1000 * n_over / n_total > focus_peaking_pthr) thr += thr_increment;
+else                                              thr -= thr_increment;
+...
+thr = COERCE(thr, 15, 255);
+```
+
+which assumes `e` is a pixel value in 0..255.  It is not: `peak_d2xy()` sums
+absolute differences of neighbouring luma bytes, so a noisy LV frame produces
+`e` in the hundreds.  The clamp at 255 stops the integrator before it reaches
+the noise floor, so `thr` sits pinned at 255 and 15% of the frame still passes.
+
+Step 103 replaces the integrator with a **percentile selector** - the port's own
+algorithm, not upstream's:
+
+* during each pass, `e` is binned into 64 buckets of 16 (`ehist`);
+* after the pass, walk the buckets from the top until
+  `focus_peaking_pthr` per-mille of the frame is above the cut;
+* the bucket's lower edge becomes the next pass's threshold.
+
+That is scale-free - it does not care what `peak_d2xy()` returns, or whether
+the body's LV is noisy or clean - and it targets a density a photographer can
+read instead of a magic constant.  The default `focus.peaking.thr = 5` means
+0.5% of the frame, which on a 46464-sample pass is ~230 pixels: a line drawing
+of the in-focus edges rather than a snowstorm.  One frame of lag, invisible.
+If a pass produces no measurements the threshold holds instead of collapsing to
+zero.
+
+### 11.32.2 The D-pad: down and right are not 0x38 / 0x3a
+
+Tester, reading the 诊断 page:
+
+> 下键和右键没有匹配到按键码 … 这个按钮按下去是0x40
+
+So step 102's table is right about the pairs it kept - `0x36` up and `0x3c`
+left do work, and up/left no longer double-step - but down and right are not
+`0x38` / `0x3a`.  One press reports `0x40`, which is outside the range the
+`0x36..0x3d` block covers.
+
+Rather than guess a third time, the 诊断 page's key row now shows a **rolling
+ring of the last eight raw codes** (`bringup_key_ring()`).  Step 64 kept the
+first 24 codes after boot, which were long gone by the time the tester reached
+that page; the ring keeps the last eight, so pressing up, down, left and right
+once each fills the row with the four presses and their releases.
+
+### 11.32.3 What is *not* wrong: the luma reader
+
+Worth recording because it was the leading suspect and it is now ruled out:
+
+* the zebra reads `(*lvp >> 8) & 0xFF` = **Y1**, and `UYVY_GET_AVG_Y` (used by
+  the histogram) averages bits 24 and 8 - both are luma bytes, both correct;
+* the spotmeter reads `(p >> 8) & 0xFF` from `vr[x + y*width]`, also Y1;
+* `bm2lv_x_cache` **is** rebuilt when the transform changes
+  (`vram.c:557`, `vram_update_luts()`), and the measured transform
+  (2048/2048 + 240,60 over a 1920x1080 frame) is the correct 1440x960 centred
+  window.
+
+And the two independent readers agree with each other: the histogram's peak bin
+is 85 of 128 (luma ~170) and the spotmeter reads 65% (~166).  Two different
+code paths, same answer, so ML is reading *a* consistent luma - the open
+question is whether that is the same buffer Canon's own histogram uses, and the
+自省 page's `lv min-max` pair is the number that answers it.
+
+### 11.32.4 Build and deployment
+
+```
+build/autoexec.bin  379904 bytes   md5 a3930bd8decc193e51ea046529baeaf0
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step103.bin`.
+
+### 11.32.5 What to check
+
+1. `s103`, and the LV image must be **clean** - no red or blue speckle.  Only
+   in-focus edges get a thin coloured outline.
+2. 诊断 页第二行现在显示最近 8 个键码。请按 **上、下、左、右** 各一次，
+   把那串数字报给我（形如 `0x36 0x37 0x40 0x41 ...`），下键和右键的真实码就在里面。
+3. 自省页 `lv` 那一对数字：对着亮窗和对着暗处各读一次，看它变不变。
+   变了 → 读的是实时画面；一直不变 → 读的是冻结帧。
+4. 斑马纹是否出现在亮部。
