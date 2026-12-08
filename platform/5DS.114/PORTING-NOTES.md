@@ -4979,3 +4979,62 @@ Deployed to `H:/autoexec.bin` and `H:/autoexec.step108.bin`.
    possible or needed.
 2. On the same page, **TRASH** writes `ML/OVL.PGM` and `ML/LUMA.PGM`.  Those two
    files settle the peaking distribution and the histogram in one look.
+
+---
+
+## 11.37 steps 109-110 (2026-12-08) - a burst is not a press, and peaking was marking shadow noise
+
+### 11.37.1 Learning captured three directions from one press
+
+> 我按第二个的时候一下触发了三个案件
+
+Step 108 captured a code 250 ms after the previous capture.  One movement of
+this navigator emits a **burst** - direction, release, and apparently a repeat -
+and the burst can span more than 250 ms, so the tail of one press filled the
+next two slots.  The learned table then held three wrong values, which is worse
+than a wrong guess because it looks deliberate.
+
+Step 109 captures only after **500 ms of complete quiet**: every event refreshes
+the timestamp, captured or not, so the first code of a burst is taken (it is the
+real direction) and the rest of the burst keeps pushing the deadline forward.
+MENU abandons the walk without saving, and `mp_draw()` validates once at startup
+- a table with a zero or two equal entries is replaced by the defaults.
+
+### 11.37.2 The red dots were peaking on shadow noise
+
+The 20:31 frame, read properly: the pink diagonal hatching across the monitor is
+the **zebra, working** - first confirmed sighting on this port.  The red dots are
+inside the live image, in the dark desk area below the monitor.
+
+They are peaking, and the fault is the percentile selector from step 103: it
+asks "what is the strongest 0.2% of edge strength in this frame", and in a frame
+that is mostly one smooth bright monitor the answer is "noise in the dark
+corner".  Percentile alone is scale-free but not content-aware.
+
+Two constraints fix it:
+
+* **`if (*p8 < 20) continue;`** - deep shadow is noise, not focus.  `*p8` is the
+  luma byte itself (`bm_lv_x_cache` stores `BM2LV_X(x)*2 + 1`, the offset of
+  Y1), so the test costs nothing.
+* **`thr >= emax / 3`**, where `emax` is the top non-empty bucket of the edge
+  histogram.  An edge now has to be within a factor of three of the strongest
+  edge in the frame, which ties the threshold to what the lens is resolving
+  rather than to how much gain the shadows have.
+
+### 11.37.3 Build and deployment
+
+```
+s109  md5 c97fe767fa3e6314b6c6743acdd5f8ac
+s110  382464 bytes, md5 448d59f2902be9e922941c8b8ecdb41a
+```
+
+Both deployed; `H:/autoexec.bin` is s110.
+
+### 11.37.4 Next session
+
+Battery was flat, so nothing has been run.  In order:
+
+1. `s110` -> 诊断 -> **SET** -> 上, 下, 左, 右 (one press each, wait for the prompt
+   to change between them).  Then the navigator is whatever the body says.
+2. Same page -> **TRASH** -> `ML/OVL.PGM` + `ML/LUMA.PGM`.
+3. Peaking should now mark real edges only - the desk should be clean.

@@ -1996,6 +1996,33 @@ static void mp_fill_words(int y_bmp, int h, uint32_t value)
 /* One right-aligned value cell.  The value is never boxed (UI-DESIGN.md rule
  * 4) and numbers line up down the column, so two readings can be compared
  * without being read. */
+/* Step 108: stop guessing, learn the four codes from the body.
+ *
+ * Steps 100, 102 and 107 each proposed a mapping for the 5DS navigator and each
+ * was wrong in a different way - quadrants, then 0x36..0x3d cardinals, then four
+ * press/release pairs read off KEYS.TXT.  The 20:31 report killed the third one
+ * too: "按下摇杆触发右键" - clicking the stick centre sends 0x40, so 0x40 is the
+ * centre button, not RIGHT.
+ *
+ * Four guesses is enough.  These four config values are the mapping, and SET on
+ * the 诊断 page walks the user through filling them in.  Step 109 changed the
+ * capture rule from "250 ms after the last capture" to "500 ms of complete
+ * quiet", because one movement of this navigator emits a burst of codes and the
+ * tail of the burst was being taken for the next two directions.
+ *
+ * The values go through the normal CONFIG_INT path, so they land in MAGIC.CFG
+ * and survive a power cycle. */
+static CONFIG_INT( "keys.up",    mp_key_up,    0x38 );
+static CONFIG_INT( "keys.down",  mp_key_down,  0x3a );
+static CONFIG_INT( "keys.left",  mp_key_left,  0x3c );
+static CONFIG_INT( "keys.right", mp_key_right, 0x40 );
+
+static int mp_learn_step;       /* 0 = off, 1..4 = waiting for up/down/left/right */
+static int mp_learn_last_ms;
+
+int mp_key_learn_step(void) { return mp_learn_step; }
+void mp_key_learn_start(void) { mp_learn_step = 1; mp_learn_last_ms = get_ms_clock(); }
+
 static void mp_draw_value(int tab, int row, int bx, int bw, int ry, int sel)
 {
     char num[40];
@@ -2212,6 +2239,31 @@ static void mp_draw(void)
 {
     uint32_t *s = mp_surface();
     if (!s) return;
+
+    /* Step 109: one sanity pass over the learned navigator codes.
+     *
+     * The 20:46 learning run recorded three codes from one press, so MAGIC.CFG
+     * may now hold a table that is neither the default nor correct.  A table
+     * with a zero or two equal entries is certainly broken; put the defaults
+     * back and let the user re-learn.  A table that is merely wrong but
+     * plausible cannot be detected here - re-learning is the fix for that. */
+    {
+        static int checked;
+        if (!checked)
+        {
+            extern int bringup_config_dirty;
+            checked = 1;
+            if (!mp_key_up || !mp_key_down || !mp_key_left || !mp_key_right ||
+                mp_key_up == mp_key_down || mp_key_up == mp_key_left ||
+                mp_key_up == mp_key_right || mp_key_down == mp_key_left ||
+                mp_key_down == mp_key_right || mp_key_left == mp_key_right)
+            {
+                mp_key_up = 0x38; mp_key_down = 0x3a;
+                mp_key_left = 0x3c; mp_key_right = 0x40;
+                bringup_config_dirty = 1;
+            }
+        }
+    }
 
     int bx = mp_bx(), by = mp_by(), bw = mp_w, bh = mp_h;
 
@@ -2770,34 +2822,6 @@ int bringup_menu_key_dump(void)
  * (handle_ml_menu_keys(), case BGMT_MENU -> give_semaphore): the key that would
  * otherwise open Canon's menu becomes "leave ML's menu", so the two screens
  * never open at once. */
-/* Step 108: stop guessing, learn the four codes from the body.
- *
- * Steps 100, 102 and 107 each proposed a mapping for the 5DS navigator and each
- * was wrong in a different way - quadrants, then 0x36..0x3d cardinals, then four
- * press/release pairs read off KEYS.TXT.  The 20:31 report killed the third one
- * too: "按下摇杆触发右键" - clicking the stick centre sends 0x40, so 0x40 is the
- * centre button, not RIGHT.
- *
- * Four guesses is enough.  These four config values are the mapping, and SET on
- * the 诊断 page walks the user through filling them in:
- *
- *     按 SET -> "按 上" -> press up -> "按 下" -> ... -> "按 右" -> saved
- *
- * Each capture ignores anything arriving within 250 ms, so the release that
- * follows a press cannot be mistaken for the next direction.  The values go
- * through the normal CONFIG_INT path, so they land in MAGIC.CFG and survive a
- * power cycle. */
-static CONFIG_INT( "keys.up",    mp_key_up,    0x38 );
-static CONFIG_INT( "keys.down",  mp_key_down,  0x3a );
-static CONFIG_INT( "keys.left",  mp_key_left,  0x3c );
-static CONFIG_INT( "keys.right", mp_key_right, 0x40 );
-
-static int mp_learn_step;       /* 0 = off, 1..4 = waiting for up/down/left/right */
-static int mp_learn_last_ms;
-
-int mp_key_learn_step(void) { return mp_learn_step; }
-void mp_key_learn_start(void) { mp_learn_step = 1; mp_learn_last_ms = get_ms_clock(); }
-
 static int mp_key_vertical(unsigned int key)
 {
     if ((int) key == mp_key_up)   return -1;
@@ -2848,16 +2872,38 @@ int bringup_menu_demo_key(unsigned int key)
          * the press, the odd one on the release - and step 100 answered 1 for
          * both halves, so one physical press moved the selection two rows.
          * That is the "按上是两次向上" half of the report. */
-        /* Step 108: key learning owns the keyboard while it runs.  Anything
-         * within 250 ms of the previous capture is part of the same gesture
-         * (the release), so it is swallowed rather than recorded as the next
-         * direction. */
+        /* Step 109: capture on a *quiet* period, not a fixed delay.
+         *
+         * Step 108 waited 250 ms after a capture and then took the next code.
+         * The 20:46 report - "我按第二个的时候一下触发了三个案件" - shows why
+         * that fails: one physical movement of this navigator emits a burst of
+         * codes (direction, release, and apparently a repeat), and the burst can
+         * span more than 250 ms, so the tail of one press was recorded as the
+         * following two directions.  The learned table then held three wrong
+         * values, which is worse than a wrong guess because it looks deliberate.
+         *
+         * Now every event refreshes the timestamp, and a capture happens only
+         * when nothing at all has arrived for 500 ms.  The first code of a burst
+         * is still taken immediately (it is the real direction); the rest of the
+         * burst keeps pushing the quiet deadline forward and is discarded.
+         *
+         * MENU cancels without saving, so a half-finished walk cannot leave a
+         * mixed table behind. */
         if (mp_learn_step)
         {
             extern int bringup_config_dirty;
             extern int get_ms_clock(void);
             int now = get_ms_clock();
-            if (now - mp_learn_last_ms > 250)
+            int quiet = now - mp_learn_last_ms;
+
+            if (key == 0x06)                    /* MENU: abandon */
+            {
+                mp_learn_step = 0;
+                mp_draw();
+                return 1;
+            }
+
+            if (quiet > 500)
             {
                 switch (mp_learn_step)
                 {
@@ -2866,12 +2912,14 @@ int bringup_menu_demo_key(unsigned int key)
                     case 3: mp_key_left  = (int) key; break;
                     case 4: mp_key_right = (int) key; break;
                 }
-                mp_learn_last_ms = now;
                 mp_learn_step = (mp_learn_step >= 4) ? 0 : mp_learn_step + 1;
                 bringup_config_dirty = 1;
-                mp_draw();
-                return 1;
             }
+
+            /* Refresh on every event, captured or not - that is what makes the
+             * rest of the burst part of the same gesture. */
+            mp_learn_last_ms = now;
+            mp_draw();
             return 1;
         }
 

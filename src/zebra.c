@@ -2272,7 +2272,18 @@ draw_zebra_and_focus( int Z, int F )
                 for (int x = xStart; x < xEnd; x += 2)
                 {
                     p8 = (uint8_t *)(row + bm_lv_x_cache[x - BMP_W_MINUS]);
-                     
+
+                    /* Step 110: deep shadow is noise, not focus.
+                     *
+                     * The 20:31 frame is a bright monitor over a dark desk.
+                     * The percentile selector took the brightest 0.2% of edge
+                     * strength, and because the monitor is smooth that 0.2% was
+                     * almost entirely shadow noise on the desk - which is
+                     * exactly where the red dots appeared.  `*p8` is the luma
+                     * byte itself (bm_lv_x_cache stores BM2LV_X(x)*2 + 1, the
+                     * offset of Y1), so the test is free. */
+                    if (*p8 < 20) continue;
+
                     int e = peak_d2xy(p8);
                     if (e > 0 && e < 1024) { ehist[e >> 4]++; e_measured++; }
                     
@@ -2351,6 +2362,20 @@ draw_zebra_and_focus( int Z, int F )
                 if (acc >= want) break;
             }
             int next_thr = b * 16;
+
+            /* Step 110: and never below a third of the strongest edge in the
+             * frame.  The percentile alone answers "the top 0.2% of this
+             * picture", which on a picture with one smooth bright area is
+             * "the noise in the dark corner".  Requiring an edge to be within
+             * a factor of three of the best edge in the frame keeps the marks
+             * on real structure - the strongest edge is whatever the lens is
+             * actually resolving, so the threshold follows focus, not gain. */
+            int btop = 63;
+            while (btop > 0 && !ehist[btop]) btop--;
+            int emax_est = btop * 16 + 15;
+            int floor_thr = emax_est / 3;
+            if (next_thr < floor_thr) next_thr = floor_thr;
+
             if (next_thr < 24) next_thr = 24;
             thr = next_thr;
             thr_delta = 0;
