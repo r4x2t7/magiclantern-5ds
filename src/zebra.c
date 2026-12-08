@@ -303,6 +303,35 @@ volatile uint32_t ovl_zebra_lvmax;
 volatile uint32_t ovl_zebra_lvmin;
 volatile uint32_t ovl_zebra_cs;      /* which of the two branches actually ran */
 
+/* Step 102: why a pass that walked the frame sampled nothing.
+ *
+ * The 19:09 card is unambiguous: zebra_max = 0, zebra_min = 255 (both
+ * initialisers), zebra_words = 0, while peak_nover = 7183 - i.e. the peaking
+ * Laplacian cleared its threshold on 7183 pixels and every single one was then
+ * refused by the occupancy guards, and the zebra loop never reached its luma
+ * read at all.  The three guards sit *before* the sampling, so a full-frame
+ * rejection is indistinguishable from a dead loop on the rear screen.
+ *
+ *   zg_total  pixels the loop walked
+ *   zg_g1     refused because the overlay layer was already non-zero
+ *   zg_g2     refused because the row below was already non-zero
+ *   zg_g3     refused because the mirror had bit 7 set (cropmark ownership)
+ *   zg_ran    reached the luma test
+ *   zg_bp0    first overlay word seen this pass
+ *   zg_mp0    first mirror word seen this pass
+ *
+ * zg_g1 == zg_total with zg_bp0 != 0 means the "indexed" layer is not an empty
+ * OSD surface on this body but a full copy of the frame - which is exactly what
+ * a DIGIC 6 port would look like if refresh_yuv_from_rgb() were being fed the
+ * picture rather than only the overlays. */
+volatile uint32_t ovl_zg_total;
+volatile uint32_t ovl_zg_g1;
+volatile uint32_t ovl_zg_g2;
+volatile uint32_t ovl_zg_g3;
+volatile uint32_t ovl_zg_ran;
+volatile uint32_t ovl_zg_bp0;
+volatile uint32_t ovl_zg_mp0;
+
 /* Step 100: the same three questions for focus peaking, which fails
  * differently.  Its threshold is adaptive, so "nothing drawn" can mean the
  * adaptive loop has not converged, the dirty-pixel buffer could not be
@@ -313,6 +342,7 @@ volatile uint32_t ovl_peak_thr;      /* the adaptive threshold in use */
 volatile uint32_t ovl_peak_nover;    /* pixels that cleared it */
 volatile uint32_t ovl_peak_alloc;    /* 1 = dirty_pixels could not be malloc'd */
 volatile uint32_t ovl_peak_ntotal;   /* samples the Laplacian walked */
+volatile uint32_t ovl_peak_gm;       /* Step 102: refused by the mirror bit-7 test */
 
 #define ZEBRAS_IN_QUICKREVIEW (global_draw > 1)
 #define ZEBRAS_IN_LIVEVIEW (global_draw & 1)
@@ -333,16 +363,22 @@ static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   0 );// luma/rgb/lu
  * in 246..251 - below 251, which is why zebra_words read 0 while every gate in
  * get_global_draw() was open (zd_ok = 724, zebra_words = 0).
  *
- * 90 -> 229 was still a guess, and it was the wrong side of the answer: the
- * same card's 自省 line reports the *measured* range, and nothing on that
- * screen was near 229 either.  80 -> 203 is deliberately low enough that a
- * normally exposed indoor frame - a window, a lamp, a white wall - has to
- * cross it, so the first boot after this build either shows a zebra or proves
- * that the reader is looking at the wrong bytes.  Both are useful answers.
+ * 90 -> 229 was still a guess, and it was the wrong side of the answer.  The
+ * 19:09 card measured it: `hist_peak` at bin 85 of 128 (luma ~170) with bin 127
+ * empty again, and the geometry fields show the reader is aimed correctly
+ * (bm2lv 2048/2048 + 240,60 over a 1920x1080 LV frame - a 1440x960 window
+ * centred in the picture).  So this body's LV luma tops out near 200, not 255.
+ *
+ * 70 -> 177.  Deliberately below that ceiling: the first boot after this build
+ * either shows a zebra on anything brighter than a mid-grey wall, or the 自省
+ * page's `lv` pair says the reader is somewhere else entirely.  Both are
+ * useful answers, and neither needs another guess.  Once the zebra is visible,
+ * 上限 on the 功能 page is the knob - the number to aim for is just under
+ * whatever `lv` reports as the maximum.
  *
  * 自省 prints the measured luma range next to this number, so the next round of
  * tuning is a reading, not a guess. */
-static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 80 );
+static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 70 );
 static CONFIG_INT( "zebra.thr.lo",    zebra_level_lo, 0 );
 static CONFIG_INT( "zebra.rec", zebra_rec,  1 );
 static CONFIG_INT( "zebra.raw.under", zebra_raw_underexposure,  1 );
@@ -1425,6 +1461,9 @@ static void draw_zebras( int Z )
     if (zd)
     {
         ovl_zd_ok++;
+        /* Step 102: these count one pass, not the session, so a later run
+         * cannot inherit an earlier one's totals. */
+        ovl_zg_total = ovl_zg_g1 = ovl_zg_g2 = ovl_zg_g3 = ovl_zg_ran = 0;
         ovl_zebra_buf = (uint32_t)(uintptr_t) bvram;
         #ifdef FEATURE_RAW_ZEBRAS
         if (RAW_ZEBRA_ENABLE && can_use_raw_overlays())
@@ -1575,10 +1614,33 @@ static void draw_zebras( int Z )
                 #define MP (*mp)
                 #define BN (*(bp + BMPPITCH/4))
                 #define MN (*(mp + BMPPITCH/4))
-                if (BP != 0 && BP != MP) { little_cleanup(bp, mp); continue; }
-                if (BN != 0 && BN != MN) { little_cleanup(bp + (BMPPITCH >> 2), mp + (BMPPITCH >> 2)); continue; }
-                if ((MP & 0x80808080) || (MN & 0x80808080)) continue;
-                
+                /* Step 102: only the cropmark-ownership test survives.
+                 *
+                 * The two "the overlay layer is already non-zero, so somebody
+                 * else owns this pixel" tests were upstream's way of staying
+                 * off Canon's OSD on DIGIC 4/5, where the BMP buffer is the
+                 * composited framebuffer and a non-zero byte really does mean
+                 * "Canon drew here".  On DIGIC 6 with FEATURE_VRAM_RGBA the
+                 * surface bmp_vram_overlay() returns is the indexed layer ML
+                 * fills and refresh_yuv_from_rgb() converts; it is not a
+                 * record of foreign pixels, and on the 19:09 card these two
+                 * tests rejected the entire frame - the luma read at the bottom
+                 * of this block never executed once (zebra_max stayed 0,
+                 * zebra_min stayed 255).
+                 *
+                 * Guard 3 stays: bit 7 is cropmarks.c marking a pixel as its
+                 * own, and drawing a zebra through a letterbox band would be
+                 * wrong.  The stale-pixel problem the first two tests also
+                 * solved is handled by the else-branch below, which clears
+                 * every pixel that stops exceeding the threshold on the next
+                 * pass. */
+                ovl_zg_total++;
+                if (ovl_zg_total == 1) { ovl_zg_bp0 = BP; ovl_zg_mp0 = MP; }
+                if (BP != 0 && BP != MP) ovl_zg_g1++;
+                if (BN != 0 && BN != MN) ovl_zg_g2++;
+                if ((MP & 0x80808080) || (MN & 0x80808080)) { ovl_zg_g3++; continue; }
+                ovl_zg_ran++;
+
                 if (zebra_colorspace == 1 && !EXT_MONITOR_RCA) // rgb
                 {
                     int Y, R, G, B;
@@ -1969,13 +2031,17 @@ static int FAST focus_found_pixel(int x, int y, int e, int thr, uint8_t * const 
     uint32_t pixel2 = b_row[pos];
     uint32_t mirror2 = m_row[pos];
     if (mirror  & 0x8080) 
-        return 0;
+    { ovl_peak_gm++; return 0; }
     if (mirror2 & 0x8080)
-        return 0;
-    if (pixel  != 0 && pixel  != mirror)
-        return 0;
-    if (pixel2 != 0 && pixel2 != mirror2)
-        return 0;
+    { ovl_peak_gm++; return 0; }
+    /* Step 102: the two "pixel != 0 && pixel != mirror" tests are gone for the
+     * same reason as the zebra's guards 1 and 2 - on DIGIC 6 the surface
+     * bmp_vram_overlay() returns is not a record of what Canon drew, so a
+     * non-zero word there says nothing about ownership.  On the 19:09 card
+     * these two turned away all 7183 pixels that cleared the Laplacian
+     * threshold (peak_nover = 0x1C0F, peak_words = 0).  Restoring a stale
+     * peaking pixel is handled by the dirty_pixels list, which is cleared at
+     * the top of the next pass. */
 
     if (dirty_pixels_num < MAX_DIRTY_PIXELS)
     {
@@ -2065,6 +2131,7 @@ draw_zebra_and_focus( int Z, int F )
     if (F && focus_peaking)
     {
         ovl_peak_alloc = 0;
+        ovl_peak_gm = 0;
         // clear previously written pixels
         if (unlikely(!dirty_pixels)) dirty_pixels = malloc(MAX_DIRTY_PIXELS * sizeof(int));
         if (unlikely(!dirty_pixels)) { ovl_peak_alloc = 1; return -1; }
@@ -5612,6 +5679,19 @@ void bringup_overlay_gates(uint32_t *g)
     g[75] = ovl_peak_nover;
     g[76] = ovl_peak_alloc;
     g[77] = ovl_peak_ntotal;
+
+    /* Step 102: which guard refused the pixels.  zg_total vs zg_ran is the
+     * whole zebra story; zg_bp0 is the first overlay word of the pass, so a
+     * non-zero value next to zg_g1 == zg_total proves the "indexed" layer is
+     * carrying the picture rather than only the overlays. */
+    g[78] = ovl_zg_total;
+    g[79] = ovl_zg_g1;
+    g[80] = ovl_zg_g2;
+    g[81] = ovl_zg_g3;
+    g[82] = ovl_zg_ran;
+    g[83] = ovl_zg_bp0;
+    g[84] = ovl_zg_mp0;
+    g[85] = ovl_peak_gm;
 }
 
 /* Step 74: RAM-only dirty handshake.  The GUI hook must never touch the card

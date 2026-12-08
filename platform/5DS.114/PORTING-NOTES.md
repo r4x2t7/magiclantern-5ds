@@ -4424,3 +4424,148 @@ carries `zebra.colorspace = 0` and `focus.peaking = 1`, and does **not** carry
 Unchanged from §11.29.7: false colour never tested, no independent Canon
 highlight path, the 曝光族 double lock, `Release` / `shoot_task`, SD overclock,
 the module loader, and the fact that nothing has been pushed or released.
+
+---
+
+## 11.31 step 102 (2026-12-08) - the guards, the press/release pairs, and a config that only now takes effect
+
+The 19:00 photograph plus `OVL.TXT` written at 19:09 - the first 86-field dump,
+so the first one that carries the numbers added in step 101.
+
+### 11.31.1 The guards were rejecting the entire frame
+
+```
+zebra_hi   = 0xCB  (203)     zebra_max  = 0x00
+zebra_lo   = 0x00            zebra_min  = 0xFF  (255)
+zebra_words= 0x00            zd_ok      = 0x73
+peak_nover = 0x1C0F (7183)   peak_words = 0x00
+peak_ntotal= 0xB580 (46464)
+```
+
+`zebra_max = 0` **and** `zebra_min = 255` are the two initialisers at the top of
+`draw_zebras()`.  They can only survive a pass if the luma read at the bottom of
+the inner loop never executed - and the three occupancy guards sit *above* that
+read:
+
+```c
+if (BP != 0 && BP != MP) { little_cleanup(bp, mp); continue; }
+if (BN != 0 && BN != MN) { little_cleanup(...);        continue; }
+if ((MP & 0x80808080) || (MN & 0x80808080))            continue;
+```
+
+`peak_nover = 7183` with `peak_words = 0` says the same thing from the other
+side: 7183 pixels cleared the Laplacian threshold and all 7183 were then
+refused by `focus_found_pixel()`'s guards.  Two independent code paths, the same
+verdict - the guards, not the thresholds.
+
+The first two tests are upstream's way of staying off Canon's OSD on DIGIC 4/5,
+where the BMP buffer *is* the composited framebuffer, so a non-zero byte really
+does mean "Canon drew here".  On DIGIC 6 with `FEATURE_VRAM_RGBA` the surface
+`bmp_vram_overlay()` returns is the indexed layer ML fills and
+`refresh_yuv_from_rgb()` converts; it is not a record of foreign pixels.  They
+are now counted and ignored.  Guard 3 stays - bit 7 is `cropmarks.c` marking a
+pixel as its own, and a zebra inside a letterbox band would be wrong.
+
+Stale pixels are still handled: the `else` branch at the bottom of the luma test
+clears every pixel that stops exceeding the threshold, and peaking restores from
+its `dirty_pixels` list at the top of each pass.
+
+### 11.31.2 The D-pad is press/release pairs, and step 100 had them wrong
+
+The tester's own sentence settles it:
+
+> 按下是一次向上，按上是两次向上
+
+"down moves up once, up moves up twice."  Both halves hold under exactly one
+assignment:
+
+| code | meaning | step 100 read it as |
+|---|---|---|
+| `0x36` | UP **press** | up |
+| `0x37` | UP **release** | up - hence two moves per press |
+| `0x38` | DOWN **press** | up - hence "down goes up" |
+| `0x39` | DOWN **release** | right - hence "releasing down changes tab" |
+| `0x3a` | RIGHT **press** | right |
+| `0x3b` | RIGHT **release** | down |
+| `0x3c` | LEFT **press** | down - hence "left never changes page" |
+| `0x3d` | LEFT **release** | down |
+
+Even code = press, odd = release, the same numbering `SET` already proves
+(`0x04` press, `0x05` release).  Step 100's "the stick reports quadrants" theory
+was wrong: the four codes in the trace were two press/release pairs plus two
+more presses, not four diagonals.
+
+So: only the even code acts, the odd one is swallowed (answering 0 would hand it
+to Canon, which would move its own selection), and the horizontal pair is
+`0x3a` / `0x3c` rather than `0x39` / `0x3a`.
+
+### 11.31.3 `disp.mode.x = 455` only started working today
+
+`ML/SETTINGS/MAGIC.CFG` on the card carried
+
+```
+focus.peaking = 1
+zebra.colorspace = 1   ->  0   (edited at 18:11)
+disp.mode.x = 455
+```
+
+Until step 101 that file was never successfully read: `read_entire_file()`
+returned NULL after the assert, so every boot ran on compiled-in defaults and
+the file's contents were decoration.  Step 101 made the read work, and from that
+boot on `disp.mode.x = 455` was live - a display-mode bitmask left over from an
+earlier experiment, now changing which LV buffer and crop the body uses.  That
+is the most likely cause of "点测光也不准了直方图也不准了" appearing in the same
+session as the read fix, with no histogram code changed.
+
+The card's config has been reset to just `focus.peaking = 1` and
+`zebra.colorspace = 0` (`MAGIC.CFG.step102.bak` keeps the old one).
+
+### 11.31.4 The geometry was right all along
+
+From the same dump:
+
+```
+bm2lv_sx = 0x800 (2048 = 2.0x)   bm2lv_tx = 0xF0 (240)
+bm2lv_sy = 0x800                 bm2lv_ty = 0x3C (60)
+lv_pitch = 0xF00 (3840)  lv_width = 0x780 (1920)  lv_height = 0x438 (1080)
+os_ex    = 0x02D001E0 (720 x 480)
+```
+
+A 1440x960 window centred in a 1920x1080 frame: `(1920-1440)/2 = 240`,
+`(1080-960)/2 = 60`.  The transform is correct, so the reader is aimed at the
+right pixels - which leaves the threshold as the only reason a correctly-read
+frame shows no zebra.
+
+`hist_peak = 0x55` (bin 85 of 128, luma ~170) and `hist_bin127 = 0` again: this
+body's LV luma tops out near 200, not 255.  `zebra.thr.hi` default goes
+**80 (203) -> 70 (177)**, below that ceiling on purpose, so the next boot either
+shows a zebra or the 自省 page's `lv` pair proves the reader is somewhere else.
+
+### 11.31.5 Build and deployment
+
+```
+build/autoexec.bin  379520 bytes   md5 99f9d11e760b561f1ca81a2d20e06201
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step102.bin`, both verified.
+
+### 11.31.6 What to check
+
+1. 右上角 `s102`.
+2. 摇杆：上/下各移动**一格**（不再两格），左/右各换**一页**。
+3. 亮部应出现斑马纹（阈值 177）。
+4. 峰值对焦在合焦边缘应有彩色描边。
+5. 自省页新增一行 `n… r… g1/g2/g3 bp… mp… pgm…`：
+   `r == n` 且 zwords 仍为 0 → 是阈值问题；`g3 == n` → 裁切标记占满了；
+   `g1 == n` 且 `bp != 0` → 索引层里装的是画面而不是叠加层。
+6. 拉卡看 `OVL.TXT` 的 `zg_*`、`zebra_max`、`peak_words`、`peak_gm`。
+7. 直方图/点测光是否恢复——若恢复，`disp.mode.x` 就是元凶。
+
+### 11.31.7 Still open
+
+Unchanged: false colour untested, no independent Canon highlight path, 曝光族
+double lock, `Release` / `shoot_task`, SD overclock (write 56.7 MB/s measured,
+read still 0.0 - the read pass hands `_FIO_ReadFile` an uncacheable alias and
+gets nothing back, which is the next thing to look at once the overlays are
+settled), the module loader, and nothing pushed or released.

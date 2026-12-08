@@ -286,6 +286,15 @@ extern int bringup_ctl_action(int i);
 extern volatile uint32_t ovl_zebra_words;
 extern volatile uint32_t ovl_zebra_buf;
 extern volatile uint32_t ovl_zd_ok;
+/* Step 102: which occupancy guard refused the pass. */
+extern volatile uint32_t ovl_zg_total;
+extern volatile uint32_t ovl_zg_g1;
+extern volatile uint32_t ovl_zg_g2;
+extern volatile uint32_t ovl_zg_g3;
+extern volatile uint32_t ovl_zg_ran;
+extern volatile uint32_t ovl_zg_bp0;
+extern volatile uint32_t ovl_zg_mp0;
+extern volatile uint32_t ovl_peak_gm;
 extern volatile int sd_bench_request;
 extern volatile int sd_bench_state;
 extern volatile int sd_bench_wr_x10;
@@ -2315,6 +2324,22 @@ static void mp_draw(void)
                        (unsigned) ovl_zebra_lvmin, (unsigned) ovl_zebra_lvmax,
                        (unsigned) ovl_peak_words, (unsigned) ovl_peak_nover,
                        (unsigned) ovl_peak_thr, (unsigned) ovl_peak_alloc);
+            /* Step 102: the occupancy guards, one pass.
+             *   n     pixels walked
+             *   r     reached the luma test
+             *   g1/g2 the two "already non-zero" tests (now counting only)
+             *   g3    refused because the mirror had bit 7 set (cropmarks)
+             *   bp/mp the first overlay / mirror word of the pass
+             * r == n and zwords still 0 means the threshold is the story.
+             * g3 == n means cropmarks own the frame.  g1 == n with bp != 0
+             * means the indexed layer is carrying the picture, not just the
+             * overlays. */
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 72,
+                       "n%u r%u g%u/%u/%u bp%x mp%x pgm%u",
+                       (unsigned) ovl_zg_total, (unsigned) ovl_zg_ran,
+                       (unsigned) ovl_zg_g1, (unsigned) ovl_zg_g2, (unsigned) ovl_zg_g3,
+                       (unsigned) ovl_zg_bp0, (unsigned) ovl_zg_mp0,
+                       (unsigned) ovl_peak_gm);
         }
         else
         {
@@ -2483,31 +2508,63 @@ int bringup_menu_key_dump(void)
  * (handle_ml_menu_keys(), case BGMT_MENU -> give_semaphore): the key that would
  * otherwise open Canon's menu becomes "leave ML's menu", so the two screens
  * never open at once. */
-/* Step 100: the 5DS navigator is a joystick, and it reports quadrants.
+/* Step 102: the D-pad codes are press/release pairs, and step 100 had them
+ * wrong.
  *
- * The 2026-12-08 card's key trace is full of 0x37 / 0x38 / 0x3b / 0x3c -
- * UP_RIGHT, UP_LEFT, DOWN_RIGHT, DOWN_LEFT - and almost empty of the exact
- * cardinals 0x36 / 0x3d.  A stick pushed "up" lands in one of the two upper
- * quadrants, so a menu that only listens for the cardinal code sees nothing at
- * all, which is precisely the tester's "上下切换没有".
+ * Step 100 read the trace as "the stick reports quadrants" and folded
+ * 0x37 / 0x38 / 0x3b / 0x3c onto a vertical component.  The tester's own
+ * description of the result rules that out in one line:
  *
- * So the quadrants are folded onto their vertical component.  LEFT and RIGHT
- * (0x3a / 0x39) stay exact - the tester confirms tab switching already works,
- * so the stick does emit the cardinal codes horizontally - and they are not
- * listed here, so a horizontal press can never be read as vertical.
+ *     按下是一次向上，按上是两次向上
+ *
+ * "down moves up once, up moves up twice."  Only one assignment explains both
+ * halves at the same time:
+ *
+ *     0x36 = UP   press,  0x37 = UP   release   -> both matched, 2 moves
+ *     0x38 = DOWN press,  0x39 = DOWN release   -> one matched,  1 move
+ *
+ * and both landed in step 100's "up" set, which is why down went up.  So the
+ * numbering is the same one SET already proves - 0x04 press, 0x05 release
+ * (see the `SET release` line above) - and it extends across the navigator:
+ *
+ *     0x36 / 0x37   UP    press / release
+ *     0x38 / 0x39   DOWN  press / release
+ *     0x3a / 0x3b   RIGHT press / release
+ *     0x3c / 0x3d   LEFT  press / release
+ *
+ * That also explains "左右切换tab很难必须按住遥感乱摇才行": 0x39 was bound as
+ * RIGHT, so DOWN's release moved the tab, while LEFT (0x3c) was bound as a
+ * vertical move and never changed page at all.
+ *
+ * Two rules follow.
+ *
+ *   1. Only the even code acts.  The odd code is the release of the same
+ *      button and must be swallowed, or every press counts twice.
+ *   2. The horizontal codes are 0x3a / 0x3c, not 0x39 / 0x3a.  Both are even
+ *      presses, so neither can be a release of the other.
  *
  * Returns -1 for up, +1 for down, 0 for anything else. */
 static int mp_key_vertical(unsigned int key)
 {
     switch (key)
     {
-        case 0x36:                  /* UP          */
-        case 0x37:                  /* UP_RIGHT    */
-        case 0x38:                  /* UP_LEFT     */
-            return -1;
-        case 0x3d:                  /* DOWN        */
-        case 0x3b:                  /* DOWN_RIGHT  */
-        case 0x3c:                  /* DOWN_LEFT   */
+        case 0x36: return -1;   /* UP   press */
+        case 0x38: return 1;    /* DOWN press */
+    }
+    return 0;
+}
+
+/* The release of the button whose press was just handled.  Swallowing it is
+ * what turns "two rows per press" into one; answering 0 would hand it to
+ * Canon, which would then move its own selection. */
+static int mp_key_is_release(unsigned int key)
+{
+    switch (key)
+    {
+        case 0x37:              /* UP    release */
+        case 0x39:              /* DOWN  release */
+        case 0x3b:              /* RIGHT release */
+        case 0x3d:              /* LEFT  release */
             return 1;
     }
     return 0;
@@ -2527,6 +2584,13 @@ int bringup_menu_demo_key(unsigned int key)
 
     if (mp_on)
     {
+        /* Step 102: swallow the navigator's release events before anything
+         * else looks at them.  Each button reports twice - the even code on
+         * the press, the odd one on the release - and step 100 answered 1 for
+         * both halves, so one physical press moved the selection two rows.
+         * That is the "按上是两次向上" half of the report. */
+        if (mp_key_is_release(key)) return 1;
+
         /* The menu is up: ML owns the keyboard.
          * MENU leaves (official ML closes on MENU), Q leaves because that is
          * what the footer line promises, and a half press leaves so the shutter
@@ -2601,13 +2665,14 @@ int bringup_menu_demo_key(unsigned int key)
             }
         }
 
-        /* Step 93: LEFT/RIGHT walk the tab strip.  Both are plain navigator
-         * keys in gui_state IDLE - they move between menu pages in Canon's own
-         * menu too - so consuming them here takes nothing away from Canon.
-         * Nothing else in this port has ever claimed 0x39/0x3a. */
-        if (key == 0x39 || key == 0x3a)             /* RIGHT / LEFT: page */
+        /* Step 93: LEFT/RIGHT walk the tab strip.  Step 102 corrects which
+         * codes those are: 0x3a is RIGHT and 0x3c is LEFT, both even presses.
+         * Step 93 bound 0x39 as RIGHT, but 0x39 is DOWN's release - so
+         * releasing down changed page, pressing left moved the selection, and
+         * the tester had to wiggle the stick to change tab at all. */
+        if (key == 0x3a || key == 0x3c)             /* RIGHT / LEFT: page */
         {
-            mp_tab = (mp_tab + (key == 0x39 ? 1 : MP_TABS - 1)) % MP_TABS;
+            mp_tab = (mp_tab + (key == 0x3a ? 1 : MP_TABS - 1)) % MP_TABS;
             if (mp_sel >= mp_row_count[mp_tab]) mp_sel = mp_row_count[mp_tab] - 1;
             if (mp_sel < 0) mp_sel = 0;
             /* Step 97: the 功能 page has thirteen rows behind a five-row
