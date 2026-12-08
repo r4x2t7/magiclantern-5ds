@@ -1053,6 +1053,7 @@ volatile int sd_bench_rd_lo_x10; /* worst measured read  pass, MB/s x 10   */
 extern int get_ms_clock(void);
 extern void *_AllocateMemory(size_t size);
 extern void  _FreeMemory(void *ptr);
+extern void  sync_caches(void);
 
 /* MB/s x 10.  int64 because 16 MB * 10000 is 1.7e11, and because the divisor
  * (ms * 1024 * 1024) overflows 32 bits as soon as a pass takes 4 s. */
@@ -1134,7 +1135,11 @@ static void sd_bench_run(void)
     if (!buf) { boot_log("BS no buffer"); sd_bench_state = 2; return; }
 
     /* Fill through the alias, not through buf: buf's lines would stay dirty in
-     * the cache and the DMA engine would read whatever was in RAM before. */
+     * the cache and the DMA engine would read whatever was in RAM before.
+     * sync_caches() first, once, so that whatever the previous owner of this
+     * memory left dirty is already in RAM and cannot be written back over the
+     * pattern later. */
+    sync_caches();
     uint8_t *ub = (uint8_t *) UNCACHEABLE(buf);
     {
         uint32_t *w = (uint32_t *) ub;
