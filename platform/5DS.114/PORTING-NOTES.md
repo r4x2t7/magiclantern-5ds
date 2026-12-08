@@ -4028,3 +4028,238 @@ all (`FEATURE_GLOBAL_DRAW` off), which is the only way past the function.
 Everything here is read-only.  Every term is one `get_global_draw()` already
 evaluates on each hiprio pass, so the extra line adds no contact with Canon and
 cannot change what the pipeline does.
+
+## 11.29 step 100 (2026-12-08) - the joystick reports quadrants, and the zebra threshold was above the frame
+
+### 11.29.1 What the tester said, and the four things in it
+
+> 我买了读卡器，卡插在电脑上了，我刚才发了5张图正好碰到上下文压缩，不知道你看到了没，虽然红方块加载出来了 但是斑马纹高光峰值对焦很多功能还都是不行的，操作逻辑也很怪因为左右tab切换用的遥感，上下切换没有而是用确认代替下键，info代替确认键。你想想优化一下，这一版我还没上级，不行你就再加点你需要的自省模块
+
+Four separate claims:
+
+1. The reader works, the card is readable, so the evidence is now on a drive
+   letter instead of a network share.  It is **H:**, not `//192.168.10.2/sd2`;
+   `deploy-step99.sh` still names the share and would have failed.
+2. The red block draws, so the overlay chain is proven end to end.
+3. 斑马纹 / 高光 / 对焦峰值 do not draw.
+4. The keys are backwards: 左右 tab switching works on the stick, 上下 does
+   nothing, SET acts as "down" and INFO acts as "confirm".
+
+And one permission: this build has not been flashed, so instrumentation is free.
+
+### 11.29.2 The keys: the code was never wrong, the assignment was
+
+Steps 93-98 wired:
+
+| key | code | what it did |
+|---|---|---|
+| LEFT / RIGHT | 0x3a / 0x39 | next / previous page |
+| SET | 0x04 | move to the next row |
+| INFO | 0x07 | toggle the selected item |
+| UP / DOWN | 0x36 / 0x3d | adjust a value, **only on the two value pages** |
+
+On the body that reads exactly as the tester described it: up and down do
+nothing (on the three read-only pages they genuinely do nothing), SET walks
+down the list, INFO confirms.  Nothing is broken; the buttons are just doing
+each other's jobs.
+
+The reason UP/DOWN looked dead on the value pages too is in `H:/B2.TXT`, the
+key trace pulled on 2026-12-08:
+
+```
+0x50 0x51 0xFFFFFFF9 0x0D 0x3B 0x3B 0x40 0x3C 0x3A 0x38 0x3B 0x40 0x37 0x3C 0x40
+0x37 0x61 0x5D 0x5F 0x62 0xFFFFFFF9 0x50 0x51 ...
+```
+
+`0x37 / 0x38 / 0x3b / 0x3c` - UP_RIGHT, UP_LEFT, DOWN_RIGHT, DOWN_LEFT - are
+dense.  The exact cardinals `0x36 / 0x3d` are almost absent.  The 5DS
+navigator is a stick, and a stick pushed "up" lands in one of the two upper
+quadrants.  A menu listening for `0x36` alone therefore hears nothing at all.
+`0x3a` (LEFT) does appear, which is why tab switching already worked: the
+stick does emit cardinal codes horizontally.
+
+So `mp_key_vertical()` folds each quadrant onto its vertical component:
+
+```c
+static int mp_key_vertical(unsigned int key)
+{
+    switch (key)
+    {
+        case 0x36:                  /* UP          */
+        case 0x37:                  /* UP_RIGHT    */
+        case 0x38:                  /* UP_LEFT     */
+            return -1;
+        case 0x3d:                  /* DOWN        */
+        case 0x3b:                  /* DOWN_RIGHT  */
+        case 0x3c:                  /* DOWN_LEFT   */
+            return 1;
+    }
+    return 0;
+}
+```
+
+LEFT and RIGHT are deliberately **not** in that table, so a horizontal press
+can never be read as vertical.
+
+The new assignment, on all five pages:
+
+| key | code | job |
+|---|---|---|
+| LEFT / RIGHT | 0x3a / 0x39 | page, unchanged |
+| UP / DOWN (+ quadrants) | 0x36/0x37/0x38, 0x3d/0x3b/0x3c | move the selection, wrapping |
+| SET | 0x04 | the only confirm |
+| INFO | 0x07 | GlobalDraw on/off |
+| TRASH | 0x0D | minus, **on the two value pages only**; closes the menu elsewhere |
+
+SET on a value row steps the value up.  That leaves no way down, which matters
+most for 上限 - the one number §11.29.3 says needs tuning - so TRASH is the
+minus key there.  It is the delete button, the menu already swallows its press,
+and the footer names it.  The 功能 footer now reads
+`U/D row  SET +  TRASH -  L/R page`.
+
+INFO taking GlobalDraw is upstream ML's own binding outside the menu, and it is
+the fastest way to answer "am I looking at ML or at Canon?" - flip it and watch
+the overlays stop.  It is also the first row of the 拍摄 page, so the key and
+the row now do the same thing instead of two different things.
+
+### 11.29.3 The zebra: `zebra_words` was zero because the threshold was above the brightest pixel
+
+`H:/OVL.TXT` from the 2026-12-08 session:
+
+```
+global_draw = 0x00000003      zebra_draw = 0x00000001
+draw_call = 0x000008F5        draw_pass = 0x000008F5
+bvram_null = 0                mirror_null = 0
+zd_ok = 0x000002D4            zebra_words = 0x00000000
+hist_total = 0x00015180       hist_peak = 0x0000007B   hist_bin0 = 0   hist_bin127 = 0
+falsecolor = 0x00000000       peaking = 0x00000001
+```
+
+Every gate open, the buffer present, the body of `draw_zebras()` entered 724
+times, and not one pixel painted.  Two candidates were left: the threshold was
+above anything in the frame, or the loop reads the wrong buffer.
+
+The card also carries `ML/SETTINGS/MAGIC.CFG`, and it settles it:
+
+```
+focus.peaking = 1
+zebra.colorspace = 1
+disp.mode.x = 455
+```
+
+`zebra.colorspace = 1` is **RGB clipping**, not luma.  And `zebra.thr.hi` is not
+saved, so it was at its default of 99:
+
+```
+zlh = 99 * 255 / 100 - 1 = 251
+```
+
+The histogram puts its mode at bin 123 of 128 and leaves bin 127 empty, so the
+brightest luma anywhere in that frame was somewhere in 246..251.  Both branches
+of `draw_zebras()` test against `zlh = 251`:
+
+* luma branch: `if (p0 > zlh)` - 247 > 251 is false
+* RGB branch: `if (R > zlr)` with `zlr = zlg = zlb = 251` - same
+
+So neither branch could paint, and the RGB branch additionally writes
+`BN = MN = BP = MP = 0` on the "nothing clipped" path, i.e. it actively clears
+the overlay it is standing on.  That is why the screen was clean rather than
+merely zebra-less.
+
+The fix has three parts:
+
+1. `zebra.thr.hi` default 99 -> **90**, i.e. 229.  99 is upstream's default and
+   it is right on a 5D3, whose LV buffer really does reach 255 on a blown
+   highlight.  This body's does not.  229 is below the white point whether the
+   buffer is full-range (white 255) or limited-range (white 235), so the first
+   flash shows something either way, and the 自省 page prints the measured range
+   next to the threshold so the next round of tuning is a reading.
+2. `ML/SETTINGS/MAGIC.CFG` on the card: `zebra.colorspace 1 -> 0`, backed up as
+   `MAGIC.CFG.step99.bak`.  Luma is the reader the 上限 number was designed
+   around.
+3. 斑马色 on the 功能 page showed **开/关** because its range happens to be
+   0..1, so the row looked like a switch that did nothing while it was silently
+   selecting the RGB branch.  It now prints 亮度 / RGB.
+
+### 11.29.4 自省 gains the eight numbers that separate the remaining explanations
+
+`zwords` alone cannot tell "nothing was that bright" from "the loop is reading
+chroma".  The 自省 page's fourth line is now:
+
+```
+hi%u lo%u cs%u lv%u-%u  pk%u/%u t%u a%u
+```
+
+| field | meaning | how to read it |
+|---|---|---|
+| `hi` / `lo` | the `zlh` / `zll` actually used | a 99 here means 251 |
+| `cs` | 0 = luma reader, 1 = RGB clipping | the two paint from different tests |
+| `lv` | darkest-brightest luma the loop walked | `hi` above `lv`'s top = nothing that bright |
+| `pk` | painted / cleared the threshold | 0 / 0 = the Laplacian found nothing |
+| `t` | the adaptive peaking threshold | pinned at 15 with `pk` 0 = wrong memory |
+| `a` | 1 or 2 = dirty-pixel `malloc` failed | 0 = both buffers are there |
+
+`ovl_zebra_cs` exists because the 自省 page used to report the **luma** reader's
+numbers while the card was in **RGB** mode, so the two disagreed and neither
+said so.  `lvmax`/`lvmin` are now sampled on both branches - previously only the
+luma branch filled them, which left 255-0 (the initialisers) on an RGB card and
+read like a broken reader.
+
+`focus_found_pixel()` now returns 1 when it painted and 0 when one of its four
+occupancy guards turned the hit away, and the caller adds the return value
+instead of incrementing.  Before this, `nover = 4000, words = 0` and
+`nover = 4000, words = 4000` were indistinguishable, and they mean opposite
+things: the first is "the mirror is already occupied", the second is "peaking is
+working".
+
+### 11.29.5 Build result
+
+| | |
+|---|---|
+| `autoexec.bin` | 378752 B |
+| md5 | `e24a97cd6999f48f5cf4ff20502c9a2c` |
+| build id | `d2e375e dev` |
+| `ML_BUILD_TAG` | `s100` |
+| xor check | 0 |
+| `make` | `MAKE_EXIT=2`, the `zip` binary only |
+
+Deployed with `deploy-step100.sh`, which uses **`CARD=/h`** - the reader, not the
+old `//192.168.10.2/sd2` share.  Both `/H/autoexec.bin` and
+`/H/autoexec.step100.bin` carry the md5 above.
+
+### 11.29.6 Verification checklist for the next flash
+
+1. Badge reads **s100** and `d2e375e dev`.  If it reads `s99` the card did not
+   take the copy.
+2. 拍摄 page, stick up and down: the highlight must move row to row.  If it
+   does not, `mp_key_vertical()` is not seeing the codes and the raw key is on
+   the footer as `0x..`.
+3. SET on 斑马纹 must toggle 开/关 and repaint.  SET on 上限 must move the
+   number; TRASH must move it the other way.
+4. INFO must stop every overlay at once and bring them back.
+5. 自省 page, bottom line.  This is the one that matters:
+   * `cs0` - the card took the colorspace fix.  `cs1` - it did not.
+   * `lv ..-..` - the real luma range.  If the top is ~235 this body is
+     limited-range and 229 is correctly placed; if it is ~255, 上限 can go back
+     up to 95.
+   * `hi 229` with `lv` topping out under 229 means the frame had nothing
+     bright, not that the overlay is broken - point at a lamp and watch `lv`
+     climb.
+   * `pk` non-zero with pixels on screen means peaking works and the earlier
+     "no peaking" was the threshold; `pk 0/0` with `t15` means `peak_d2xy()` is
+     reading the wrong memory; `pk 0/N` with `N` large means the occupancy
+     guards are the blocker; `a1`/`a2` means `malloc` is failing and the
+     allocation needs to move to `_AllocateMemory()`.
+
+### 11.29.7 What is still open
+
+* 伪彩 (`falsecolor_draw`) was 0 on the card, so it has never been tested.  It
+  shares one draw slot with zebra - `if (falsecolor_draw) draw_false_downsampled();
+  else draw_zebra_and_focus();` - and `bringup_ctl_step_value()` already turns
+  one off when the other goes on.  Turning it on is now one SET press on the
+  功能 page.
+* 高光 in the tester's list is the zebra itself; there is no separate Canon
+  highlight-warning path on this body (`DIGIC_ZEBRA_REGISTER` is a DIGIC 5
+  address and `FEATURE_ZEBRA_FAST` stays undefined).
+* The 曝光族 double lock, `Release` / `shoot_task`, SD overclock and the module
+  loader are unchanged from §11.28.7.
