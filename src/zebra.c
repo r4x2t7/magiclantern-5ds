@@ -383,7 +383,7 @@ static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   0 );// luma/rgb/lu
  * samples).  A zebra that covers two thirds of the picture is not a clipping
  * warning, it is a filter.  228 marks the top 10% of the range, which on a
  * correctly exposed frame is the highlight and nothing else. */
-static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 90 );
+static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 85 );
 static CONFIG_INT( "zebra.thr.lo",    zebra_level_lo, 0 );
 static CONFIG_INT( "zebra.rec", zebra_rec,  1 );
 static CONFIG_INT( "zebra.raw.under", zebra_raw_underexposure,  1 );
@@ -500,7 +500,7 @@ int nondigic_zoom_overlay_enabled()
 static CONFIG_INT( "focus.peaking", focus_peaking, 1);
 //~ static CONFIG_INT( "focus.peaking.method", focus_peaking_method, 1);
 static CONFIG_INT( "focus.peaking.filter.edges", focus_peaking_filter_edges, 0); // prefer texture details rather than strong edges
-static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 12); // per mille: 12 = 1.2% before the support filter
+static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 8); // per mille: 8 = 0.8% of samples painted, closed loop
 static CONFIG_INT( "focus.peaking.color", focus_peaking_color, 7); // R,G,B,C,M,Y,cc1,cc2
 CONFIG_INT( "focus.peaking.grayscale", focus_peaking_grayscale, 0); // R,G,B,C,M,Y,cc1,cc2
 
@@ -1813,7 +1813,7 @@ static void draw_zebras( int Z )
                     int p1 = (*lvp) >> 24 & 0xFF;
                     if (p0 > lvmax) lvmax = p0;
                     if (p0 < lvmin) lvmin = p0;
-                    if (unlikely(p0 > zlh && p1 > zlh))
+                    if (unlikely(p0 > zlh && p1 > zlh - 20))
                     {
                         BP = MP = color_over;
                         BN = MN = color_over_2;
@@ -2465,19 +2465,46 @@ draw_zebra_and_focus( int Z, int F )
              * gradient is the noise floor itself, so "at least three times the
              * median" means "structure the lens actually resolved", and it does
              * not care about gain, exposure or scene content. */
+            int emed = 0;
             {
-                int acc2 = 0, bmed = 0;
+                int acc2 = 0;
                 for (int b2 = 0; b2 < 64; b2++)
                 {
                     acc2 += ehist[b2];
-                    if (acc2 >= e_measured / 2) { bmed = b2; break; }
+                    if (acc2 >= e_measured / 2) { emed = b2 * 16 + 8; break; }
                 }
-                int noise_floor = (bmed * 16 + 8) * 3;
+                int noise_floor = emed * 3 / 2;
                 if (next_thr < noise_floor) next_thr = noise_floor;
             }
 
             if (next_thr < 24) next_thr = 24;
             thr = next_thr;
+
+            /* Step 116: close the loop on the number actually painted.
+             *
+             * The percentile selector answers a question about the frame's
+             * gradient statistics, and the support filter of step 115 then
+             * throws most of that answer away.  On the 23:04 card the two
+             * together left 54 marks on a 720x480 frame - invisible, which is
+             * exactly the tester's "峰值对焦依旧没起作用".
+             *
+             * So the selector is only the starting guess now, and a slow
+             * integrator walks the threshold until the *painted* count lands
+             * near the target.  The floor is what keeps it off the noise: it
+             * can never fall below 1.5x the median gradient, and the median is
+             * the noise floor itself.  Three times the median (step 115) was
+             * too strict for a low-contrast subject - it is a floor, not the
+             * operating point. */
+            {
+                int want = (int) n_total * (focus_peaking_pthr > 0 ? (int) focus_peaking_pthr : 8) / 1000;
+                if (want < 32) want = 32;
+                if (peak_painted * 2 < want)       thr -= (thr >> 4) + 1;
+                else if (peak_painted > want * 2)  thr += (thr >> 4) + 1;
+                int fl = emed * 3 / 2;
+                if (thr < fl) thr = fl;
+                if (thr < 16)   thr = 16;
+                if (thr > 4000) thr = 4000;
+            }
             thr_delta = 0;
         }
         else

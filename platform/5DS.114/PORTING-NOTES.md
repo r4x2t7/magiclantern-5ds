@@ -5526,3 +5526,107 @@ same md5, version string `s115` present twice in the binary.
 
 The flicker is narrowed, not fixed - 5DS has no dedicated compositor layer, so
 Canon still paints into the same surface.  That is the next structural item.
+
+---
+
+## 11.43 step 116 (2026-12-08) - peaking was invisible because the filter ate the selector's answer
+
+### 11.43.1 The 23:04 card
+
+```
+zebra_words = 24359   zebra_hi = 227   zebra_max = 253   zebra_cs = 0
+peak_words  = 54      peak_nover = 171 peak_thr = 197    peak_ntotal = 46464
+lvp_live_a  = 8       lvp_live_b = 8
+bm2lv 1024/1024 +0,0   lv 736x480 pitch 1472
+```
+
+The photograph at 22:55 shows the zebra as a **proper diagonal hatch over a
+region** - step 115's two-adjacent-samples rule works.  It also shows no peaking
+outline at all, and `peak_words = 54` says why: 54 marks on a 720x480 frame is
+invisible.
+
+### 11.43.2 Why 54: the selector and the filter disagree
+
+`guess_focus_peaking_threshold()` picks `thr` from a percentile of the gradient
+histogram, targeting `focus_peaking_pthr` per mille **of samples over the
+threshold**.  Step 115 then filters those samples by neighbourhood support and
+paints maybe a fifth of them.  So the selector keeps aiming at a count that the
+filter never delivers, and the painted number sits far below target.
+
+Step 116 makes the selector the *starting guess* and closes the loop on what was
+actually painted:
+
+```c
+want = n_total * focus_peaking_pthr / 1000;
+if (peak_painted * 2 < want)      thr -= (thr >> 4) + 1;
+else if (peak_painted > want * 2) thr += (thr >> 4) + 1;
+if (thr < emed * 3 / 2) thr = emed * 3 / 2;   /* floor, not operating point */
+```
+
+`emed` is the median gradient.  Step 115 used `3 * emed` as the floor and it
+became the operating point (197) on a low-contrast subject; 1.5x keeps the
+threshold off the noise without pinning it.  Default density 12 -> 8 per mille,
+i.e. ~370 marks on a 46464-sample pass: a line drawing of the in-focus edges.
+
+### 11.43.3 Zebra: neighbour tolerance instead of strict equality
+
+`p1 > zlh` (step 115) rejected genuine clip boundaries, where the pixel next to
+a blown area is just under the threshold.  The tester's "有几个 app 识别出来了
+但是还差很多" is that edge loss.  Now `p1 > zlh - 20`: still two pixels of
+support, but a neighbour that is within 20 levels counts.  Default 90 -> 85
+(216) as well.
+
+### 11.43.4 `bm2lv` is correct in both geometries - checked, not assumed
+
+`lvp_sync_bm2lv()` scales a **960x540** reference: `sx = 1024*w/960`,
+`tx = 120*sx>>10`.  It early-returns when the frame is smaller than 960x540,
+which is why the 736x480 boot reports `1024/1024 +0,0` - and that is the right
+answer for a panel-resolution frame.  For the 1920x1080 boot it produces
+`2048/2048 +240,+60`, the centred 1440x960 window - also right.  Both boots are
+self-consistent, so the residual offset is not in this transform.
+
+### 11.43.5 The official ML menu: the blocker is now identified
+
+`ml_gui_main_task()` in gui.c replaced Canon's GUI task and dispatches events
+straight into `GMT_FUNCTABLE`.  `handle_buttons()` - which is what reaches
+`handle_ml_menu_erase()` (TRASH -> official menu) and `handle_ml_menu_keys()` -
+is therefore never called, so the entire upstream menu, and with it every
+`FEATURE_*` config item, is dead code in this build.  The tester's "多做功能"
+is really "give me the menu that owns those features".
+
+The bridge exists (step 76) and was disabled in step 91 because it brought back
+**ERR 70 in LiveView**: `handle_buttons()` dispatches to *every* `FEATURE_*` key
+handler, and at least one of them is unsafe on this body.
+
+The narrow fix, not yet built, is to call only the two menu entry points:
+
+```c
+if (event->type == 0 && !magic_is_off())
+{
+    if (event->param == BGMT_TRASH && ml_menu_open_request() == 0) continue;
+    if (gui_menu_shown() && handle_ml_menu_keys(event) == 0) continue;
+}
+```
+
+`handle_ml_menu_keys` is already a non-static global; the open path only needs
+`give_semaphore(gui_sem)` under `gui_state == GUISTATE_IDLE`.  That skips the
+`FEATURE_*` family entirely, which is what made step 91 fail.  It is deliberately
+**not** in this build: the tester is asleep and a body that ERR 70s on boot is a
+worse outcome than a menu that opens tomorrow.
+
+### 11.43.6 Build and deployment
+
+```
+build/autoexec.bin  385440 bytes   md5 ba7018292f6c8dd9651ef02f4a5baf8b
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step116.bin`, version `s116`.
+
+### 11.43.7 What to check
+
+1. 峰值对焦 should be a visible line drawing of edges, not 54 specks.
+   `peak_words` in `OVL.TXT` should be in the hundreds.
+2. 斑马纹 should cover more of the blown areas than it did at 22:55.
+3. 上限 on the 功能 page is still the zebra knob; `focus.peaking.thr` is the
+   peaking density (per mille).

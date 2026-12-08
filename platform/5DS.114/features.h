@@ -17,7 +17,7 @@
  * (MAGIC.CFG on the card carried its commit hash 16112be), but its badge was
  * invisible because the "first 10 s of LV" window had already expired by the
  * time anyone looked.  Hence the extra channels and the "always" default. */
-#define ML_BUILD_TAG "s115"
+#define ML_BUILD_TAG "s116"
 #define ML_BUILD_TAG_FULL "ML 5DS 1.1.4 " ML_BUILD_TAG
 
 /* Step 91 (2026-12-07, 22:00) - STEP 89 REVERSED.  THE PANEL IS THE PRODUCT.
