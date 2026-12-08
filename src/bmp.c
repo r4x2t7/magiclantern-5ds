@@ -262,6 +262,19 @@ extern volatile uint32_t ovl_loop_iter;      /* TASK_LOOP passes */
 extern volatile uint32_t ovl_reached_draw;   /* passes that reached the draw branch */
 extern volatile uint32_t ovl_bvram_null;     /* ... where bmp_vram_real() was null */
 
+/* Step 100: the numbers that say why a draw path painted nothing.  See the
+ * comment on ovl_zebra_hi in zebra.c - the 2026-12-08 card left "gate open,
+ * zero pixels" and these are what separate threshold from wrong buffer. */
+extern volatile uint32_t ovl_zebra_hi;
+extern volatile uint32_t ovl_zebra_lo;
+extern volatile uint32_t ovl_zebra_lvmax;
+extern volatile uint32_t ovl_zebra_lvmin;
+extern volatile uint32_t ovl_zebra_cs;
+extern volatile uint32_t ovl_peak_words;
+extern volatile uint32_t ovl_peak_thr;
+extern volatile uint32_t ovl_peak_nover;
+extern volatile uint32_t ovl_peak_alloc;
+
 /* Step 97: the 功能 page's control table (zebra.c), and the SD benchmark's
  * shared state (init.c).  The menu only ever reads the four sd_* values and
  * sets sd_bench_request - the card I/O itself happens in the parked task. */
@@ -2282,6 +2295,26 @@ static void mp_draw(void)
                        "zwords %u  zbuf %x  zd %u  gdin %x",
                        (unsigned) ovl_zebra_words, (unsigned) ovl_zebra_buf,
                        (unsigned) ovl_zd_ok, bringup_gdraw_inputs());
+            /* Step 100: threshold vs luma range, then peaking's own three.
+             *   hi/lo   the zlh/zll the loop compared against
+             *   cs      0 = luma reader, 1 = RGB clipping - the two branches
+             *           paint from completely different tests
+             *   lv      darkest-brightest luma the loop actually walked
+             *   pk      painted / cleared-the-threshold
+             *   t       the adaptive peaking threshold
+             *   a       non-zero = dirty-pixel malloc failed (1 or 2)
+             * zwords 0 with hi under lv means the loop is reading the wrong
+             * buffer; hi over lv means the frame has nothing that bright and
+             * 上限 on the 功能 page is the knob.  pk 0 with a 0 means the
+             * Laplacian found nothing; pk 0 with pk-over-threshold high means
+             * the occupancy guards turned every hit away. */
+            bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 54,
+                       "hi%u lo%u cs%u lv%u-%u  pk%u/%u t%u a%u",
+                       (unsigned) ovl_zebra_hi, (unsigned) ovl_zebra_lo,
+                       (unsigned) ovl_zebra_cs,
+                       (unsigned) ovl_zebra_lvmin, (unsigned) ovl_zebra_lvmax,
+                       (unsigned) ovl_peak_words, (unsigned) ovl_peak_nover,
+                       (unsigned) ovl_peak_thr, (unsigned) ovl_peak_alloc);
         }
         else
         {
@@ -2294,9 +2327,10 @@ footer:
     bmp_fill(COLOR_GRAY(12), bx, foot_y - 12, bw, 1);
     if (mp_tab >= 3)
         bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(40), COLOR_BG), bx + 26, foot_y,
-                   "UP/DOWN value   SET next   INFO run/toggle");
+                   "U/D row  SET +  TRASH -  L/R page");
     else
-        ml_cn_draw(bx + 26, foot_y - 2, "左右切页，SET 换行，INFO 切换", COLOR_GRAY(40));
+        bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(40), COLOR_BG), bx + 26, foot_y,
+                   "L/R page   U/D row   SET confirm   INFO gdraw");
     bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(30), COLOR_BG), bx + bw - 150, foot_y,
                "0x%x", mp_last_key);
 
@@ -2449,6 +2483,36 @@ int bringup_menu_key_dump(void)
  * (handle_ml_menu_keys(), case BGMT_MENU -> give_semaphore): the key that would
  * otherwise open Canon's menu becomes "leave ML's menu", so the two screens
  * never open at once. */
+/* Step 100: the 5DS navigator is a joystick, and it reports quadrants.
+ *
+ * The 2026-12-08 card's key trace is full of 0x37 / 0x38 / 0x3b / 0x3c -
+ * UP_RIGHT, UP_LEFT, DOWN_RIGHT, DOWN_LEFT - and almost empty of the exact
+ * cardinals 0x36 / 0x3d.  A stick pushed "up" lands in one of the two upper
+ * quadrants, so a menu that only listens for the cardinal code sees nothing at
+ * all, which is precisely the tester's "上下切换没有".
+ *
+ * So the quadrants are folded onto their vertical component.  LEFT and RIGHT
+ * (0x3a / 0x39) stay exact - the tester confirms tab switching already works,
+ * so the stick does emit the cardinal codes horizontally - and they are not
+ * listed here, so a horizontal press can never be read as vertical.
+ *
+ * Returns -1 for up, +1 for down, 0 for anything else. */
+static int mp_key_vertical(unsigned int key)
+{
+    switch (key)
+    {
+        case 0x36:                  /* UP          */
+        case 0x37:                  /* UP_RIGHT    */
+        case 0x38:                  /* UP_LEFT     */
+            return -1;
+        case 0x3d:                  /* DOWN        */
+        case 0x3b:                  /* DOWN_RIGHT  */
+        case 0x3c:                  /* DOWN_LEFT   */
+            return 1;
+    }
+    return 0;
+}
+
 int bringup_menu_demo_key(unsigned int key)
 {
     /* Burst framing, not buttons. */
@@ -2464,9 +2528,30 @@ int bringup_menu_demo_key(unsigned int key)
     if (mp_on)
     {
         /* The menu is up: ML owns the keyboard.
-         * MENU and TRASH leave (official ML closes on MENU), Q leaves because
-         * that is what the footer line promises, and a half press leaves so the
-         * shutter can focus - the official handler closes the menu there too. */
+         * MENU leaves (official ML closes on MENU), Q leaves because that is
+         * what the footer line promises, and a half press leaves so the shutter
+         * can focus - the official handler closes the menu there too.  TRASH
+         * leaves from the three read-only pages and is the minus key on the two
+         * value pages, see below. */
+        /* Step 100: on the two value pages TRASH is the minus key.
+         *
+         * SET confirms, and on a value row "confirm" means "step it up".  That
+         * leaves no way to step down, which matters most on 上限 - the one
+         * number the zebra diagnosis says will need tuning.  TRASH is the
+         * natural minus (it is the delete button), it is a press the menu
+         * already swallows, and the footer names it.  On the three pages
+         * without values it keeps its old job and closes the menu. */
+        if (key == 0x0D && mp_tab >= 3)
+        {
+            int which = mp_tab - 3;
+            int n = ctl_count(which);
+            if (mp_sel >= n) mp_sel = n - 1;
+            if (mp_sel < 0)  mp_sel = 0;
+            ctl_step(which, mp_sel, -1);
+            mp_draw();
+            return 1;
+        }
+
         if (key == 0x06 || key == 0x0D || key == 0x1D)  /* MENU, TRASH, Q */
         {
             mp_close();
@@ -2479,32 +2564,41 @@ int bringup_menu_demo_key(unsigned int key)
             return 0;                               /* and let Canon focus */
         }
 
-        if (key == 0x04)                            /* SET: next row */
-        {
-            mp_sel = (mp_sel + 1) % mp_sel_max();
-            mp_draw();
-            return 1;
-        }
-
-        /* Step 97: on the 功能 page UP/DOWN adjust the selected value.  These
-         * are the navigator's own up/down keys (BGMT_PRESS_UP 0x36,
-         * BGMT_PRESS_DOWN 0x3d from platform/5DS.114/gui.h); in gui_state IDLE
-         * they are plain navigation, and while this menu is up Canon must not
-         * see them.  On the other three pages they still fall through, so
-         * nothing about Canon's LV navigation changes.
+        /* Step 100: the navigator works the way the body's buttons look.
          *
-         * Step 98: the 工具 page uses the same keys, through the same
-         * wrappers, so "UP changes the number under the cursor" is one rule
-         * on both pages. */
-        if (mp_tab >= 3 && (key == 0x36 || key == 0x3d))
+         * Steps 93-98 gave SET the "next row" job and INFO the "confirm" job,
+         * and only ever wired UP/DOWN on the two pages that have values to
+         * step.  On the body that reads as: up and down do nothing, SET is the
+         * down key, INFO is the confirm key - which is exactly what the tester
+         * reported.  The key codes were never the problem (LEFT/RIGHT on
+         * 0x39/0x3a and SET on 0x04 all reach this function); the assignment
+         * was.  A D-pad moves, and a confirm button confirms.
+         *
+         * So UP/DOWN move the selection on all five pages, SET is the only
+         * confirm, and INFO takes the one binding upstream ML gives it outside
+         * the menu: GlobalDraw on/off.  No key does a job another key's shape
+         * already implies.
+         *
+         * The selection wraps at both ends.  The 功能 and 工具 pages have more
+         * rows than fit, so mp_draw_list() scrolls the five-row window to keep
+         * mp_sel visible - nothing else has to know about the scroll.
+         *
+         * mp_key_vertical() is what makes this work on a joystick: the stick
+         * reports quadrants, so UP_RIGHT is an "up".  See its comment. */
         {
-            int which = mp_tab - 3;
-            int n = ctl_count(which);
-            if (mp_sel >= n) mp_sel = n - 1;
-            if (mp_sel < 0)  mp_sel = 0;
-            ctl_step(which, mp_sel, key == 0x36 ? -1 : 1);
-            mp_draw();
-            return 1;
+            int dir = mp_key_vertical(key);
+            if (dir)
+            {
+                int n = mp_sel_max();
+                if (n > 0)
+                {
+                    mp_sel += dir;
+                    if (mp_sel < 0)  mp_sel = n - 1;
+                    if (mp_sel >= n) mp_sel = 0;
+                }
+                mp_draw();
+                return 1;
+            }
         }
 
         /* Step 93: LEFT/RIGHT walk the tab strip.  Both are plain navigator
@@ -2529,20 +2623,23 @@ int bringup_menu_demo_key(unsigned int key)
             return 1;
         }
 
-        if (key == 0x07)                            /* INFO: toggle the item */
+        /* Step 100: SET confirms.  Everything below used to be on INFO, and
+         * the row-by-row step that SET used to do is now UP/DOWN's job.
+         *
+         * Step 70: Overlay and Zebra now drive the real ML draw switches.
+         * The old code only flipped mp_overlay, a label nothing consumed,
+         * which is why pressing INFO over "Overlay" did nothing on screen.
+         *
+         * Step 92: rows 2..4 join them.  All five are ML draw flags; none of
+         * them is a Canon property, a DIGIC register or a task notification,
+         * so the whole column is on the safe side of the line that Err 70 sits
+         * on the other side of.
+         *
+         * Step 93: only the 拍摄 page has switches.  The other two pages are
+         * read-only, so SET there must not fall through to the same if-chain -
+         * the row numbers would collide. */
+        if (key == 0x04)                            /* SET: confirm the item */
         {
-            /* Step 70: Overlay and Zebra now drive the real ML draw switches.
-             * The old code only flipped mp_overlay, a label nothing consumed,
-             * which is why pressing INFO over "Overlay" did nothing on screen.
-             *
-             * Step 92: rows 2..4 join them.  All five are ML draw flags; none
-             * of them is a Canon property, a DIGIC register or a task
-             * notification, so the whole column is on the safe side of the
-             * line that Err 70 sits on the other side of.
-             *
-             * Step 93: only the 拍摄 page has switches.  The other two pages
-             * are read-only, so INFO there must not fall through to the same
-             * if-chain - the row numbers would collide. */
             extern int bringup_config_dirty;
 
             if (mp_tab >= 3)
@@ -2595,6 +2692,25 @@ int bringup_menu_demo_key(unsigned int key)
              * pixels do not overwrite the RGBA surface during the conversion,
              * so Canon's own UI survives (steps 42/47/48 proved the round
              * trip).  mp_draw() then repaints the menu and presents it. */
+            clrscr();
+            mp_draw();
+            return 1;
+        }
+
+        /* Step 100: INFO is GlobalDraw, which is the one binding upstream ML
+         * gives that key outside the menu (and the one the 拍摄 page's first
+         * row already edits).  It is the fastest way to answer "is what I am
+         * looking at ML or Canon?" - flip it and watch the overlays stop - so
+         * it earns a key of its own rather than being a second confirm.
+         *
+         * Consumed even when the menu is closed would be nicer, but this
+         * handler only runs while the menu is up; outside the menu INFO stays
+         * Canon's. */
+        if (key == 0x07)                            /* INFO: GlobalDraw */
+        {
+            extern int bringup_config_dirty;
+            bringup_set_gdraw(!bringup_get_gdraw());
+            bringup_config_dirty = 1;
             clrscr();
             mp_draw();
             return 1;

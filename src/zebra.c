@@ -282,6 +282,38 @@ volatile uint32_t ovl_zd_ok;         /* draw_zebras(): `zd` was true, body ran *
 volatile uint32_t ovl_zebra_words;   /* words painted by the last draw_zebras() */
 volatile uint32_t ovl_zebra_buf;     /* ...and the buffer they went into */
 
+/* Step 100: the four numbers that say *why* zebra_words is zero.
+ *
+ * The 2026-12-08 card read gave draw_call == draw_pass == 0x8F5, zd_ok = 0x2D4,
+ * bvram_null = 0, mirror_null = 0 and zebra_words = 0: every gate open, not one
+ * pixel painted.  That leaves exactly two possibilities - the threshold was
+ * above anything in the frame, or the luma the loop reads is not the luma the
+ * histogram sees - and these separate them without another guess.
+ *
+ *   ovl_zebra_hi / _lo  the zlh / zll actually used, after the /100*255 mapping
+ *   ovl_zebra_lvmax     brightest luma byte the loop found
+ *   ovl_zebra_lvmin     darkest
+ *
+ * If lvmax is under hi, the frame simply has no blown highlights and the
+ * threshold is the answer.  If lvmax is near zero on a bright scene, the loop is
+ * reading the wrong buffer.  Written every pass, plain stores, no Canon. */
+volatile uint32_t ovl_zebra_hi;
+volatile uint32_t ovl_zebra_lo;
+volatile uint32_t ovl_zebra_lvmax;
+volatile uint32_t ovl_zebra_lvmin;
+volatile uint32_t ovl_zebra_cs;      /* which of the two branches actually ran */
+
+/* Step 100: the same three questions for focus peaking, which fails
+ * differently.  Its threshold is adaptive, so "nothing drawn" can mean the
+ * adaptive loop has not converged, the dirty-pixel buffer could not be
+ * allocated, or the Laplacian found nothing - and the 2026-12-08 card cannot
+ * tell those apart. */
+volatile uint32_t ovl_peak_words;    /* focus_found_pixel() calls that painted */
+volatile uint32_t ovl_peak_thr;      /* the adaptive threshold in use */
+volatile uint32_t ovl_peak_nover;    /* pixels that cleared it */
+volatile uint32_t ovl_peak_alloc;    /* 1 = dirty_pixels could not be malloc'd */
+volatile uint32_t ovl_peak_ntotal;   /* samples the Laplacian walked */
+
 #define ZEBRAS_IN_QUICKREVIEW (global_draw > 1)
 #define ZEBRAS_IN_LIVEVIEW (global_draw & 1)
 
@@ -291,7 +323,25 @@ static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   2 );// luma/rgb/lu
 #else
 static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   0 );// luma/rgb/lumafast
 #endif
-static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 99 );
+/* Step 100: 99 -> 90.
+ *
+ * 99 is upstream's default and it maps to zlh = 99*255/100 - 1 = 251, i.e.
+ * "only the last four levels out of 255".  On a 5D3 the LV buffer really does
+ * reach 255 on a blown highlight, so 251 is a tight, correct threshold.  This
+ * body's does not: the 2026-12-08 card's histogram put its mode at bin 123 of
+ * 128 and left bin 127 empty, so the brightest thing in the frame was somewhere
+ * in 246..251 - below 251, which is why zebra_words read 0 while every gate in
+ * get_global_draw() was open.
+ *
+ * 90 -> 229.  If this body's LV luma turns out to be limited-range (white at
+ * 235) rather than full-range, 229 is still under the white point and the zebra
+ * still has something to catch; if it is full-range, 229 sits just under the
+ * real clipping point and looks right.  Either way the first flash shows
+ * something, which is what the last three test cycles did not.
+ *
+ * 自省 prints the measured luma range next to this number, so the next round of
+ * tuning is a reading, not a guess. */
+static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 90 );
 static CONFIG_INT( "zebra.thr.lo",    zebra_level_lo, 0 );
 static CONFIG_INT( "zebra.rec", zebra_rec,  1 );
 static CONFIG_INT( "zebra.raw.under", zebra_raw_underexposure,  1 );
@@ -1367,6 +1417,8 @@ static void draw_zebras( int Z )
      * That is why zd_ok climbed to 365 with an empty screen. */
     uint8_t * const bvram = bmp_vram_overlay();
     int painted = 0;
+    /* Step 100: the luma range the loop actually walks, for the 自省 page. */
+    int lvmax = 0, lvmin = 255;
     if (!bvram) { ovl_zebra_words = 0; return; }
     int zd = Z && zebra_draw && (lv_luma_is_accurate() || PLAY_OR_QR_MODE) && (zebra_rec || NOT_RECORDING); // when to draw zebras
     if (zd)
@@ -1383,6 +1435,18 @@ static void draw_zebras( int Z )
         #endif
         int zlh = zebra_level_hi * 255 / 100 - 1;
         int zll = zebra_level_lo * 255 / 100;
+
+        /* Step 100: what the thresholds actually became, and what they were
+         * compared against.  A 99 here means 251, and a frame whose brightest
+         * pixel is 246 will never show a zebra - which is correct behaviour and
+         * looks exactly like a broken overlay. */
+        ovl_zebra_hi = (uint32_t) zlh;
+        ovl_zebra_lo = (uint32_t) zll;
+        /* Step 100: which branch the loop below will take.  The 2026-12-08
+         * card had this saved as 1 (RGB clipping) while the 自省 page only
+         * reported the luma reader's numbers - so the two disagreed and
+         * neither said so.  Same expression as the branch, evaluated once. */
+        ovl_zebra_cs = (zebra_colorspace == 1 && !EXT_MONITOR_RCA) ? 1u : 0u;
 
         #ifdef FEATURE_ZEBRA_FAST
         int only_over  = (zebra_level_hi <= 100 && zebra_level_lo ==   0);
@@ -1520,6 +1584,14 @@ static void draw_zebras( int Z )
                     //~ uyvy2yrgb(*lvp, &Y, &R, &G, &B);
                     COMPUTE_UYVY2YRGB(*lvp, Y, R, G, B);
 
+                    /* Step 100: sample the luma range on this branch too.
+                     * Only the luma branch used to fill lvmax/lvmin, so a card
+                     * saved with colorspace = 1 left the 自省 page showing the
+                     * initialisers - 255 to 0, which reads like a broken
+                     * reader rather than like "you are in RGB mode". */
+                    if (Y > lvmax) lvmax = Y;
+                    if (Y < lvmin) lvmin = Y;
+
                     if(unlikely(Y < zll)) // underexposed
                     {
                         BP = MP = color_rgb_under;
@@ -1592,6 +1664,8 @@ static void draw_zebras( int Z )
                 else // luma
                 {
                     int p0 = (*lvp) >> 8 & 0xFF;
+                    if (p0 > lvmax) lvmax = p0;
+                    if (p0 < lvmin) lvmin = p0;
                     if (unlikely(p0 > zlh))
                     {
                         BP = MP = color_over;
@@ -1624,6 +1698,14 @@ static void draw_zebras( int Z )
      * the geometry / threshold question.  Non-zero means the decision was
      * made and ovl_zebra_buf names where the pixels went. */
     ovl_zebra_words = (uint32_t) painted;
+    /* Step 100: and the range it was compared against.  Only when the gate was
+     * actually open - otherwise lvmax/lvmin are the initialisers and would
+     * overwrite the last real reading with nonsense. */
+    if (zd)
+    {
+        ovl_zebra_lvmax = (uint32_t) lvmax;
+        ovl_zebra_lvmin = (uint32_t) lvmin;
+    }
 }
 #endif
 
@@ -1866,7 +1948,11 @@ void FAST peak_disp_filter()
 }
 #endif
 
-static void FAST focus_found_pixel(int x, int y, int e, int thr, uint8_t * const bvram)
+/* Step 100: returns 1 when it actually wrote pixels, 0 when one of the four
+ * occupancy guards turned it away.  The caller used to count calls, so
+ * "nover = 4000, words = 0" and "nover = 4000, words = 4000" were
+ * indistinguishable - and they mean opposite things. */
+static int FAST focus_found_pixel(int x, int y, int e, int thr, uint8_t * const bvram)
 {    
     int color = get_focus_color(thr, e);
     //~ int color = COLOR_RED;
@@ -1882,13 +1968,13 @@ static void FAST focus_found_pixel(int x, int y, int e, int thr, uint8_t * const
     uint32_t pixel2 = b_row[pos];
     uint32_t mirror2 = m_row[pos];
     if (mirror  & 0x8080) 
-        return;
+        return 0;
     if (mirror2 & 0x8080)
-        return;
+        return 0;
     if (pixel  != 0 && pixel  != mirror)
-        return;
+        return 0;
     if (pixel2 != 0 && pixel2 != mirror2)
-        return;
+        return 0;
 
     if (dirty_pixels_num < MAX_DIRTY_PIXELS)
     {
@@ -1898,6 +1984,7 @@ static void FAST focus_found_pixel(int x, int y, int e, int thr, uint8_t * const
 
     b_row[x_half] = b_row[pos] = 
     m_row[x_half] = m_row[pos] = color;
+    return 1;
 }
 
 static void focus_found_pixel_playback(int x, int y, int e, int thr, uint8_t * const bvram)
@@ -1976,11 +2063,12 @@ draw_zebra_and_focus( int Z, int F )
 
     if (F && focus_peaking)
     {
+        ovl_peak_alloc = 0;
         // clear previously written pixels
         if (unlikely(!dirty_pixels)) dirty_pixels = malloc(MAX_DIRTY_PIXELS * sizeof(int));
-        if (unlikely(!dirty_pixels)) return -1;
+        if (unlikely(!dirty_pixels)) { ovl_peak_alloc = 1; return -1; }
         if (unlikely(!dirty_pixel_values)) dirty_pixel_values = malloc(MAX_DIRTY_PIXELS * sizeof(int));
-        if (unlikely(!dirty_pixel_values)) return -1;
+        if (unlikely(!dirty_pixel_values)) { ovl_peak_alloc = 2; return -1; }
         int i;
         for (i = 0; i < dirty_pixels_num; i++)
         {
@@ -2020,6 +2108,7 @@ draw_zebra_and_focus( int Z, int F )
         int xStart = os.x0 + 8;
         int xEnd = os.x_max - 8;
         int n_over = 0;
+        int peak_painted = 0;   /* Step 100: focus_found_pixel() calls */
 
         #ifdef FEATURE_ANAMORPHIC_PREVIEW
         yStart = anamorphic_squeeze_bmp_y(yStart);
@@ -2060,7 +2149,7 @@ draw_zebra_and_focus( int Z, int F )
                     {
                         n_over++;
                         if (unlikely(dirty_pixels_num >= MAX_DIRTY_PIXELS)) break; // threshold too low, abort
-                        focus_found_pixel(x, y, e, thr, bvram);
+                        peak_painted += focus_found_pixel(x, y, e, thr, bvram);
                     }
                 }
             }
@@ -2086,6 +2175,7 @@ draw_zebra_and_focus( int Z, int F )
                             break;
 
                         if (F==1) focus_found_pixel_playback(x, y, e, thr, bvram);
+                        peak_painted++;
                     }
                 }
             }
@@ -2111,6 +2201,15 @@ draw_zebra_and_focus( int Z, int F )
 
         thr_delta = thr - prev_thr;
         prev_thr = thr;
+
+        /* Step 100: the three numbers that say which way peaking failed.
+         * thr pinned at 15 with n_over = 0 means the Laplacian found nothing at
+         * the most permissive setting, so the reader is looking at the wrong
+         * memory - not at a threshold. */
+        ovl_peak_thr   = (uint32_t) thr;
+        ovl_peak_nover = (uint32_t) n_over;
+        ovl_peak_words = (uint32_t) peak_painted;
+        ovl_peak_ntotal = (uint32_t) n_total;
 
         if (n_over > MAX_DIRTY_PIXELS)
             return thr_delta;
@@ -5734,6 +5833,17 @@ void bringup_ctl_value(int i, char *out, int outsz)
     {
         static const char *c[8] = { "R", "G", "B", "C", "M", "Y", "C1", "C2" };
         snprintf(out, outsz, "%s", (v >= 0 && v < 8) ? c[v] : "?");
+        return;
+    }
+
+    /* Step 100: 斑马色 is not a switch, it picks the reader - and it used to
+     * print 开/关 because its range happens to be 0..1.  The card came back
+     * with it saved as 1, i.e. RGB clipping, which the tester read as "the row
+     * does nothing" while it was silently choosing the branch that needs an
+     * R, G or B channel above 251 to paint anything at all. */
+    if (i == BCTL_ZCS)
+    {
+        snprintf(out, outsz, "%s", v ? "RGB" : "亮度");
         return;
     }
 
