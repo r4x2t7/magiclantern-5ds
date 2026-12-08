@@ -1790,12 +1790,16 @@ static void draw_zebras( int Z )
     /* Step 97: zero here means the luma test never fired on a single pixel -
      * the geometry / threshold question.  Non-zero means the decision was
      * made and ovl_zebra_buf names where the pixels went. */
-    ovl_zebra_words = (uint32_t) painted;
-    /* Step 100: and the range it was compared against.  Only when the gate was
-     * actually open - otherwise lvmax/lvmin are the initialisers and would
-     * overwrite the last real reading with nonsense. */
+    /* Step 106: only a pass that actually painted may report.  `zd` is false
+     * on four passes out of five (Z is the "redraw zebras" flag), so the old
+     * unconditional store let a skipped pass zero the counter right after a
+     * painting one - which is why the 20:13 dump read zebra_words = 0 next to
+     * zebra_max = 250 with 36716 pixels through the luma test.  The counter
+     * looked like "nothing was drawn" when it only meant "the last call was a
+     * skip". */
     if (zd)
     {
+        ovl_zebra_words = (uint32_t) painted;
         ovl_zebra_lvmax = (uint32_t) lvmax;
         ovl_zebra_lvmin = (uint32_t) lvmin;
         /* Step 105: feed the clamp above.  Only when the pass actually sampled

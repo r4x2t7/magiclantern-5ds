@@ -2552,6 +2552,31 @@ void bringup_menu_key_note(unsigned int key)
 
 /* Written from the parked task, never from the GUI hook.  Skips the card write
  * when nothing new arrived, so the park tick does not hammer the SD card. */
+/* Step 106: hand-rolled formatting.
+ *
+ * The 20:13 KEYS.TXT read "total = u" and "0x37 = u".  ML is built with
+ * -fno-builtin-printf and links its own formatter, which does not implement
+ * `%u` (or the `%02x` zero padding) - so every count came out as the literal
+ * letter.  The codes survived, the counts did not, and the counts are exactly
+ * what separates "four directions pressed once each" from "something is
+ * injecting events".  So print the numbers myself. */
+static int mp_put_dec(char *p, unsigned v)
+{
+    char tmp[12];
+    int n = 0;
+    do { tmp[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    for (int i = 0; i < n; i++) p[i] = tmp[n - 1 - i];
+    return n;
+}
+
+static int mp_put_hex2(char *p, unsigned v)
+{
+    static const char hx[] = "0123456789abcdef";
+    p[0] = hx[(v >> 4) & 0xF];
+    p[1] = hx[v & 0xF];
+    return 2;
+}
+
 int bringup_keys_dump(void)
 {
     static unsigned int last_total;
@@ -2560,13 +2585,25 @@ int bringup_keys_dump(void)
 
     char buf[512];
     int len = 0;
-    len += snprintf(buf + len, sizeof(buf) - len, "total = %u\ndistinct = %d\n",
-                    (unsigned) pkb_total, pkb_uniq_n);
-    for (int i = 0; i < pkb_uniq_n && len < (int)sizeof(buf) - 32; i++)
+
+    #define PKB_APPEND(s) do { const char *_s = (s); while (*_s && len < (int)sizeof(buf)-1) buf[len++] = *_s++; } while (0)
+
+    PKB_APPEND("total = ");
+    len += mp_put_dec(buf + len, pkb_total);
+    PKB_APPEND("\ndistinct = ");
+    len += mp_put_dec(buf + len, (unsigned) pkb_uniq_n);
+    PKB_APPEND("\n");
+
+    for (int i = 0; i < pkb_uniq_n && len < (int)sizeof(buf) - 24; i++)
     {
-        len += snprintf(buf + len, sizeof(buf) - len, "0x%02x = %u\n",
-                        pkb_uniq_code[i], (unsigned) pkb_uniq_count[i]);
+        PKB_APPEND("0x");
+        len += mp_put_hex2(buf + len, pkb_uniq_code[i]);
+        PKB_APPEND(" = ");
+        len += mp_put_dec(buf + len, pkb_uniq_count[i]);
+        PKB_APPEND("\n");
     }
+    #undef PKB_APPEND
+
     for (int i = 0; i < 4; i++)
         if (FIO_RemoveFile("KEYS.TXT") != 0) break;
     FILE *f = FIO_CreateFile("KEYS.TXT");
@@ -2591,6 +2628,101 @@ void bringup_key_ring(char *out, int size)
         if (w < 0 || len + w >= size - 6) break;
         len += w;
     }
+}
+
+/* Step 106: screenshot the two things that matter, at a size the card can hold.
+ *
+ * take_screenshot() from screenshot.c wants malloc(720*480*3) = 1 MB and this
+ * body reports 452 KB free, so it would fail at the first allocation.  What we
+ * actually need to see is not a pretty picture but *whether the pixels are
+ * there*, so dump two decimated 360x240 PGM files instead - 86 KB each, one
+ * malloc, one FIO_WriteFile:
+ *
+ *   ML/OVL.PGM   the indexed overlay layer: what zebra and peaking painted
+ *   ML/LUMA.PGM  the luma byte the zebra compares, read the same way it reads
+ *
+ * With those two on the card the question "is the zebra drawing into a buffer
+ * nobody composites" stops being a matter of opinion.  Runs from the parked
+ * task only; requested by SET on the 诊断 page. */
+volatile int mp_dump_request;
+
+static int mp_pgm_write(const char *name, const uint8_t *src, int w, int h,
+                        int src_pitch, int src_stride, int src_x0, int src_y0,
+                        int step_x, int step_y)
+{
+    const int W = 360, H = 240;
+    (void) w; (void) h;
+
+    uint8_t *buf = malloc(W * H + 16);
+    if (!buf) return 0;
+
+    char hdr[32];
+    int n = snprintf(hdr, sizeof(hdr), "P5\n360 240\n255\n");
+    for (int i = 0; i < n; i++) buf[i] = (uint8_t) hdr[i];
+
+    uint8_t *out = buf + n;
+    for (int y = 0; y < H; y++)
+    {
+        const uint8_t *row = src + (src_y0 + y * step_y) * src_pitch + src_x0;
+        for (int x = 0; x < W; x++)
+            out[y * W + x] = row[x * step_x];
+    }
+
+    for (int i = 0; i < 4; i++)
+        if (FIO_RemoveFile(name) != 0) break;
+
+    FILE *f = FIO_CreateFile(name);
+    if (f)
+    {
+        FIO_WriteFile(f, buf, n + W * H);
+        FIO_CloseFile(f);
+    }
+    free(buf);
+    return f ? 1 : 0;
+}
+
+int bringup_dump_overlay(void)
+{
+    uint8_t *b = bmp_vram_overlay();
+    if (b)
+        mp_pgm_write("ML/OVL.PGM", b, 720, 480, BMPPITCH, 0, 0, 0, 2, 2);
+
+    struct vram_info *vi = get_yuv422_vram();
+    if (vi && vi->vram && vi->pitch)
+    {
+        /* The zebra reads Y at byte offset BM2LV_R(y) + BM2LV_X(x)*2 + 1 -
+         * the second byte of the 32-bit word, which is Y1.  Sample the same
+         * way, so LUMA.PGM and the zebra's own lvmax cannot disagree. */
+        const int W = 360, H = 240;
+        uint8_t *buf = malloc(W * H + 16);
+        if (!buf) return 0;
+
+        char hdr[32];
+        int n = snprintf(hdr, sizeof(hdr), "P5\n360 240\n255\n");
+        for (int i = 0; i < n; i++) buf[i] = (uint8_t) hdr[i];
+
+        uint8_t *lv = (uint8_t *) vi->vram;
+        uint8_t *out = buf + n;
+        for (int y = 0; y < H; y++)
+        {
+            for (int x = 0; x < W; x++)
+            {
+                int off = BM2LV_R(y * 2) + BM2LV_X(x * 2) * 2 + 1;
+                out[y * W + x] = lv[off];
+            }
+        }
+
+        for (int i = 0; i < 4; i++)
+            if (FIO_RemoveFile("ML/LUMA.PGM") != 0) break;
+        FILE *f = FIO_CreateFile("ML/LUMA.PGM");
+        if (f)
+        {
+            FIO_WriteFile(f, buf, n + W * H);
+            FIO_CloseFile(f);
+        }
+        free(buf);
+    }
+    return 1;
 }
 
 int bringup_menu_key_dump(void)
@@ -2633,48 +2765,41 @@ int bringup_menu_key_dump(void)
  * (handle_ml_menu_keys(), case BGMT_MENU -> give_semaphore): the key that would
  * otherwise open Canon's menu becomes "leave ML's menu", so the two screens
  * never open at once. */
-/* Step 102: the D-pad codes are press/release pairs, and step 100 had them
- * wrong.
+/* Step 107: the real codes, read off the card instead of guessed.
  *
- * Step 100 read the trace as "the stick reports quadrants" and folded
- * 0x37 / 0x38 / 0x3b / 0x3c onto a vertical component.  The tester's own
- * description of the result rules that out in one line:
+ * KEYS.TXT from the 20:13 run - the counts were unreadable (`%u` is not
+ * implemented in ML's formatter) but the codes themselves came through:
  *
- *     按下是一次向上，按上是两次向上
+ *     0x37  0x38  0x39  0x3b  0x3c  0x3f  0x40
  *
- * "down moves up once, up moves up twice."  Only one assignment explains both
- * halves at the same time:
+ * Four adjacent pairs, and in every pair the odd member is the release - the
+ * same numbering SET proves (0x04 press, 0x05 release):
  *
- *     0x36 = UP   press,  0x37 = UP   release   -> both matched, 2 moves
- *     0x38 = DOWN press,  0x39 = DOWN release   -> one matched,  1 move
+ *     0x37 / 0x38   up     release / press
+ *     0x39 / 0x3a   down   release / press
+ *     0x3b / 0x3c   left   release / press
+ *     0x3f / 0x40   right  release / press
  *
- * and both landed in step 100's "up" set, which is why down went up.  So the
- * numbering is the same one SET already proves - 0x04 press, 0x05 release
- * (see the `SET release` line above) - and it extends across the navigator:
+ * The tester's own report pins two of them: "这个按钮按下去是0x40" (right is
+ * 0x40), and left already worked on 0x3c.  That leaves up/down as the two
+ * remaining pairs in body order.
  *
- *     0x36 / 0x37   UP    press / release
- *     0x38 / 0x39   DOWN  press / release
- *     0x3a / 0x3b   RIGHT press / release
- *     0x3c / 0x3d   LEFT  press / release
+ * It also explains both halves of "我按右和下是没反应的": 0x40 was not mapped
+ * at all, and 0x3a was mapped as "next page", so pressing down changed tab
+ * instead of moving the row.
  *
- * That also explains "左右切换tab很难必须按住遥感乱摇才行": 0x39 was bound as
- * RIGHT, so DOWN's release moved the tab, while LEFT (0x3c) was bound as a
- * vertical move and never changed page at all.
- *
- * Two rules follow.
- *
- *   1. Only the even code acts.  The odd code is the release of the same
- *      button and must be swallowed, or every press counts twice.
- *   2. The horizontal codes are 0x3a / 0x3c, not 0x39 / 0x3a.  Both are even
- *      presses, so neither can be a release of the other.
+ * Step 100 read these as joystick quadrants and step 102 read them as
+ * 0x36..0x3d; both were wrong for the same reason - they assumed the codes
+ * were contiguous cardinals.  They are four buttons with two codes each.
  *
  * Returns -1 for up, +1 for down, 0 for anything else. */
 static int mp_key_vertical(unsigned int key)
 {
     switch (key)
     {
-        case 0x36: return -1;   /* UP   press */
-        case 0x38: return 1;    /* DOWN press */
+        case 0x38: return -1;   /* up    press */
+        case 0x36: return -1;   /* up    - kept as an alias, costs nothing */
+        case 0x3a: return 1;    /* down  press */
     }
     return 0;
 }
@@ -2686,10 +2811,11 @@ static int mp_key_is_release(unsigned int key)
 {
     switch (key)
     {
-        case 0x37:              /* UP    release */
-        case 0x39:              /* DOWN  release */
-        case 0x3b:              /* RIGHT release */
-        case 0x3d:              /* LEFT  release */
+        case 0x37:              /* up    release */
+        case 0x39:              /* down  release */
+        case 0x3b:              /* left  release */
+        case 0x3f:              /* right release */
+        case 0x3d:              /* old guess, still harmless to swallow */
             return 1;
     }
     return 0;
@@ -2715,6 +2841,17 @@ int bringup_menu_demo_key(unsigned int key)
          * both halves, so one physical press moved the selection two rows.
          * That is the "按上是两次向上" half of the report. */
         if (mp_key_is_release(key)) return 1;
+
+        /* Step 106: SET on the 诊断 page asks the parked task for a screenshot.
+         * Two PGM files, ML/OVL.PGM and ML/LUMA.PGM - see bringup_dump_overlay()
+         * for why the stock take_screenshot() cannot run on this body. */
+        if (mp_tab == 1 && key == 0x04)
+        {
+            extern volatile int mp_dump_request;
+            mp_dump_request = 1;
+            mp_draw();
+            return 1;
+        }
 
         /* The menu is up: ML owns the keyboard.
          * MENU leaves (official ML closes on MENU), Q leaves because that is
@@ -2790,14 +2927,13 @@ int bringup_menu_demo_key(unsigned int key)
             }
         }
 
-        /* Step 93: LEFT/RIGHT walk the tab strip.  Step 102 corrects which
-         * codes those are: 0x3a is RIGHT and 0x3c is LEFT, both even presses.
-         * Step 93 bound 0x39 as RIGHT, but 0x39 is DOWN's release - so
-         * releasing down changed page, pressing left moved the selection, and
-         * the tester had to wiggle the stick to change tab at all. */
-        if (key == 0x3a || key == 0x3c)             /* RIGHT / LEFT: page */
+        /* Step 107: LEFT/RIGHT walk the tab strip.  0x3c is left and 0x40 is
+         * right - the two presses that KEYS.TXT and the tester's report agree
+         * on.  Step 93 bound 0x39 as RIGHT, but 0x39 is DOWN's release, so
+         * releasing down changed page. */
+        if (key == 0x40 || key == 0x3c)             /* RIGHT / LEFT: page */
         {
-            mp_tab = (mp_tab + (key == 0x3a ? 1 : MP_TABS - 1)) % MP_TABS;
+            mp_tab = (mp_tab + (key == 0x40 ? 1 : MP_TABS - 1)) % MP_TABS;
             if (mp_sel >= mp_row_count[mp_tab]) mp_sel = mp_row_count[mp_tab] - 1;
             if (mp_sel < 0) mp_sel = 0;
             /* Step 97: the 功能 page has thirteen rows behind a five-row

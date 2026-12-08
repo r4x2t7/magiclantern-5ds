@@ -989,6 +989,17 @@ static void ovl_dump(void)
         extern int bringup_keys_dump(void);
         bringup_keys_dump();
     }
+
+    /* Step 106: the screenshot request, same task and same reason. */
+    {
+        extern volatile int mp_dump_request;
+        extern int bringup_dump_overlay(void);
+        if (mp_dump_request)
+        {
+            mp_dump_request = 0;
+            bringup_dump_overlay();
+        }
+    }
 }
 #endif
 

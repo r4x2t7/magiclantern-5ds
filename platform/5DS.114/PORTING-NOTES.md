@@ -4815,3 +4815,96 @@ Deployed to `H:/autoexec.bin` and `H:/autoexec.step105.bin`.
    `OVL.TXT` - `hist_total` (should be 86400 in LV), `hist_peak` (the modal bin,
    0..127) and `hist_bin127` (the clipped count).  A photo of the rear screen
    next to those three numbers says whether the reader or the drawing is wrong.
+
+---
+
+## 11.35 step 107 (2026-12-08) - the codes were on the card all along, and a screenshot that fits in 452 KB
+
+### 11.35.1 KEYS.TXT: counts broken, codes good
+
+```
+total = u
+0x37 = u
+0x61 = u
+...
+```
+
+`%u` is not implemented in ML's own formatter (`-fno-builtin-printf`), so every
+count came out as the literal letter.  The codes survived:
+
+```
+0x37  0x38  0x39  0x3b  0x3c  0x3f  0x40   (+ 0x5c 0x5d 0x5f 0x61 0x62 0x0d)
+```
+
+Four adjacent pairs in the navigator range, odd = release, even = press - the
+numbering SET already proves (`0x04` / `0x05`):
+
+| direction | press | release |
+|---|---|---|
+| up | `0x38` | `0x37` |
+| down | `0x3a` | `0x39` |
+| left | `0x3c` | `0x3b` |
+| right | `0x40` | `0x3f` |
+
+Two of those are pinned by the tester: "这个按钮按下去是0x40" (right is `0x40`)
+and left already worked on `0x3c`.  Up/down are the remaining two pairs in body
+order - the one thing in this table that could still be swapped, and it is a
+two-constant flip if it is.
+
+This also explains both halves of "我按右和下是没反应的": `0x40` was not bound
+at all, and `0x3a` was bound as "next page", so pressing down changed tab
+instead of moving the row.  Steps 100 and 102 both assumed the codes were
+contiguous cardinals; they are four buttons with two codes each.
+
+`bringup_keys_dump()` now prints with its own `mp_put_dec()` / `mp_put_hex2()`,
+so the next `KEYS.TXT` has real counts.
+
+### 11.35.2 `zebra_words = 0` was my counter, not the zebra
+
+The 20:13 dump reads:
+
+```
+zebra_hi = 175   zebra_max = 250   zebra_min = 2
+zg_ran   = 36716 / 37080          zebra_words = 0
+```
+
+36716 pixels went through the luma test, the frame's brightest luma is 250, the
+threshold is 175 - so pixels *must* have been painted.  They were; the counter
+lied.  `ovl_zebra_words` was stored on **every** call to `draw_zebras()`, and
+`zd` is false on four passes out of five (`Z` is the "redraw zebras" flag), so a
+skipped pass zeroed the number right after a painting one.  It is now stored
+only when `zd` is true, next to `lvmax`/`lvmin`, which were already guarded -
+that asymmetry is why the dump looked self-contradictory.
+
+So the zebra has probably been painting since step 102, and the red dots in the
+19:53 and 20:05 reports may be zebra and peaking together.
+
+### 11.35.3 A screenshot that fits: two 360x240 PGMs
+
+`take_screenshot()` allocates `720*480*3` = 1 MB and this body reports 452 KB
+free, so it fails at the first `malloc`.  What is needed is not a pretty picture
+but the pixels, so `bringup_dump_overlay()` writes two decimated PGM files
+instead - 86 KB each, one allocation, one write:
+
+* `ML/OVL.PGM` - the indexed overlay layer, i.e. what zebra and peaking painted
+* `ML/LUMA.PGM` - the luma byte the zebra compares, sampled exactly the way the
+  zebra samples it (`BM2LV_R(y) + BM2LV_X(x)*2 + 1`)
+
+**Trigger: SET on the 诊断 page.**  The request is a flag; the parked task does
+the card I/O, the same rule every other dump in this port follows.
+
+### 11.35.4 Build and deployment
+
+```
+build/autoexec.bin  md5 9c9335b7a1882c0182a6125c593aee5a
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step107.bin`.
+
+### 11.35.5 What to check
+
+1. `s107`.  上/下 move the row, 左/右 change page, one step per press.
+2. Point at something bright, open 诊断, press **SET** - the card gets
+   `ML/OVL.PGM` and `ML/LUMA.PGM`.  Those two decide the zebra and the
+   histogram question without another round of photographs.
