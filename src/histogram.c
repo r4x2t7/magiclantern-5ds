@@ -266,12 +266,15 @@ void hist_draw_image(
             if (histogram.is_rgb)
                 *col = hist_rgb_color(y, sizeR, sizeG, sizeB);
             else
-                *col = y > size ? COLOR_BG :
-#if defined(FEATURE_FALSE_COLOR)
-                                             falsecolor_fordraw(((i << 8) / HIST_WIDTH) & 0xFF);
-#else
-                                             COLOR_WHITE;
-#endif /* defined(FEATURE_FALSE_COLOR) */
+                /* Step 104: a plain luma histogram in white.
+                 *
+                 * This used to be drawn through falsecolor_fordraw(), which
+                 * paints each column with the false-colour ramp - so the rear
+                 * screen showed a rainbow that says nothing about the shape of
+                 * the distribution, and on the 19:41 card it looked identical
+                 * on a white frame and a black one.  White on the dark plate
+                 * is what a histogram is supposed to look like. */
+                *col = y > size ? COLOR_BG : COLOR_WHITE;
         }
 
 #if defined(FEATURE_HISTOGRAM)

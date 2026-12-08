@@ -1433,13 +1433,23 @@ uint32_t lvp_frame_ptr(void)
 
 static void lvp_step(void)
 {
-    /* Only in LiveView: outside it DispVCtrl still names a buffer, but it is
-     * the playback image and measuring it would only produce a stale score. */
-    if (!lv) return;
-
-    /* Every fourth tick - about 200 ms - is plenty; the fields only change when
-     * Canon switches output or flips the double buffer, and the score is a
-     * 50 KB read that has no business running thirty times a second. */
+    /* Step 104: no longer gated on `lv`.
+     *
+     * `lv` is ML's own LiveView flag, and on this body it reads 0 while
+     * LiveView is plainly up - OVL.TXT has said `lv = 0`, `lv_disp_mode = 0`,
+     * `gui_state = 0` on every dump.  That one line meant this probe ran once,
+     * during whatever moment `lv` happened to be 1, published a pointer, and
+     * then never ran again.  `lvp_ptr` stayed frozen on one half of DIGIC 6's
+     * double-buffered LV pair while Canon moved on.
+     *
+     * The proof is the pair of photographs from 19:41: a pure white frame and
+     * a pure black frame, both reading 65% on the spotmeter and drawing the
+     * same histogram - IMG_20261208_194116 and IMG_20261208_194108.  Nothing
+     * that reads the live frame can produce that.
+     *
+     * DispVCtrl only names a frame when one exists, and lvp_plausible() still
+     * rejects a pointer outside DRAM, so dropping the flag is safe: outside
+     * LiveView the probe simply re-measures the playback buffer. */
     static int tick;
     if ((tick++ & 3) != 0) return;
 
@@ -1467,9 +1477,15 @@ static void lvp_step(void)
     {
         lvp_last = lvp_ptr;
         lvp_flips++;
+        /* Step 104: follow the flip.  This used to be reachable only on the
+         * first measurement, so vram_lv.vram kept naming a buffer Canon had
+         * already left.  get_yuv422_vram() re-reads lvp_frame_ptr() on every
+         * call, so the refresh here is belt and braces - but it is also what
+         * keeps a caller that cached &vram_lv from going stale. */
+        if (lvp_state == 1) lvp_apply_vram();
     }
 
-    if (lvp_state == 1 && lvp_pitch) return;   /* already measured */
+    if (lvp_state == 1 && lvp_pitch) return;   /* geometry already measured */
 
     lvp_addr = 0xA4BC + 0x78;
     ml_hook_hit(HK_LV);
@@ -2466,6 +2482,19 @@ static volatile int pkb_n;      /* how many entries are valid (<= PKB_MAX) */
 static volatile int pkb_pos;    /* next slot to write */
 static volatile unsigned int pkb_total;
 
+/* Step 104: every distinct code, with a count.
+ *
+ * The rolling display turned out to be unreadable on the body - "按键码一直在
+ * 滚动" - because either the navigator auto-repeats or something is injecting
+ * events, and either way the window never settles long enough to read.  A
+ * table of distinct codes with counts answers the same question offline and
+ * also shows the injection, if there is one: a code sitting at 900 counts
+ * while the tester pressed nothing is a stream, not a button. */
+#define PKB_UNIQ 16
+static volatile unsigned int pkb_uniq_code[PKB_UNIQ];
+static volatile unsigned int pkb_uniq_count[PKB_UNIQ];
+static volatile int pkb_uniq_n;
+
 /* Step 103: the ring is rolling now.
  *
  * Step 64 kept the FIRST 24 codes after boot, which is useless for the
@@ -2483,6 +2512,43 @@ void bringup_menu_key_note(unsigned int key)
     pkb_pos = (pkb_pos + 1) % PKB_MAX;
     if (pkb_n < PKB_MAX) pkb_n++;
     pkb_total++;
+
+    for (int i = 0; i < pkb_uniq_n; i++)
+    {
+        if (pkb_uniq_code[i] == key) { pkb_uniq_count[i]++; return; }
+    }
+    if (pkb_uniq_n < PKB_UNIQ)
+    {
+        pkb_uniq_code[pkb_uniq_n] = key;
+        pkb_uniq_count[pkb_uniq_n] = 1;
+        pkb_uniq_n++;
+    }
+}
+
+/* Written from the parked task, never from the GUI hook.  Skips the card write
+ * when nothing new arrived, so the park tick does not hammer the SD card. */
+int bringup_keys_dump(void)
+{
+    static unsigned int last_total;
+    if (pkb_total == last_total) return 0;
+    last_total = pkb_total;
+
+    char buf[512];
+    int len = 0;
+    len += snprintf(buf + len, sizeof(buf) - len, "total = %u\ndistinct = %d\n",
+                    (unsigned) pkb_total, pkb_uniq_n);
+    for (int i = 0; i < pkb_uniq_n && len < (int)sizeof(buf) - 32; i++)
+    {
+        len += snprintf(buf + len, sizeof(buf) - len, "0x%02x = %u\n",
+                        pkb_uniq_code[i], (unsigned) pkb_uniq_count[i]);
+    }
+    for (int i = 0; i < 4; i++)
+        if (FIO_RemoveFile("KEYS.TXT") != 0) break;
+    FILE *f = FIO_CreateFile("KEYS.TXT");
+    if (!f) return 0;
+    FIO_WriteFile(f, buf, len);
+    FIO_CloseFile(f);
+    return 1;
 }
 
 /* The last `n` codes, oldest first, as "0x36 0x37 ...".  Safe to call from the

@@ -982,6 +982,13 @@ static void ovl_dump(void)
         FIO_WriteFile(f, buf, len);
         FIO_CloseFile(f);
     }
+
+    /* Step 104: the key table, next to the overlay gates.  Same parked task,
+     * same rule - the GUI hook only records into RAM. */
+    {
+        extern int bringup_keys_dump(void);
+        bringup_keys_dump();
+    }
 }
 #endif
 

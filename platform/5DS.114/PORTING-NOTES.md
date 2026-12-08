@@ -4666,3 +4666,80 @@ Deployed to `H:/autoexec.bin` and `H:/autoexec.step103.bin`.
 3. 自省页 `lv` 那一对数字：对着亮窗和对着暗处各读一次，看它变不变。
    变了 → 读的是实时画面；一直不变 → 读的是冻结帧。
 4. 斑马纹是否出现在亮部。
+
+---
+
+## 11.33 step 104 (2026-12-08) - one frozen pointer, and it explains everything
+
+Two photographs, 19:41:08 and 19:41:16, a pure black frame and a pure white one.
+The spotmeter reads **65% in both**, and the histogram is **the same shape in
+both**.  Nothing that reads the live frame can do that, so the search was no
+longer "which algorithm is wrong" but "what is it reading".
+
+### 11.33.1 `if (!lv) return;` in `lvp_step()`
+
+`lvp_step()` is the only code that publishes the real LV frame pointer.  It read
+DispVCtrl (+0x78) every 200 ms and stored it in `lvp_ptr`; `vram.c`'s
+`get_yuv422_vram()` then hands that pointer to the histogram, the spotmeter, the
+zebra and the peaking.
+
+Its first line was
+
+```c
+if (!lv) return;
+```
+
+and `lv` is ML's own LiveView flag, which on this body reads **0 while LiveView
+is plainly up** - OVL.TXT has carried `lv = 0`, `lv_disp_mode = 0`,
+`gui_state = 0` on every dump since step 70.  So the probe ran during whatever
+moment `lv` happened to be 1, published one pointer, and never ran again.
+
+DIGIC 6's LiveView is **double-buffered**.  `lvp_ptr` therefore stayed frozen on
+one half of the pair while Canon moved to the other, and every consumer of
+`get_yuv422_vram()` read a buffer that stopped being written - a still frame
+from a few hundred milliseconds after boot.  White frame, black frame, same
+numbers.  That is the whole mystery, and it was one line.
+
+Step 104 removes the flag.  `lvp_plausible()` still rejects a pointer outside
+DRAM, and DispVCtrl only names a frame when one exists, so the probe is safe to
+run whenever the display is on.  The flip detector now also calls
+`lvp_apply_vram()` so `vram_lv` follows the buffer instead of latching.
+
+### 11.33.2 The histogram was also drawn in false colour
+
+`hist_draw_image()` painted a luma histogram through `falsecolor_fordraw()`,
+i.e. each column in a different false-colour hue.  On the rear screen that reads
+as a rainbow with no shape at all - which is part of why "直方图不对" has been
+hard to argue about.  A luma histogram is now white on the dark plate.
+
+### 11.33.3 Keys: the display was unreadable, so the answer goes in a file
+
+"按键码一直在滚动" - the rolling window never settled long enough to read, which
+means either the navigator auto-repeats or something is injecting events.  Both
+are visible in a count table but not in a scrolling line.
+
+`bringup_menu_key_note()` now keeps a table of **16 distinct codes with counts**,
+and the parked task writes it to `KEYS.TXT` next to `OVL.TXT` (only when a new
+code arrives, so the card is not hammered).  A code sitting at several hundred
+counts with no button pressed is an injected stream; four codes at one count
+each are the four directions.  Either answer fixes the mapping.
+
+### 11.33.4 Build and deployment
+
+```
+build/autoexec.bin  380352 bytes   md5 4990de940003f747fb63d1fe68c36e11
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step104.bin`.
+
+### 11.33.5 What to check
+
+1. `s104`.
+2. **Cover the lens, then point at a window.**  The spotmeter percentage must
+   change, and the histogram must move and change shape.  If it still reads 65%
+   on both, the pointer is still wrong and `OVL.TXT`'s `lv_frame_disp` will say
+   whether it is moving at all.
+3. 峰值对焦 should now mark real edges on a real frame (and the percentile
+   threshold from step 103 keeps it sparse).
+4. Pull the card: `KEYS.TXT` next to `OVL.TXT`.  Report its four or five lines.
