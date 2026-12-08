@@ -2626,8 +2626,19 @@ static void mp_close(void)
     /* Step 56: this is the half that was missing.  restore() puts Canon's
      * pixels back, but our menu glyphs are still sitting in the indexed buffer
      * and refresh_yuv_from_rgb() converts that buffer on every call - so the
-     * text returned immediately after every close. */
-    bmp_fill(COLOR_TRANSPARENT_BLACK, mp_bx(), mp_by(), mp_w, mp_h);
+     * text returned immediately after every close.
+     *
+     * Step 115: clear the whole layer, not just the panel rectangle.
+     *
+     * The 22:49 OVL.PGM has a full-width, opaque, WHITE band across the top 34
+     * BMP rows with black and yellow glyphs inside it - leftovers from a menu
+     * session that the panel-rectangle clear never reached, because the header
+     * and the two probe lines are drawn above and outside mp_by()/mp_h.  An
+     * 8-bit palette overlay has no alpha for "mostly gone": index 1 is opaque
+     * white, so the band is composited over the live picture.  One full-layer
+     * fill per close is 345600 bytes and happens once, which is cheap next to
+     * what it was costing to look at. */
+    bmp_fill(COLOR_TRANSPARENT_BLACK, 0, 0, 720, 480);
 
     mp_restore_ok = mp_restore();
     boot_log_hex("P7 restored ", mp_restore_ok);

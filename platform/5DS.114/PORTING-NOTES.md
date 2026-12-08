@@ -5412,3 +5412,117 @@ verified at the same md5.  `OVL.TXT` grows from 86 to 88 fields.
 
 `LVA` vs `LVB` decides the layout question permanently; `lvp_live_a/b` decides
 which pointer the firmware is now using and whether the test fired.
+
+---
+
+## 11.42 step 115 (2026-12-08) - both overlays were marking isolated noise, and the layer had a stale white bar
+
+### 11.42.1 First, what is now settled
+
+The 22:49 dump:
+
+```
+lv_frame_raw  = 0x7F42A000     lv_frame_disp = 0x7F42A000
+vram_lv_ptr   = 0x7F42A000     lcd_422_ptr   = 0x7F42A000
+fastrefresh   = 0x7F42A000
+bm2lv         2048 / 2048, +240, +60      lv 1920x1080, pitch 3840
+lvp_live_a = 2   lvp_live_b = 2
+```
+
+All five sources agree, the geometry is the centred 1440x960 window in a
+1920x1080 frame - the arithmetic is right - and `LUMA.PGM` and `LUMA2.PGM` differ
+by 40030 of 86400 bytes, so the frame is live.  The pointer and transform
+question is closed; three builds of arguing about it were chasing the wrong
+thing.
+
+The histogram and the spotmeter also agree with each other, independently:
+`hist_peak` is bin 85 of 128 (luma ~170) and the spotmeter reads 67% (~171).
+`hist_bin127` is 1094 of 86400 (1.3%).
+
+### 11.42.2 What the overlay actually contains
+
+`ML/OVL.PGM` rendered with the palette expanded:
+
+* 11969 px `COLOR_WHITE` - the calibration grid;
+* 1298 px `COLOR_RED` - the red centre cross (600) **plus ~700 marks**;
+* 1313 px `COLOR_BLACK` and 172 px `COLOR_YELLOW` - **a full-width, opaque band
+  across the top 34 BMP rows**.
+
+Those ~700 marks are distributed **uniformly over the entire frame** - not over
+a clipped region, not along edges.  A uniform field of isolated points is what a
+per-sample threshold does to a noisy picture, and it is exactly what the tester
+sees and calls "又不对了".
+
+### 11.42.3 Zebra: one sample per 4x2 block, and one sample is noise
+
+`draw_zebras()` walks the frame in 4-pixel by 2-row steps and decides on a
+**single** luma byte (`p0 = (*lvp) >> 8 & 0xFF`).  At `zebra_hi = 225` any grain
+spike in the top 10% of the range paints a 4x2 block, so the marks scatter.
+
+A blown highlight is never one pixel wide.  The fix costs nothing, because the
+other Y sample is the other half of the 32-bit word already loaded:
+
+```c
+int p1 = (*lvp) >> 24 & 0xFF;
+if (p0 > zlh && p1 > zlh) { paint }
+```
+
+Two adjacent samples over the threshold means a real region.  The trade-off is
+honest and worth stating: if nothing in the frame is two pixels wide above the
+threshold, nothing is clipped, and the zebra correctly draws nothing.  上限 on
+the 功能 page is the knob.
+
+### 11.42.4 Peaking: a global percentile cannot tell an edge from grain
+
+`peak_thr` settled at 576 with 92 samples over it.  The selector asks "what is
+the strongest 0.2% of gradient in this frame", which is a statement about the
+frame's *statistics*, not about the picture - so on a smooth bright monitor the
+answer is grain, and the marks land everywhere.
+
+Two constraints, both structural rather than tuning:
+
+* **support**: an edge continues into the next sample, a noise spike does not.
+  The next sample across must carry at least half the threshold.  The test runs
+  only on the ~0.2% of samples that already passed, so it is nearly free;
+* **a floor tied to the noise**: the median gradient is the noise floor itself,
+  so the threshold is never allowed below **3x the median**.  `emax/3` (step
+  110) was not enough, because on this frame the strongest gradient *is* grain.
+
+`focus.peaking.thr` default 2 -> 12 per mille, because the support filter
+removes most of what the percentile selects and the target is now "this much
+*edge*", not "this many samples".
+
+### 11.42.5 The white bar was a menu that never finished leaving
+
+`mp_close()` cleared only the panel rectangle (`mp_bx()`, `mp_by()`, `mp_w`,
+`mp_h`).  The header and the two probe lines are drawn *above and outside* that
+rectangle, and an 8-bit palette overlay has no alpha: index 1 is opaque white.
+So every menu session left an opaque band over the top of the live picture, and
+because `refresh_yuv_from_rgb()` skips only index 3, the band was composited
+over the image.
+
+One full-layer fill per close (345600 bytes, once) instead of one rectangle.
+
+### 11.42.6 Build and deployment
+
+```
+build/autoexec.bin  385248 bytes   md5 1358b4d703f40af8d66f8bbec070fcb0
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step115.bin`, three copies at the
+same md5, version string `s115` present twice in the binary.
+
+### 11.42.7 What to check
+
+1. No white bar across the top of the live picture.
+2. No uniform field of dots.  If nothing is blown, **no zebra is the correct
+   answer** - point at a window and one should appear as a hatch.
+3. Peaking should be short dashes along real edges, not dots in smooth areas.
+4. `OVL.TXT`: `peak_thr` should rise well above 576 once the median floor binds,
+   and `peak_nover` should fall far below 92.
+
+### 11.42.8 Still open
+
+The flicker is narrowed, not fixed - 5DS has no dedicated compositor layer, so
+Canon still paints into the same surface.  That is the next structural item.

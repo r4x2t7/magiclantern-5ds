@@ -500,7 +500,7 @@ int nondigic_zoom_overlay_enabled()
 static CONFIG_INT( "focus.peaking", focus_peaking, 1);
 //~ static CONFIG_INT( "focus.peaking.method", focus_peaking_method, 1);
 static CONFIG_INT( "focus.peaking.filter.edges", focus_peaking_filter_edges, 0); // prefer texture details rather than strong edges
-static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 2); // per mille: 2 = 0.2% of the frame
+static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 12); // per mille: 12 = 1.2% before the support filter
 static CONFIG_INT( "focus.peaking.color", focus_peaking_color, 7); // R,G,B,C,M,Y,cc1,cc2
 CONFIG_INT( "focus.peaking.grayscale", focus_peaking_grayscale, 0); // R,G,B,C,M,Y,cc1,cc2
 
@@ -1792,9 +1792,28 @@ static void draw_zebras( int Z )
                 else // luma
                 {
                     int p0 = (*lvp) >> 8 & 0xFF;
+
+                    /* Step 115: a highlight is at least two pixels wide.
+                     *
+                     * The 22:39 overlay dump has 611 zebra marks scattered
+                     * evenly over the whole frame - a uniform field of dots,
+                     * not a hatch over a clipped region - and the tester reads
+                     * that as "又不对了".  A single sample above the threshold
+                     * is noise: sensor grain at the top of the range, not a
+                     * blown highlight.  A real clipped area is always several
+                     * pixels across, so require the neighbouring Y sample in
+                     * the same 32-bit word to be over the threshold too.
+                     *
+                     * This costs nothing - p1 is the other half of the word we
+                     * already loaded - and it is the difference between a
+                     * warning and a snowstorm.  The trade-off is honest: if
+                     * nothing in the frame is two pixels wide above the
+                     * threshold, nothing is clipped, and the zebra correctly
+                     * draws nothing.  上限 on the 功能 page is the knob. */
+                    int p1 = (*lvp) >> 24 & 0xFF;
                     if (p0 > lvmax) lvmax = p0;
                     if (p0 < lvmin) lvmin = p0;
-                    if (unlikely(p0 > zlh))
+                    if (unlikely(p0 > zlh && p1 > zlh))
                     {
                         BP = MP = color_over;
                         BN = MN = color_over_2;
@@ -2326,6 +2345,32 @@ draw_zebra_and_focus( int Z, int F )
                     if (unlikely(e >= thr))
                     {
                         n_over++;
+
+                        /* Step 115: an edge is a line, a noise spike is a point.
+                         *
+                         * The 22:39 overlay is a uniform field of isolated red
+                         * dots, which is what a percentile threshold does to a
+                         * noisy frame: "the strongest 0.2% of gradient" is a
+                         * statement about the frame's statistics, not about the
+                         * picture, so on a smooth subject it selects grain.
+                         *
+                         * A real edge continues into the neighbouring sample;
+                         * grain does not.  So require the next sample across to
+                         * carry at least half the threshold before painting.
+                         * The test runs only on the ~0.2% of samples that
+                         * already passed, so it costs almost nothing, and the
+                         * percentile selector sees the filtered count and
+                         * settles lower by itself - which is the behaviour we
+                         * want: the same amount of *edge*, not the same amount
+                         * of noise. */
+                        int supported = 1;
+                        if (x + 2 < xEnd)
+                        {
+                            int e2 = peak_d2xy((uint8_t *)(row + bm_lv_x_cache[x + 2 - BMP_W_MINUS]));
+                            if (e2 < (thr >> 1)) supported = 0;
+                        }
+                        if (!supported) continue;
+
                         if (unlikely(dirty_pixels_num >= MAX_DIRTY_PIXELS)) break; // threshold too low, abort
                         /* Step 105: a hard ceiling on the drawn pixels.
                          *
@@ -2410,6 +2455,26 @@ draw_zebra_and_focus( int Z, int F )
             int emax_est = btop * 16 + 15;
             int floor_thr = emax_est / 3;
             if (next_thr < floor_thr) next_thr = floor_thr;
+
+            /* Step 115: a second floor, tied to the noise instead of to the
+             * maximum.
+             *
+             * emax/3 still lets the threshold collapse when the strongest
+             * gradient in the frame *is* grain - on the 22:39 frame the
+             * brightest "edge" was noise on a smooth monitor.  The median
+             * gradient is the noise floor itself, so "at least three times the
+             * median" means "structure the lens actually resolved", and it does
+             * not care about gain, exposure or scene content. */
+            {
+                int acc2 = 0, bmed = 0;
+                for (int b2 = 0; b2 < 64; b2++)
+                {
+                    acc2 += ehist[b2];
+                    if (acc2 >= e_measured / 2) { bmed = b2; break; }
+                }
+                int noise_floor = (bmed * 16 + 8) * 3;
+                if (next_thr < noise_floor) next_thr = noise_floor;
+            }
 
             if (next_thr < 24) next_thr = 24;
             thr = next_thr;
