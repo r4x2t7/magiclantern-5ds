@@ -234,6 +234,7 @@ extern void boot_log_hex(const char *label, unsigned int v);
 extern void bringup_set_gdraw(int v);
 extern void bringup_toggle_zebra(void);
 extern int bringup_get_gdraw(void);
+extern uint32_t bringup_gdraw_inputs(void);
 extern int bringup_get_zebra(void);
 
 /* Step 92: the other three draw switches the menu offers.
@@ -2278,9 +2279,9 @@ static void mp_draw(void)
              * the screen stays clean means the pixels went to a buffer nobody
              * composites - and buf names which buffer that was. */
             bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 36,
-                       "zwords %u  zbuf %x  zd %u",
+                       "zwords %u  zbuf %x  zd %u  gdin %x",
                        (unsigned) ovl_zebra_words, (unsigned) ovl_zebra_buf,
-                       (unsigned) ovl_zd_ok);
+                       (unsigned) ovl_zd_ok, bringup_gdraw_inputs());
         }
         else
         {

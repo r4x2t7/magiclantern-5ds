@@ -5529,6 +5529,42 @@ void bringup_toggle_zebra(void)
 int bringup_get_gdraw(void) { return global_draw; }
 int bringup_get_zebra(void) { return zebra_draw; }
 
+/* Step 99: get_global_draw() ANDs eight conditions, and when it returns 0
+ * nothing in this file draws - zebra, focus peaking, the false-colour frame,
+ * all of it, silently.  The 自省 page used to show `gdraw`, which is the *menu
+ * setting* (global_draw), not the verdict; a setting of 1 next to a dead
+ * overlay therefore said nothing at all.
+ *
+ * This returns the verdict's inputs as a bitmask: a set bit means that
+ * condition is satisfied, so the first clear bit names the shut gate.
+ *
+ *   0x01 ml_started            0x10 bmp_is_on()
+ *   0x02 global_draw setting   0x20 DISPLAY_IS_ON
+ *   0x04 lv_disp_mode == 0     0x40 !LV_PAUSED
+ *   0x08 !idle_globaldraw_...  0x80 job_state_ready_to_take_pic()
+ *
+ * 0xFF with a dead overlay would mean get_global_draw() is not compiled in
+ * (FEATURE_GLOBAL_DRAW off), which is the only way past this function.
+ *
+ * Read-only, and every term is one get_global_draw() already evaluates on
+ * every hiprio pass, so asking for them here adds no new contact with Canon.
+ * 0x04 is the one upstream's own warning text points at: "Press INFO (outside
+ * ML menu) to turn Canon displays off." */
+uint32_t bringup_gdraw_inputs(void)
+{
+    extern int ml_started;
+    uint32_t m = 0;
+    if (ml_started)                    m |= 0x01;
+    if (global_draw)                   m |= 0x02;
+    if (lv_disp_mode == 0)             m |= 0x04;
+    if (!idle_globaldraw_disable)      m |= 0x08;
+    if (bmp_is_on())                   m |= 0x10;
+    if (DISPLAY_IS_ON)                 m |= 0x20;
+    if (!LV_PAUSED)                    m |= 0x40;
+    if (job_state_ready_to_take_pic()) m |= 0x80;
+    return m;
+}
+
 /* Step 92: the ML 5DS menu gets real photographic switches.
  *
  * focus_peaking is `static CONFIG_INT` in this file, so the menu in bmp.c
