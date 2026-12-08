@@ -3786,3 +3786,196 @@ CJK font       152 glyphs / 13376 B / 22x22
 7. Back on 功能, with 叠加自检 **off**: 斑马纹 / 对焦峰值 / 伪彩 as in 11.26.8.
    The self-test block and the zebra stripes go through the same buffer, so
    step 1 has already predicted the answer.
+
+## 11.28 step 99 (2026-12-08) - the SD test reads the card, and the console stops appearing
+
+### 11.28.1 What the tester said
+
+> 测速可以了但是只能测出写入，读取测不到，而且每次波动很大。我记得ML 里是
+> benmark还是啥。然后红方块出现了，我又弹出来很多别的东西，
+
+Four observations. The first two are one bug in `src/init.c`, the third is the
+same bug's second half, and the fourth is the answer step 98 was built to get.
+
+Read that carefully, because it settles a question that had been open since
+step 97: **the red block appeared.** Something this port drew reached the LCD.
+Everything from here on is a gate inside a draw function, not a broken overlay
+pipeline.
+
+### 11.28.2 The read returned zero because `FIO_ReadFile()` was told to
+
+`src/fio-ml.c:632`:
+
+```c
+int FIO_ReadFile( FILE* stream, void* ptr, size_t count )
+{
+    if (ptr == CACHEABLE(ptr))          /* i.e. the caller passed cached RAM */
+    {
+        if (!streq(get_current_task_name(), "run_test"))
+            printf("fixme: please use fio_malloc (in %s)\n", ...);
+        ASSERT(count <= 8192);          /* <-- step 97 read 64 KB at a time */
+        void * ubuf = fio_malloc(count);
+        if (!ubuf) { ASSERT(0); return 0; }     /* <-- and this is what ran */
+        ...
+    }
+    return _FIO_ReadFile(stream, ptr, count);
+}
+```
+
+Two things had to be true for step 97 to read nothing, and both were:
+
+1. the buffer was cacheable, so the assert branch was taken at all;
+2. `fio_malloc()` returned NULL, so the branch returned 0 rather than reading
+   through a bounce buffer.
+
+Point 2 was already documented on this port.  §3.2 and the step-78 UHS probe
+both recorded that `fio_malloc()` asks for `MEM_DMA` and every allocator here
+reports a zero-sized DMA pool, which is why upstream's own `card_bench.mo`
+cannot run on this body either.  So the read did not return a small number or
+a wrong number: it returned `0`, `sd_bench_rd_x10` stayed at its initial zero,
+and the menu printed `0.0`.  That is exactly what the tester saw.
+
+The write half is the interesting contrast.  It produced a number, and it was
+not wrong - it was just noisy.  It worked because of `src/fio-ml.c:663`:
+
+```c
+int FIO_WriteFile( FILE* stream, const void* ptr, size_t count )
+{
+    if (ptr == CACHEABLE(ptr))
+        sync_caches();                  /* <-- correct, and 256 of them */
+    return _FIO_WriteFile(stream, UNCACHEABLE(ptr), count);
+}
+```
+
+`sync_caches()` pushed the pattern out to RAM before every write, so the card
+always got real bytes.  The read had no such rescue.
+
+### 11.28.3 "很多别的东西" was the console, and it was the same bug
+
+A failed `ASSERT` on this port is not a quiet return.  The chain is:
+
+```
+ASSERT(count <= 8192)
+  -> ml_assert_handler()          src/init.c:2203
+  -> request_crash_log(2)         src/debug.c:527
+  -> crash_log_step()             src/debug.c:598
+  -> save_crash_log()             writes ASSERTnn.LOG to the card
+  -> console_show()               src/debug.c:593   <-- full-screen text console
+```
+
+`console_show()` takes the whole screen.  The read loop hit the assert on its
+first chunk, so the live view disappeared under a wall of text with a backtrace
+and `lv:` / `mode:` values, and an `ASSERTnn.LOG` appeared on the card.  That is
+the "很多别的东西".  It was not a new fault and it was not Canon: it was this
+test reporting its own bug, loudly, because that is what `ASSERT` is for.
+
+So one wrong pointer produced both complaints: no read number, and a screenful
+of console.  Fixing the pointer fixes both.
+
+### 11.28.4 The jitter was 256 full data-cache flushes
+
+`FIO_WriteFile()` calls `sync_caches()` **once per call**.  Step 97 wrote 16 MB
+in 64 KB chunks, so a single measured pass performed 256 cache flushes, and
+each flush walks the whole D-cache and pushes every dirty line to RAM - the
+518400-byte BMP mirror, the font, whatever Canon had warm.  The cost of that
+varies with how much of the cache happens to be dirty at that instant, which is
+a property of the menu redrawing itself, not of the card.  The card was being
+blamed for the GUI's cache footprint.
+
+A 1 MB chunk makes it 16 flushes instead of 256, and passing the uncached alias
+makes it zero.
+
+### 11.28.5 What `modules/bench/card_bench.c` does, and what was taken from it
+
+The tester's "我记得ML 里是 benmark还是啥" is `modules/bench/`.  Its card test
+is `card_bench.c`, and four of its habits were adopted:
+
+| upstream | here |
+|---|---|
+| `FIO_ReadFile(f, UNCACHEABLE(buf), bufsize)` (line 79) | same - the whole point |
+| writes from the literal `0x50000000` (line 30) | **not usable**: that is a DIGIC 5 RAM address. This port writes from its own buffer's uncached alias, which has the same effect on `FIO_WriteFile()`'s branch |
+| `card_benchmark_wr(16*1024*1024, 1, ...)` as a warm-up, result discarded (line 150) | half-size warm-up pass, measured, logged, thrown away |
+| several buffer sizes, each run to a 5 s time limit (lines 150-161) | one size chosen by an allocation probe, three full passes, best kept |
+
+`fio_malloc()` was deliberately **not** used for the buffer.  Upstream needs it
+because it writes from a fixed address and has to own a DMA-safe region; here
+it returns NULL (see 11.28.2), so the buffer comes from `_AllocateMemory()`,
+which is the allocator that is known to work on this body (§11.24).
+
+The warm-up matters more than it looks.  The first megabytes into a freshly
+created file pay for FAT and directory updates and, on a card that has been
+written before, for its own garbage collection.  That is a genuine slow
+outlier, and with a single sample it was dragging every reported number down by
+a different amount each time - which is what "每次波动很大" describes.
+
+### 11.28.6 Why the uncached alias is safe here, and the one trap
+
+`UNCACHEABLE(x)` on this platform is `x | 0x40000000` (`src/mem_defs.h:16`).
+That the alias is mapped and usable is not an assumption: `FIO_WriteFile()` has
+always handed `UNCACHEABLE(ptr)` to Canon for every write ML performs, including
+the boot log and `config_save()`.  If the alias were not mapped, none of those
+would ever have worked.
+
+The trap is on the fill, not the transfer.  Writing the pattern to `buf` would
+leave it dirty in the cache; the DMA engine reads RAM, sees whatever was there
+before, and writes garbage to the card at full speed - a benchmark that measures
+nothing and looks healthy.  So the pattern is written through `ub` as well, and
+one `sync_caches()` runs first so that any dirty line left by the previous owner
+of that heap block cannot be written back over it later.
+
+### 11.28.7 What the numbers should look like
+
+```
+5D3 SD slot          ~20 MB/s      legacy, and it slows the whole body down
+5DS SD slot          104 MB/s bus  UHS-I SDR104
+expected write       55 - 75 MB/s  sustained, 55-70 percent of bus
+expected read        70 - 90 MB/s
+```
+
+Below ~55 MB/s write is worth pursuing the SD clock functions listed in the
+step-78 log; at or above it the card and the protocol are the limit and
+overclocking buys little.  `SPDBENCH.TXT` computes the percentage for you.
+
+### 11.28.8 The self-test block no longer arms itself
+
+Step 98 turned it on at boot because nothing on this port had ever put a pixel
+into that buffer, and the answer had to be visible without asking the user to
+do anything.  The answer came back "yes" (§11.28.1), so from step 99 the block
+starts off and lives in the 工具 page as a switch.  That also removes one known
+source of red pixels from the live view, which makes the next report easier to
+read: anything coloured on screen from now on is 斑马纹 / 对焦峰值 / 伪彩.
+
+### 11.28.9 Build result
+
+```
+autoexec.bin   377984 B
+md5            b0062cf0a5f99f01ea5766ae488760df
+XOR            0x00000000
+build id       423b31c dev
+build tag      s99
+CJK font       152 glyphs / 13376 B / 22x22   (unchanged - no new labels)
+```
+
+New on the card: `ML/DATA/SPDBENCH.TXT`, rewritten on every run, one line per
+pass plus best/worst and the bus percentage.  `ML/DATA/SPDTEST.BIN` is removed
+at the end of the run, so it never accumulates.
+
+### 11.28.10 Verification checklist
+
+1. Power on, TRASH -> 功能 -> 测速, press INFO.  The value column shows `..`
+   while it runs (about four seconds), then `best_wr/best_rd`.
+2. **No console.**  If the screen fills with text, an `ASSERTnn.LOG` is on the
+   card - read it, it names the line.  With this change nothing in the bench
+   should assert at all.
+3. 诊断 page, bottom note band: `sd wr <best>/<worst>  rd <best>/<worst> done`.
+   Best and worst should now be within a few MB/s of each other.  A spread of
+   tens of MB/s means the jitter has another source and the numbers in
+   `SPDBENCH.TXT` will show which pass was the outlier.
+4. Read must be non-zero.  That is the whole point of this step.
+5. Open `ML/DATA/SPDBENCH.TXT` on a PC: three write passes, three read passes,
+   best/worst for each, and `write / bus` as a percentage.
+6. Sanity: write should land near 55-75 MB/s and read above it.  If write comes
+   back at ~20 MB/s the body is not negotiating UHS-I at all and the SD clock
+   work in the step-78 log becomes the next task, not a footnote.
+7. 工具 page: 叠加自检 now reads 关 at boot.  Turn it on to confirm the overlay
+   still draws; it clears itself after 30 s.
