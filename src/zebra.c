@@ -6071,6 +6071,11 @@ void bringup_overlay_gates(uint32_t *g)
         g[86] = lvp_live_score(0);
         g[87] = lvp_live_score(1);
         g[88] = ovl_zg_hi;
+        /* Step 118: the measured content height of the LV frame. */
+        {
+            extern int lvp_content_rows(void);
+            g[89] = (uint32_t) lvp_content_rows();
+        }
     }
 }
 

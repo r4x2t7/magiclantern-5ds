@@ -4,6 +4,7 @@
  */
 
 #include "dryos.h"
+#include "config.h"
 #include "property.h"
 #include "propvalues.h"
 #include "bmp.h"
@@ -543,17 +544,66 @@ void _update_vram_params()
  * so a different frame size still works.  vram_update_luts() is static here,
  * hence this helper lives in vram.c; lvp_apply_vram() calls it both from the
  * LV probe and from the end of _update_vram_params(). */
+/* Step 118: the alignment trim - see the comment inside lvp_sync_bm2lv(). */
+static CONFIG_INT( "lv.scale",  lv_scale,  1000 );
+static CONFIG_INT( "lv.dy",     lv_dy,        0 );
+static CONFIG_INT( "lv.autocal", lv_autocal,  1 );
+
 void lvp_sync_bm2lv(void)
 {
 #ifdef CONFIG_BRINGUP_LV_GEOMETRY_SYNC
     extern int lvp_geometry_ready(void);
     if (!lvp_geometry_ready()) return;
-    if (vram_lv.width < 960 || vram_lv.height < 540) return;
 
-    bm2lv.sx = 1024 * vram_lv.width  / 960;
-    bm2lv.sy = 1024 * vram_lv.height / 540;
-    bm2lv.tx = (120 * bm2lv.sx) >> 10;
-    bm2lv.ty = ( 30 * bm2lv.sy) >> 10;
+    /* Step 118: the trim.
+     *
+     * The geometry below is derived, and it is right for the model it assumes:
+     * a 960x540 surface with the visible 720x480 at +120/+30.  Whether the
+     * panel actually scans out the centre 720x480 of that surface or the whole
+     * of it is decided by Canon's display controller, and nothing on this side
+     * of the fence can read it.  The two models differ by up to 12.5%
+     * horizontally and 5.6% vertically at the frame edges - the same size as
+     * the offset the tester reports ("高出五分之一到十分之一").
+     *
+     * So the last word is a pair of numbers that can be turned without a
+     * rebuild:
+     *
+     *     lv.scale   per-mille vertical scale   (1000 = leave it alone)
+     *     lv.dy      extra BMP rows of offset   (0 = leave it alone)
+     *
+     * `lv.scale` is what a wrong scan-out model looks like: a scale error that
+     * is zero at the centre and grows towards the edges.  `lv.dy` is what a
+     * plain shift looks like.  Aligning the zebra is then two numbers in
+     * MAGIC.CFG rather than another guess in a comment. */
+    if (vram_lv.width >= 960 && vram_lv.height >= 540)
+    {
+        bm2lv.sx = 1024 * vram_lv.width  / 960;
+        bm2lv.sy = 1024 * vram_lv.height / 540;
+        bm2lv.tx = (120 * bm2lv.sx) >> 10;
+        bm2lv.ty = ( 30 * bm2lv.sy) >> 10;
+    }
+    /* else: a frame already at panel resolution - the compiled-in defaults
+     * (1:1, no offset) are the right answer and are left alone. */
+
+    /* Step 118: if the frame's content does not fill the frame, the row that
+     * belongs at BMP y is not row (2y + 60) but row (y * content / 480).  See
+     * lvp_measure_content() in bmp.c for why that is the missing term. */
+    {
+        extern int lvp_content_rows(void);
+        int ch = lvp_content_rows();
+        if (lv_autocal && ch > 0)
+        {
+            /* Only the vertical term: the content does fill the width
+             * (LVA.PGM is clean to column 718 of 736), so sx/tx keep the
+             * model-derived values above. */
+            bm2lv.sy = ch * 1024 / 480;
+            bm2lv.ty = 0;
+        }
+    }
+
+    bm2lv.sy = bm2lv.sy * lv_scale / 1000;
+    bm2lv.ty += lv_dy;
+
     vram_update_luts();      /* rebuild bm2lv_x_cache for the new sx */
 #endif
 }

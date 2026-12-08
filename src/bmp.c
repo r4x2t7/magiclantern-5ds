@@ -1534,6 +1534,81 @@ uint32_t lvp_live_score(int which)
     return which ? lvp_live_b : lvp_live_a;
 }
 
+/* Step 118: how many rows of the frame actually contain a picture.
+ *
+ * This is the offset.  `bm2lv`'s formula is right under every self-consistent
+ * model - the panel scanning out the centre 720x480 of a 960x540 surface, the
+ * panel scanning out all of it, the panel scanning out a full 1920x1080 frame -
+ * because in each case the overlay's +120/+30 inset and the frame's scale
+ * cancel.  Checked three ways in step 116 and all three agree, so the residual
+ * offset the tester keeps seeing cannot be in that arithmetic.
+ *
+ * What is left is that the frame's *content* does not fill the frame.  LVA.PGM
+ * (736 x 240, every other row of a 480-row frame) is a clean picture down to
+ * row 204 and salt-and-pepper from row 205 - buffer row 408 of 480.  A picture
+ * that occupies the top 85% of its buffer, displayed across the full panel,
+ * means the row that belongs at BMP y sits at y * 0.85, and reading row y
+ * instead reads 7-15% further down the scene: the marks land above the object,
+ * which is exactly the complaint.
+ *
+ * So measure it instead of assuming it.  A row of picture has almost no
+ * horizontal gradient; a row of unwritten memory has 15-25%.  Walk up from the
+ * bottom while the rows look like garbage and the first clean row is the
+ * content height.  Guarded both ways: at least 8 garbage rows and a result
+ * between 60% and 98% of the frame, so a busy scene cannot talk it into a
+ * wrong answer. */
+static int lvp_content_h;
+
+int lvp_content_rows(void) { return lvp_content_h; }
+
+void lvp_measure_content(void)
+{
+    extern uint32_t lvp_frame_ptr_auto(void);
+    uint32_t p = lvp_frame_ptr_auto();
+    int pitch = vram_lv.pitch;
+    int lines = vram_lv.height;
+    if (!p || pitch < 64 || lines < 64) return;
+
+    const uint8_t *base = (const uint8_t *) p;
+
+    /* The band is *intermittent*: in LVA.PGM the rows below the picture
+     * alternate between 0% and 20% horizontal gradient, so "walk up until a
+     * clean row" stops on the first row and measures nothing.  Accumulate the
+     * fraction from the bottom instead - inside the band it stays near 50%,
+     * and one row above the picture it collapses - and take the point where it
+     * falls below 30% as the boundary. */
+    int garbage = 0, seen = 0, cut = 0;
+
+    for (int r = lines - 2; r > lines / 2; r -= 2)
+    {
+        const uint8_t *row = base + (uint32_t) r * (uint32_t) pitch;
+        int hit = 0, cnt = 0;
+        for (int x = 8; x < 700; x += 2)
+        {
+            int a = row[x * 2 + 1];
+            int b = row[(x + 2) * 2 + 1];
+            if (a - b > 40 || b - a > 40) hit++;
+            cnt++;
+        }
+
+        seen++;
+        if (cnt && hit * 100 > cnt * 6) garbage++;
+
+        if (garbage * 100 < seen * 30)   /* left the band */
+        {
+            cut = r;
+            break;
+        }
+    }
+
+    int h = cut;
+    if (garbage >= 6 && h > lines * 60 / 100 && h < lines * 98 / 100)
+    {
+        lvp_content_h = h;
+        boot_log_hex("LV content ", (uint32_t) h);
+    }
+}
+
 static void lvp_step(void)
 {
     /* Step 104: no longer gated on `lv`.

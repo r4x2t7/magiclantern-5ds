@@ -5690,3 +5690,89 @@ MAKE_EXIT=2                        (zip only)
 
 Deployed to `H:/autoexec.bin` and `H:/autoexec.step117.bin`.  `OVL.TXT` grows
 from 88 to 89 fields (`zg_hi`).
+
+---
+
+## 11.45 step 118 (2026-12-08) - the offset is not in the arithmetic, it is in how much of the frame is picture
+
+### 11.45.1 The formula is right under every model
+
+The 23:18 photograph is square-on and the calibration grid reads off it:
+
+```
+grid drawn at BMP 120 / 240 / 360      (OVL.PGM: rows 60/120/180 decimated)
+red centre column at BMP 360, borders at BMP 0 and 718
+```
+
+which is exactly quarter / half / three-quarter of a 720x480 area, i.e.
+`os = 0,0,720,480`.  So the overlay's coordinate system is where it should be.
+
+Now the arithmetic.  Three models of what the panel scans out:
+
+| model | BMP y appears at panel | frame row r appears at panel | needed `bm2lv_y` |
+|---|---|---|---|
+| centre 720x480 of a 960x540 surface | y | (r-30)/2 | 2y + 60 |
+| all of a 960x540 surface | (30+y)/540 | r/540 | 2y + 60 |
+| all of a 1920x1080 frame | (30+y)/540 | r/1080 | 2y + 60 |
+
+All three give the same answer, because the overlay's +120/+30 inset and the
+frame's scale cancel.  The transform in the firmware is that answer, so the
+residual offset cannot be in it - which is why eight builds of adjusting
+`bm2lv` changed nothing.
+
+### 11.45.2 The missing term: the frame is 15% empty
+
+`LVA.PGM` - 736 x 240, every other row of a 480-row frame, dumped at native
+width - is a clean picture down to **row 204** and salt-and-pepper from **row
+205**, i.e. buffer row 408 of 480.  The band is *intermittent* (rows alternate
+between 0% and 20% horizontal gradient), which is why the first detector, which
+walked up until it found a clean row, stopped on the first row and measured
+nothing.
+
+A picture occupying the top 85% of its buffer and displayed across the full
+panel means the row that belongs at BMP y sits at `y * 0.85`.  Reading row
+`2y + 60` instead reads 7-15% further down the scene, so the marks land **above**
+the object they are marking - the tester's "高出五分之一到十分之一", in the right
+direction and at the right magnitude.
+
+So `lvp_measure_content()` measures it: accumulate the garbage fraction from the
+bottom (inside the band it stays near 50%, one row above the picture it
+collapses) and take the point where it falls below 30%.  Guarded to a result
+between 60% and 98% of the frame, and to at least 6 garbage rows, so a busy
+scene cannot talk it into a wrong answer.  `lvp_sync_bm2lv()` then rebuilds the
+vertical term as `sy = content * 1024 / 480`, `ty = 0`, keeping `sx`/`tx` from
+the model because the content *does* fill the width (clean to column 718 of
+736).
+
+`OVL.TXT` grows to 90 fields with `lv_content_h`, so the next card pull says
+whether the measurement fired and what it found.
+
+### 11.45.3 Manual trim, because a measurement can be wrong
+
+```
+lv.autocal = 1     use the measured content height (default)
+lv.scale   = 1000  per-mille vertical scale, applied on top
+lv.dy      = 0     extra BMP rows of offset
+```
+
+`lv.scale` is what a wrong scan-out model looks like - zero error at the centre,
+growing towards the edges.  `lv.dy` is what a plain shift looks like.  Either can
+be turned in `MAGIC.CFG` without a rebuild, which is the point: the next time the
+alignment is off, the answer is two numbers rather than another photograph.
+
+### 11.45.4 Also in this build (from 117)
+
+* zebra decides on a 2x2 luma average instead of one sample, and `zg_hi` counts
+  the blocks over the threshold, so "read wrong" and "paint wrong" are
+  distinguishable;
+* the peaking integrator actually accumulates (`thr` is seeded once from the
+  percentile instead of reset every pass).
+
+### 11.45.5 Build and deployment
+
+```
+build/autoexec.bin  386208 bytes   md5 b3490ba238dd21744891f0f695e01918
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step118.bin`, version `s118`.
