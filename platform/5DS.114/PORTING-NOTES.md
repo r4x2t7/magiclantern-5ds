@@ -5776,3 +5776,85 @@ MAKE_EXIT=2                        (zip only)
 ```
 
 Deployed to `H:/autoexec.bin` and `H:/autoexec.step118.bin`, version `s118`.
+
+---
+
+## 11.46 step 119 (2026-12-08) - a noisy frame, and the threshold that chased it
+
+### 11.46.1 The 23:29 card
+
+```
+bm2lv 2048/2048 +240,+60      lv 1920x1080       lv_content_h = 0
+zebra_hi = 175   zebra_max = 206   zebra_min = 49   zebra_words = 1350
+zg_hi = 67268    zg_ran = 36730    hist_peak = 127  hist_bin127 = 874
+peak_words = 431  peak_thr = 244   peak_nover = 1584
+```
+
+Four things, in order of importance:
+
+1. **`zebra_max` 206 / `zebra_min` 49** from a frame whose real range is 2..255.
+   That is a 2x2 average of a picture whose neighbouring pixels differ by
+   50-100 levels: **sensor grain**, not detail.  The frame really is noisy.
+2. **`zebra_hi` 175** - the threshold had followed the averaged maximum down
+   (85% of 206), so averaging did nothing: the same fraction of grain stayed
+   over the line.  Step 105's "scale the threshold to the measured maximum" was
+   a feedback loop, and on a noisy frame it is a loop that keeps the zebra
+   marking noise for ever.
+3. **`zg_hi` 67268 > `zg_ran` 36730** - the counter was never reset, so it was
+   cumulative.  That is why the "read wrong vs paint wrong" test could not be
+   used: the number meant nothing.
+4. **`lv_content_h` 0** - the step-118 content measurement failed, because its
+   criterion was "rows with a high horizontal gradient" and on a grainy frame
+   *every* row scores high, so the accumulated fraction never fell and the
+   function correctly refused to guess.
+
+### 11.46.2 Three fixes
+
+* **threshold is absolute again**: `zlh = level * 255 / 100 - 1`, no scaling to
+  `zebra_max`.  A zebra is a clipping warning, so it belongs to an absolute
+  scale.  Default 85 -> 80 (203).
+* **eight samples instead of four**: four rows by two pixels, three extra loads,
+  2.8x less grain.  A block that still averages over the threshold after that is
+  a region.
+* **`zg_hi` reset per pass.**
+
+### 11.46.3 The content measurement, done the way noise cannot fake
+
+Unwritten memory and a live picture differ in a way grain cannot imitate:
+memory nobody writes is **byte-identical between two samples**, and a LiveView
+frame never is, not even on a static scene.  So: one signature per four rows,
+`msleep(220)`, sample again, walk up from the bottom while the signatures match.
+Three static rows in a row means the band has started; the first row above it
+that changes is the content height.  If the bottom row already changes there is
+no band and nothing is written - a wrong scale is worse than the default.
+
+The pointer is captured once and reused, so a double-buffer flip between the two
+samples cannot make everything look live.
+
+### 11.46.4 The alignment, stated as arithmetic
+
+The tester's "斑马纹在高亮区域上方" has a direction, and the direction names the
+cause.  If the frame's content occupies the top `Hc` of a `H`-row buffer and the
+panel shows that content across its full height, then the row belonging at BMP
+`y` is `y * Hc / 480`, and reading `2y + 60` instead reads **further down the
+scene** than it should - so the mark is drawn above the thing it marks.  With
+`Hc = 918` of 1080 the error is 81 rows at mid-frame, 8.8% of the panel, and
+about 15% at the edges: the tester's "五分之一到十分之一", at the right sign and
+the right size.
+
+`lvp_measure_content()` supplies `Hc`; `lvp_sync_bm2lv()` turns it into
+`sy = Hc * 1024 / 480`, `ty = 0`, and leaves `sx`/`tx` alone because the content
+does fill the width (LVA.PGM is clean to column 718 of 736).
+
+If `lv_content_h` comes back 0 again, the transform is unchanged and the number
+in OVL.TXT says so - that is the one reading that decides whether the theory is
+right.
+
+### 11.46.5 Build and deployment
+
+```
+build/autoexec.bin  386272 bytes   md5 dd8a10513aa64f39b21b2bff2a17cfe9
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step119.bin`, version `s119`.

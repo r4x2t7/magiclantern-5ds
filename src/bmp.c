@@ -1569,40 +1569,56 @@ void lvp_measure_content(void)
     int lines = vram_lv.height;
     if (!p || pitch < 64 || lines < 64) return;
 
-    const uint8_t *base = (const uint8_t *) p;
+    /* Step 119: a noise-immune criterion.
+     *
+     * Step 118 looked for rows with a high horizontal gradient, and the 23:29
+     * card shows why that cannot work: on a grainy frame the whole picture
+     * scores above the threshold, so the accumulated fraction never falls and
+     * the function correctly refused to guess - `lv_content_h` came back 0.
+     *
+     * Unwritten memory and a live picture differ in a way noise cannot fake:
+     * memory that nobody writes is **byte-identical between two samples**, and
+     * a LiveView frame never is, not even on a static scene, because the sensor
+     * grain changes every field.  So sample one signature per four rows, wait
+     * 220 ms, sample again, and walk up from the bottom while the signatures
+     * match.  Three static rows in a row means the band has started; the first
+     * row above it that changes is the content height.
+     *
+     * If the bottom row is already changing there is no band and nothing is
+     * written - the conservative failure, because a wrong scale is worse than
+     * the default. */
+    enum { MAXR = 300 };
+    static uint32_t s1[MAXR], s2[MAXR];
+    int n = 0;
 
-    /* The band is *intermittent*: in LVA.PGM the rows below the picture
-     * alternate between 0% and 20% horizontal gradient, so "walk up until a
-     * clean row" stops on the first row and measures nothing.  Accumulate the
-     * fraction from the bottom instead - inside the band it stays near 50%,
-     * and one row above the picture it collapses - and take the point where it
-     * falls below 30% as the boundary. */
-    int garbage = 0, seen = 0, cut = 0;
-
-    for (int r = lines - 2; r > lines / 2; r -= 2)
+    for (int r = 0; r < lines && n < MAXR; r += 4, n++)
     {
-        const uint8_t *row = base + (uint32_t) r * (uint32_t) pitch;
-        int hit = 0, cnt = 0;
-        for (int x = 8; x < 700; x += 2)
-        {
-            int a = row[x * 2 + 1];
-            int b = row[(x + 2) * 2 + 1];
-            if (a - b > 40 || b - a > 40) hit++;
-            cnt++;
-        }
+        const uint8_t *row = (const uint8_t *) p + (uint32_t) r * (uint32_t) pitch;
+        uint32_t h = 0;
+        for (int x = 0; x < 640; x += 16) h = h * 31u + row[x * 2 + 1];
+        s1[n] = h;
+    }
 
-        seen++;
-        if (cnt && hit * 100 > cnt * 6) garbage++;
+    msleep(220);
 
-        if (garbage * 100 < seen * 30)   /* left the band */
-        {
-            cut = r;
-            break;
-        }
+    for (int r = 0, i = 0; r < lines && i < MAXR; r += 4, i++)
+    {
+        const uint8_t *row = (const uint8_t *) p + (uint32_t) r * (uint32_t) pitch;
+        uint32_t h = 0;
+        for (int x = 0; x < 640; x += 16) h = h * 31u + row[x * 2 + 1];
+        s2[i] = h;
+    }
+
+    int cut = 0, statics = 0;
+    for (int i = n - 1; i > 0; i--)
+    {
+        if (s1[i] == s2[i]) statics++;
+        else if (statics >= 3) { cut = i * 4; break; }
+        else break;
     }
 
     int h = cut;
-    if (garbage >= 6 && h > lines * 60 / 100 && h < lines * 98 / 100)
+    if (statics >= 3 && h > lines * 60 / 100 && h < lines * 99 / 100)
     {
         lvp_content_h = h;
         boot_log_hex("LV content ", (uint32_t) h);

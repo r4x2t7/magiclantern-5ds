@@ -384,7 +384,7 @@ static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   0 );// luma/rgb/lu
  * samples).  A zebra that covers two thirds of the picture is not a clipping
  * warning, it is a filter.  228 marks the top 10% of the range, which on a
  * correctly exposed frame is the highlight and nothing else. */
-static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 85 );
+static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 80 );
 static CONFIG_INT( "zebra.thr.lo",    zebra_level_lo, 0 );
 static CONFIG_INT( "zebra.rec", zebra_rec,  1 );
 static CONFIG_INT( "zebra.raw.under", zebra_raw_underexposure,  1 );
@@ -1491,6 +1491,7 @@ static void draw_zebras( int Z )
     int painted = 0;
     /* Step 100: the luma range the loop actually walks, for the 自省 page. */
     int lvmax = 0, lvmin = 255;
+    ovl_zg_hi = 0;   /* Step 119: per pass, not cumulative */
     if (!bvram) { ovl_zebra_words = 0; return; }
     int zd = Z && zebra_draw && (lv_luma_is_accurate() || PLAY_OR_QR_MODE) && (zebra_rec || NOT_RECORDING); // when to draw zebras
     if (zd)
@@ -1531,11 +1532,22 @@ static void draw_zebras( int Z )
          * actually delivers.  Clamping to `max - 4` instead would mark only the
          * last five levels and look exactly as dead as no zebra at all.
          * Lower only: a user who asks for a high level keeps it. */
-        if (zebra_prev_lvmax > 40)
-        {
-            int scaled = zebra_prev_lvmax * zebra_level_hi / 100;
-            if (scaled < zlh) zlh = scaled;
-        }
+        /* Step 119: the threshold is ABSOLUTE again, and this is why.
+         *
+         * Step 105 scaled `zlh` to the measured maximum so that "level 70"
+         * would mean "the brightest 30% of whatever this body delivers".  It
+         * was the right idea for a clean frame and a feedback loop for a noisy
+         * one: averaging the block (step 117) pulls the maximum down, which
+         * pulls the threshold down with it, which keeps marking the same
+         * fraction of noise.  The 23:29 card is that loop in numbers -
+         * `zebra_max` 206 and `zebra_min` 49 from a frame whose real maximum is
+         * 255, `zebra_hi` 175, 1350 blocks painted, and a screen covered in
+         * speckle.
+         *
+         * A zebra is a clipping warning, so it belongs to an absolute scale:
+         * 255 is white, `level` per cent of it is where the warning starts, and
+         * whether the frame happens to be noisy is not part of the question.
+         * `zebra_max`/`zebra_min` still report the block range for diagnosis. */
 
         /* Step 100: what the thresholds actually became, and what they were
          * compared against.  A 99 here means 251, and a frame whose brightest
@@ -1817,16 +1829,30 @@ static void draw_zebras( int Z )
                      * This is the same shape of fix as step 115's two-sample
                      * test, one level up: instead of "the neighbour must also
                      * be over", it is "the block average must be over". */
-                    int p0 = (*lvp) >> 8 & 0xFF;
-                    int p1 = (*lvp) >> 24 & 0xFF;
-                    int p2 = p0, p3 = p1;
-                    if (zpitch > 0)
+                    /* Step 119: eight samples, four rows by two pixels.
+                     *
+                     * Two by two (step 117) only halves the noise, and this
+                     * frame needs more than that: the 23:29 card shows a 2x2
+                     * average spanning 49..206 where the raw frame spans
+                     * 2..255, which is what a picture looks like when the
+                     * neighbouring pixels differ by 50-100 levels - sensor
+                     * grain, not detail.  Four rows bring it down by 2.8x for
+                     * three extra loads, and a block that still averages over
+                     * the threshold after that is a region, not a spike. */
+                    int acc = 0, cnt = 0;
                     {
-                        const uint32_t * lvp2 = (const uint32_t *)((const uint8_t *) lvp + zpitch);
-                        p2 = (*lvp2) >> 8 & 0xFF;
-                        p3 = (*lvp2) >> 24 & 0xFF;
+                        const uint8_t * lp = (const uint8_t *) lvp;
+                        for (int rr = 0; rr < 4; rr++)
+                        {
+                            const uint32_t * w = (const uint32_t *) lp;
+                            acc += (*w) >> 8 & 0xFF;
+                            acc += (*w) >> 24 & 0xFF;
+                            cnt += 2;
+                            if (zpitch <= 0) break;
+                            lp += zpitch;
+                        }
                     }
-                    int pavg = (p0 + p1 + p2 + p3 + 2) >> 2;
+                    int pavg = cnt ? acc / cnt : 0;
 
                     if (pavg > lvmax) lvmax = pavg;
                     if (pavg < lvmin) lvmin = pavg;
