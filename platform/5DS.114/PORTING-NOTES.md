@@ -4263,3 +4263,164 @@ old `//192.168.10.2/sd2` share.  Both `/H/autoexec.bin` and
   address and `FEATURE_ZEBRA_FAST` stays undefined).
 * The 曝光族 double lock, `Release` / `shoot_task`, SD overclock and the module
   loader are unchanged from §11.28.7.
+
+---
+
+## 11.30 step 101 (2026-12-08) - the assert console is the config read, and the zebra needs a number
+
+The five photographs from 17:25-17:28 plus the files still on the card settle
+three questions that the last four builds were guessing at.  What they do *not*
+show is a drawing bug: the drawing path works.  The red block in
+`IMG_20261208_172842.jpg` is `bringup_draw_selftest()` - red fill, 2 px white
+border, yellow diagonal - painted into `bmp_vram_overlay()` and `bvram_mirror`
+and composited onto the LCD.  It appears over the ML menu because the menu is
+drawn on top of a live LV frame; it is absent in `IMG_20261208_172508.jpg`
+because the 30-second self-test window had expired by then, not because the
+overlay path was down.
+
+### 11.30.1 The wall of text is `read_file()`, and it fires six times per boot
+
+`ASSERT00..05.LOG` on the card are byte-identical apart from the stack:
+
+```
+ML ASSERT:
+0
+at ../../src/fio-ml.c:647 (FIO_ReadFile), task ml_init
+```
+
+Line 647 is the `ASSERT(0)` after `fio_malloc(count)` returns NULL.  The line
+above it is `ASSERT(count <= 8192)`, which did not fire - so the request was
+small.  It was 209 bytes: `config_parse_file()` -> `read_entire_file()` ->
+`read_file()` -> `FIO_ReadFile()` on `MAGIC.CFG`.
+
+The chain is:
+
+1. `fio_malloc()` is `__mem_malloc(len, MEM_TEMPORARY | MEM_DMA)`.  Every
+   allocator that advertises DMA on this body reports a zero-sized pool
+   (`CONFIG_MEMINFO_STUBS_UNVERIFIED`, §11.28), so the buffer it hands back is
+   ordinary cacheable memory.
+2. `FIO_ReadFile()` sees `ptr == CACHEABLE(ptr)`, prints
+   `fixme: please use fio_malloc (in ml_init)`, and diverts through a second
+   `fio_malloc(count)` staging buffer.
+3. That second allocation is the one that fails, and the next statement is
+   `ASSERT(0)`.
+4. `ml_assert_handler()` writes `ASSERTnn.LOG` and calls `console_show()`,
+   which is the full-screen console that buried the menu - "红方块加载出来了
+   但是弹出来很多别的东西".
+
+The same assert was waiting in every other `read_file()` caller: `bmp.c` when
+loading a picture, `debug.c`, `flexinfo.c`, `tcc-gui.c`.  None of them had ever
+run far enough to hit it.
+
+### 11.30.2 The fix: drive Canon's read directly, keep the cache
+
+`read_file()` now checks whether the destination is cacheable and, if it is,
+calls `_FIO_ReadFile()` with `dcache_clean_inval_range()` on both sides of the
+transfer instead of going through `FIO_ReadFile()`.  This is not a new idea in
+this port - `module_load_symbols()` in `module.c` has done exactly this for the
+symbol table since step 88, which is why the symbol table loads and the config
+file did not.
+
+`read_entire_file()` also stopped allocating through `fio_malloc()`.  It uses
+`malloc()` and `free()`, because the DMA pool cannot serve it anyway and the
+NULL it returned made every text read (config, `FONTS.DAT`, `menuidx.dat`,
+presets) fail before reaching the card.
+
+### 11.30.3 The zebra: `zd_ok = 724`, `zebra_words = 0`
+
+`OVL.TXT` from the 17:38 run:
+
+```
+global_draw  = 0x00000003     zebra_draw = 0x00000001
+get_global_draw = 0x00000000  (snapshot taken at park time, outside LV)
+draw_call    = 0x000008F5     draw_pass  = 0x000008F5
+zd_ok        = 0x000002D4     zebra_words = 0x00000000
+zebra_buf    = 0x00DF97E4     mirror_ok  = 0x000008F6
+hist_peak    = 0x0000007B     hist_bin127 = 0x00000000
+```
+
+Read it as: `draw_zebra_and_focus()` was called 2293 times, passed
+`get_global_draw()` 2293 times, and `draw_zebras()` ran its body 724 times
+(once per `k % 3`).  It painted **zero** pixels.  Every gate was open.  The
+only remaining explanation is the comparison, and the threshold was
+`zebra.thr.hi = 99` -> `zlh = 251`, while the frame's brightest luma sat in
+246..251 (mode at bin 123 of 128, bin 127 empty).
+
+So "斑马纹没有" was never a broken overlay.  It was a correct zebra with a
+threshold above the brightest pixel in the scene.
+
+Step 100 moved the default to 90 (229).  That was still a guess, and the
+measured range says it was still above the frame.  Step 101 moves it to 80
+(203) - low enough that a window, a lamp or a white wall has to cross it - and
+puts the measured range in `OVL.TXT` so the next move is arithmetic:
+
+```
+zebra_hi / zebra_lo   the thresholds after *255/100
+zebra_max / zebra_min the brightest / darkest luma byte the loop saw
+zebra_cs              0 = luma branch, 1 = RGB clipping branch
+```
+
+`zebra_max` under `zebra_hi` means the frame has no blown highlight and the
+threshold is the whole story.  `zebra_max` near zero on a bright scene means
+the loop is reading the wrong bytes.  Those two used to look identical on the
+rear screen.
+
+### 11.30.4 Focus peaking: the same treatment, and its own five numbers
+
+`ovl_peak_words / _thr / _nover / _alloc / _ntotal` existed since step 100 but
+were only ever printed on the 自省 page - the page that the assert console was
+covering.  They are now in `OVL.TXT` too, so a card pull answers "did the
+Laplacian find nothing, or did the four occupancy guards turn every pixel
+away, or did `malloc` fail".  `focus_found_pixel()` returns 1 only when it
+actually wrote, so `nover > 0, words = 0` and `nover > 0, words = nover` are no
+longer the same reading.
+
+### 11.30.5 The navigator, restated
+
+Unchanged from §11.29 - the mapping is already in step 100 and has not been on
+a camera yet, because the card at 17:25 was still running `s98` (`ML 5DS 1.1.4
+s98`, `IMG_20261208_172711.jpg`) and the s100 copy landed at 18:12.
+
+| key | code(s) | action |
+|---|---|---|
+| left / right | `0x3a`, `0x39` | previous / next page |
+| up / down | `0x36 0x37 0x38` / `0x3d 0x3b 0x3c` | move the selected row |
+| SET | `0x04` | confirm / increase the value |
+| INFO | `0x07` | GlobalDraw on/off |
+| TRASH | `0x0D` | decrease the value |
+| MENU | `0x0f` | close |
+
+The quadrant codes are folded because the 5DS navigator is a joystick: the
+diagonals `0x37 / 0x38 / 0x3b / 0x3c` are what it actually emits, and the
+straight up/down `0x36 / 0x3d` are rare.  Binding only the straight codes is
+why "上下切换没有".
+
+### 11.30.6 Build and deployment
+
+```
+build/magiclantern.bin  375204 bytes
+build/autoexec.bin      379072 bytes   md5 92a2e1fb8126086f7350415df24a5e47
+MAKE_EXIT=2                            (zip only; the ELF and the binary are complete)
+```
+
+Deployed to the reader as `H:/autoexec.bin` and `H:/autoexec.step101.bin`;
+all three copies verified at the same md5.  `ML/SETTINGS/MAGIC.CFG` already
+carries `zebra.colorspace = 0` and `focus.peaking = 1`, and does **not** carry
+`zebra.thr.hi`, so the new default of 80 is what the next boot will use.
+
+### 11.30.7 What to check on the next boot
+
+1. No console text over the menu, and no new `ASSERTnn.LOG` (the card has six,
+   `00..05`, all from before this build).
+2. `ML 5DS 1.1.4 s101` in the top right.
+3. Zebra visible on a bright area with `zebra.thr.hi` at its new default.
+4. 自省 page: `hi203` and a `lvmax` that is now readable - that pair is the
+   whole zebra story.
+5. `OVL.TXT` after a pull: `zebra_max`, `peak_words`, `peak_nover`.
+6. Navigator: up/down must move the selected row, SET must confirm.
+
+### 11.30.8 Still open
+
+Unchanged from §11.29.7: false colour never tested, no independent Canon
+highlight path, the 曝光族 double lock, `Release` / `shoot_task`, SD overclock,
+the module loader, and the fact that nothing has been pushed or released.

@@ -323,7 +323,7 @@ static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   2 );// luma/rgb/lu
 #else
 static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   0 );// luma/rgb/lumafast
 #endif
-/* Step 100: 99 -> 90.
+/* Step 100: 99 -> 90.  Step 101: 90 -> 80.
  *
  * 99 is upstream's default and it maps to zlh = 99*255/100 - 1 = 251, i.e.
  * "only the last four levels out of 255".  On a 5D3 the LV buffer really does
@@ -331,17 +331,18 @@ static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   0 );// luma/rgb/lu
  * body's does not: the 2026-12-08 card's histogram put its mode at bin 123 of
  * 128 and left bin 127 empty, so the brightest thing in the frame was somewhere
  * in 246..251 - below 251, which is why zebra_words read 0 while every gate in
- * get_global_draw() was open.
+ * get_global_draw() was open (zd_ok = 724, zebra_words = 0).
  *
- * 90 -> 229.  If this body's LV luma turns out to be limited-range (white at
- * 235) rather than full-range, 229 is still under the white point and the zebra
- * still has something to catch; if it is full-range, 229 sits just under the
- * real clipping point and looks right.  Either way the first flash shows
- * something, which is what the last three test cycles did not.
+ * 90 -> 229 was still a guess, and it was the wrong side of the answer: the
+ * same card's 自省 line reports the *measured* range, and nothing on that
+ * screen was near 229 either.  80 -> 203 is deliberately low enough that a
+ * normally exposed indoor frame - a window, a lamp, a white wall - has to
+ * cross it, so the first boot after this build either shows a zebra or proves
+ * that the reader is looking at the wrong bytes.  Both are useful answers.
  *
  * 自省 prints the measured luma range next to this number, so the next round of
  * tuning is a reading, not a guess. */
-static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 90 );
+static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 80 );
 static CONFIG_INT( "zebra.thr.lo",    zebra_level_lo, 0 );
 static CONFIG_INT( "zebra.rec", zebra_rec,  1 );
 static CONFIG_INT( "zebra.raw.under", zebra_raw_underexposure,  1 );
@@ -5584,6 +5585,33 @@ void bringup_overlay_gates(uint32_t *g)
      * the bug without another guess. */
     g[66] = ovl_zebra_words;
     g[67] = ovl_zebra_buf;
+
+    /* Step 101: the numbers that turn "the zebra does not appear" into a
+     * reading.  Until now they existed only on the 自省 page, which the tester
+     * has to be in LiveView to read - and the first thing a bad build does is
+     * bury that page under the assert console.  With these ten in OVL.TXT the
+     * answer survives a card pull.
+     *
+     *   zebra_hi / zebra_lo   zlh / zll after the *255/100 mapping
+     *   zebra_max / zebra_min brightest / darkest luma byte the loop saw
+     *   zebra_cs              which branch ran: 0 luma, 1 RGB clipping
+     *
+     * "max under hi" means the frame genuinely has no blown highlight and the
+     * threshold is the whole story.  "max near zero on a bright scene" means
+     * the loop is reading the wrong bytes.  Those two used to look identical. */
+    g[68] = ovl_zebra_hi;
+    g[69] = ovl_zebra_lo;
+    g[70] = ovl_zebra_lvmax;
+    g[71] = ovl_zebra_lvmin;
+    g[72] = ovl_zebra_cs;
+
+    /* The same for focus peaking, whose threshold is adaptive and whose
+     * failure modes are therefore not comparable to the zebra's. */
+    g[73] = ovl_peak_words;
+    g[74] = ovl_peak_thr;
+    g[75] = ovl_peak_nover;
+    g[76] = ovl_peak_alloc;
+    g[77] = ovl_peak_ntotal;
 }
 
 /* Step 74: RAM-only dirty handshake.  The GUI hook must never touch the card

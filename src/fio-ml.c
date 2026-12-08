@@ -6,6 +6,7 @@
 #include "beep.h"
 #include "config.h"
 #include "fio-ml.h"
+#include "cache-range.h"
 
 #if defined(MODULE)
     #error "Module builds shouldn't use fio-ml.c directly!  Call the exports of ML!"
@@ -859,7 +860,40 @@ read_file(
     FILE * file = FIO_OpenFile( filename, O_RDONLY | O_SYNC );
     if (!file)
         return -1;
-    unsigned rc = FIO_ReadFile( file, buf, size );
+
+    unsigned rc;
+    if (buf == CACHEABLE(buf))
+    {
+        /* Step 101 - why this is not FIO_ReadFile().
+         *
+         * FIO_ReadFile() treats a cacheable destination as a bug report: it
+         * printf()s "fixme: please use fio_malloc (in <task>)", then diverts
+         * the transfer through a temporary fio_malloc(count) staging buffer.
+         * On this body fio_malloc() asks for MEM_DMA and every allocator that
+         * advertises DMA reports a zero-sized pool (mem.c,
+         * CONFIG_MEMINFO_STUBS_UNVERIFIED), so that staging allocation is the
+         * one that returns NULL - and the next statement is ASSERT(0) at
+         * fio-ml.c:647.
+         *
+         * That assert is not quiet.  ml_assert_handler() writes ASSERTnn.LOG
+         * and calls console_show(), so the rear screen fills with console text
+         * and the ML menu ends up buried underneath it.  The 2026-12-08 card
+         * carried six of them (ASSERT00..05.LOG), all identical, all task
+         * ml_init, all triggered by the 208-byte MAGIC.CFG read in
+         * config_parse_file().
+         *
+         * So drive Canon's read directly and maintain the cache around the
+         * transfer, which is exactly what module_load_symbols() in module.c
+         * has been doing successfully for the symbol table since step 88. */
+        dcache_clean_inval_range(buf, size);
+        rc = _FIO_ReadFile( file, buf, size );
+        dcache_clean_inval_range(buf, size);
+    }
+    else
+    {
+        rc = _FIO_ReadFile( file, buf, size );
+    }
+
     FIO_CloseFile( file );
     return rc;
 }
@@ -873,10 +907,16 @@ uint8_t* read_entire_file(const char * filename, int* buf_size)
 
     DEBUG("File '%s' size %d bytes", filename, size);
 
-    uint8_t * buf = fio_malloc( size + 1);
+    /* Step 101: malloc(), not fio_malloc().  The whole-file buffer is handed
+     * straight to read_file(), which now knows how to feed Canon a cacheable
+     * destination without going through the failing DMA staging copy.  Going
+     * through fio_malloc() here was also a dead end on its own: the pool
+     * cannot serve MEM_DMA on this body, so every text read (config, fonts,
+     * menu help, presets) returned NULL before it ever reached the card. */
+    uint8_t * buf = malloc( size + 1 );
     if( !buf )
     {
-        DebugMsg( DM_MAGIC, 3, "%s: fio_malloc failed", filename );
+        DebugMsg( DM_MAGIC, 3, "%s: malloc failed", filename );
         goto malloc_fail;
     }
     size_t rc = read_file( filename, buf, size );
@@ -891,7 +931,7 @@ uint8_t* read_entire_file(const char * filename, int* buf_size)
 
 //~ fail_buf_copy:
 read_fail:
-    fio_free( buf );
+    free( buf );
 malloc_fail:
 getfilesize_fail:
     DEBUG("failed");
