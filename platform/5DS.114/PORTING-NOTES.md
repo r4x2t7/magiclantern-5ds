@@ -5136,3 +5136,79 @@ zebra.colorspace = 0
 3. 伪彩 should now actually colour the frame.
 4. 诊断 -> SET -> learn the four directions.  If it aborts after 5 s, the stream
    is the problem and `KEYS.TXT` will show which code repeats.
+
+---
+
+## 11.39 step 112 (2026-12-08) - the keys learned, so measure the offset instead of arguing about it
+
+### 11.39.1 KEYS.TXT with real counts
+
+Step 109's hand-rolled formatter works:
+
+```
+total = 59, distinct = 13
+0x37 = 19    0x3b = 9    0x3e = 10   0x3c = 7
+0x3f = 3     0x38 = 2    0x04 = 2    0x0d = 1
+```
+
+`0x04` is SET and `0x0d` is TRASH, both at their expected counts, which
+validates the table.  The learning run saved `keys.right = 0x3b` and
+`keys.down = 0x3f`; up and left matched their defaults (`0x38`, `0x3c`) and so
+were not written - the config system only stores values that differ from the
+default, which is why only two of the four appear.
+
+### 11.39.2 `disp.mode.x` came back a third time
+
+```
+disp.mode.x = 455
+```
+
+on a config written at 14:01 UTC, i.e. after step 111's normalisation.  The
+normalisation lives in `zebra_should_run()`, which only runs while LiveView is
+up; a session that ends before that leaves the old value in place, and the next
+boot parses it again.  The card's file has been cleaned by hand and step 112
+keeps the normalisation, but the real fix is to stop the variable being written
+at all once the transform is verified per display mode.
+
+### 11.39.3 The zebra is landing high, so measure the transform
+
+> 斑马纹位置比实际位置高出五分之一到十分之一
+
+Every attempt to derive `bm2lv` from the measured numbers produced two equally
+plausible answers - 2.0x scale with a 60-row letterbox (what the code assumes),
+or 2.25x with no letterbox (what a 1080-row frame shown on a 480-row panel
+implies).  They differ by up to 12% at the bottom of the frame, which is exactly
+the size of the reported error.
+
+So stop deriving it.  `bringup_draw_calib()` draws, at exact BMP coordinates:
+
+* a 2 px white border on `os.x0..os.x_max`, `os.y0..os.y_max`
+* white lines at 1/4 and 3/4 height
+* a red line across the middle and a red column down the middle
+
+**INFO on the 诊断 page** toggles it.  Where the border lands on the LCD is the
+answer: flush with the edges means BMP maps 1:1 and the error is in the luma
+read; inset means the BMP rectangle covers only part of the panel.  The quarter
+lines separate a shift from a scale error.
+
+### 11.39.4 Build and deployment
+
+```
+build/autoexec.bin  383680 bytes   md5 8bebbff067a7fe780f81d168ca27a264
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step112.bin`.  Card config:
+
+```
+keys.down = 63
+keys.right = 59
+focus.peaking = 1
+zebra.colorspace = 0
+```
+
+### 11.39.5 What to do
+
+1. 诊断 page -> **INFO** -> photograph the grid.
+2. Read off: does the white border touch the LCD edges?  Is the red centre line
+   in the middle of the panel, or above/below it?

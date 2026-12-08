@@ -2963,6 +2963,16 @@ int bringup_menu_demo_key(unsigned int key)
             mp_draw();
             return 1;
         }
+        /* Step 112: INFO on 诊断 toggles the calibration grid.  On this page
+         * GlobalDraw is not what the tester needs; a measurable rectangle is. */
+        if (mp_tab == 1 && key == 0x07)
+        {
+            extern void bringup_calib_set(int);
+            extern int bringup_calib_get(void);
+            bringup_calib_set(!bringup_calib_get());
+            mp_draw();
+            return 1;
+        }
 
         /* The menu is up: ML owns the keyboard.
          * MENU leaves (official ML closes on MENU), Q leaves because that is

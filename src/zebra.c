@@ -4761,9 +4761,76 @@ static void ovl_paint_both(int x, int y, int w, int h, uint8_t color)
     ml_refresh_display_needed = 1;
 }
 
-void bringup_draw_selftest(void)
+/* Step 112: a calibration grid, because the zebra is landing in the wrong place.
+ *
+ * The 21:53 report - "斑马纹位置比实际位置高出五分之一到十分之一" - is a
+ * vertical mapping error, and every attempt to reason it out from the measured
+ * numbers has produced two equally plausible answers (2.0x scale with a 60-row
+ * letterbox, or 2.25x with none).  So measure it instead of arguing.
+ *
+ * This draws, at exact BMP coordinates:
+ *
+ *   - a 2 px white border on the rectangle ML believes is the image area
+ *     (os.x0..os.x_max, os.y0..os.y_max)
+ *   - white lines at 1/4 and 3/4 height
+ *   - a red line across the middle and a red column down the middle
+ *
+ * Where the border lands on the LCD answers the question directly: on the edges
+ * means BMP maps 1:1 and the error is in the luma read; inset by a few percent
+ * means the BMP rectangle covers only part of the panel and the transform needs
+ * that offset.  The quarter lines say whether the error is a shift or a scale.
+ *
+ * Drawn outside every gate, like the self-test, so nothing can suppress it. */
+static int ovl_calib;
+
+void bringup_calib_set(int v)
+{
+    int next = v ? 1 : 0;
+    if (next == ovl_calib) return;
+    ovl_calib = next;
+    if (!next)
+    {
+        uint8_t * const b = bmp_vram_overlay();
+        if (b && bvram_mirror)
+        {
+            for (int y = os.y0; y < os.y_max; y++)
+            {
+                uint8_t *bp = b + BM(os.x0, y);
+                uint8_t *mp = bvram_mirror + BM(os.x0, y);
+                for (int x = 0; x < os.x_ex; x++) { bp[x] = COLOR_EMPTY; mp[x] = COLOR_EMPTY; }
+            }
+        }
+    }
+    ml_refresh_display_needed = 1;
+}
+
+int bringup_calib_get(void) { return ovl_calib; }
+
+void bringup_draw_calib(void)
 {
     static uint32_t tick;
+
+    if (!ovl_calib) return;
+    if (!bmp_vram_overlay() || !bvram_mirror) return;
+    if (tick++ & 7) return;         /* about 12 Hz, same as the self-test */
+
+    int x0 = os.x0, y0 = os.y0;
+    int w  = os.x_ex, h = os.y_ex;
+    if (w <= 8 || h <= 8) return;
+
+    ovl_paint_both(x0,         y0,         w, 2, COLOR_WHITE);
+    ovl_paint_both(x0,         y0 + h - 2, w, 2, COLOR_WHITE);
+    ovl_paint_both(x0,         y0,         2, h, COLOR_WHITE);
+    ovl_paint_both(x0 + w - 2, y0,         2, h, COLOR_WHITE);
+
+    ovl_paint_both(x0, y0 + h / 4,     w, 1, COLOR_WHITE);
+    ovl_paint_both(x0, y0 + h / 2,     w, 2, COLOR_RED);
+    ovl_paint_both(x0, y0 + h * 3 / 4, w, 1, COLOR_WHITE);
+    ovl_paint_both(x0 + w / 2, y0, 2, h, COLOR_RED);
+}
+
+void bringup_draw_selftest(void)
+{    static uint32_t tick;
 
     if (!ovl_selftest) return;
     if (!bmp_vram_overlay() || !bvram_mirror) return;
@@ -5112,6 +5179,11 @@ livev_hipriority_task( void* unused )
          * something else.  That is the whole point of the self-test. */
         if (ovl_selftest)
             BMP_LOCK( if (ovl_lv_live()) bringup_draw_selftest(); )
+
+        /* Step 112: the calibration grid, same place and same reason - outside
+         * every gate so nothing can hide it. */
+        if (ovl_calib)
+            BMP_LOCK( if (ovl_lv_live()) bringup_draw_calib(); )
 
         if (ovl_rec_indicator)
             BMP_LOCK( if (ovl_lv_live()) bringup_draw_rec(); )
