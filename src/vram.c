@@ -749,8 +749,14 @@ struct vram_info * get_yuv422_vram()
      * lvp_draw_hist() reads the raw pointer and always showed real changes,
      * so use exactly that pointer here.  No-op until the probe completes. */
     {
-        extern uint32_t lvp_frame_ptr_fresh(void);
-        uint32_t p = lvp_frame_ptr_fresh();
+        /* Step 114: no longer a fixed choice between "the probe" and "the fresh
+         * read".  lvp_frame_ptr_auto() runs a liveness test at boot - a live
+         * frame changes between two fields, a buffer nobody writes does not -
+         * and returns whichever pointer won.  Before the test has run it
+         * returns the probe's pointer, which is the one that produced a correct
+         * spotmeter in step 104. */
+        extern uint32_t lvp_frame_ptr_auto(void);
+        uint32_t p = lvp_frame_ptr_auto();
         if (p) vram_lv.vram = (void *) p;
     }
     #endif

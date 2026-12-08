@@ -373,16 +373,17 @@ static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   0 );// luma/rgb/lu
  * (bm2lv 2048/2048 + 240,60 over a 1920x1080 LV frame - a 1440x960 window
  * centred in the picture).  So this body's LV luma tops out near 200, not 255.
  *
- * 70 -> 177.  Deliberately below that ceiling: the first boot after this build
- * either shows a zebra on anything brighter than a mid-grey wall, or the 自省
- * page's `lv` pair says the reader is somewhere else entirely.  Both are
- * useful answers, and neither needs another guess.  Once the zebra is visible,
- * 上限 on the 功能 page is the knob - the number to aim for is just under
- * whatever `lv` reports as the maximum.
+ * 70 -> 177, and the zebra appeared - so the reader was aimed correctly all
+ * along and the whole "this body's luma tops out at 200" theory was an artefact
+ * of a frozen buffer (fixed in step 104).
  *
- * 自省 prints the measured luma range next to this number, so the next round of
- * tuning is a reading, not a guess. */
-static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 70 );
+ * Step 114: 70 -> 90 (228).  The 22:27 dump finally has a clean measurement -
+ * zebra_max = 255, hist_bin127 = 12182 of 86400 - so this body is full range
+ * after all, and at 177 the zebra hatched 65% of the frame (27993 of 36716
+ * samples).  A zebra that covers two thirds of the picture is not a clipping
+ * warning, it is a filter.  228 marks the top 10% of the range, which on a
+ * correctly exposed frame is the highlight and nothing else. */
+static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 90 );
 static CONFIG_INT( "zebra.thr.lo",    zebra_level_lo, 0 );
 static CONFIG_INT( "zebra.rec", zebra_rec,  1 );
 static CONFIG_INT( "zebra.raw.under", zebra_raw_underexposure,  1 );
@@ -4793,12 +4794,16 @@ int bringup_calib_get(void) { return ovl_calib; }
 
 void bringup_draw_calib(void)
 {
-    static uint32_t tick;
-
     if (!ovl_calib) return;
     if (!bmp_vram_overlay() || !bvram_mirror) return;
-    if (tick++ & 7) return;         /* about 12 Hz, same as the self-test */
 
+    /* Step 114: every frame, not one in eight.
+     *
+     * "网格一闪一闪的" is this gate: at 1-in-8 the grid was written about 12
+     * times a second while Canon repaints its own OSD into the same surface
+     * between writes, so the grid and Canon's paint alternated.  Drawing it on
+     * every pass and letting the refresh flag below stand costs nothing - the
+     * paint is 4 rectangles - and it removes the alternation. */
     int x0 = os.x0, y0 = os.y0;
     int w  = os.x_ex, h = os.y_ex;
     if (w <= 8 || h <= 8) return;
@@ -4812,6 +4817,9 @@ void bringup_draw_calib(void)
     ovl_paint_both(x0, y0 + h / 2,     w, 2, COLOR_RED);
     ovl_paint_both(x0, y0 + h * 3 / 4, w, 1, COLOR_WHITE);
     ovl_paint_both(x0 + w / 2, y0, 2, h, COLOR_RED);
+
+    /* And ask for it to be presented, every pass. */
+    ml_refresh_display_needed = 1;
 }
 
 void bringup_draw_selftest(void)
@@ -5930,6 +5938,17 @@ void bringup_overlay_gates(uint32_t *g)
     g[83] = ovl_zg_bp0;
     g[84] = ovl_zg_mp0;
     g[85] = ovl_peak_gm;
+
+    /* Step 114: the liveness test.  Two 16-point samples 150 ms apart in each
+     * candidate buffer; the score is how many of the 16 moved.  A live LV frame
+     * moves almost all of them, a frozen buffer moves none, and a tie leaves
+     * the pointer where it was.  If both read 0 the scene is static and the
+     * test says nothing - which is why it is recorded rather than trusted. */
+    {
+        extern uint32_t lvp_live_score(int which);
+        g[86] = lvp_live_score(0);
+        g[87] = lvp_live_score(1);
+    }
 }
 
 /* Step 74: RAM-only dirty handshake.  The GUI hook must never touch the card

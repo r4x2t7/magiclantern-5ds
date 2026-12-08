@@ -1457,6 +1457,83 @@ uint32_t lvp_frame_ptr_fresh(void)
     return lvp_frame_ptr();
 }
 
+/* Step 114: decide which of the two pointers is a live frame, by measurement.
+ *
+ * Five builds have been spent arguing about this.  `lvp_frame_ptr()` returns
+ * what DispVCtrl said at boot (0x7F035800 on the 22:27 card);
+ * `lvp_frame_ptr_fresh()` returns what it says at scan time (0x7F81E800); the
+ * firmware's own lcd_422 and fastrefresh helpers also say 0x7F81E800.  Reading
+ * the wrong one is not a small error: the 22:27 LUMA dump taken from
+ * 0x7F81E800 has a band of uninitialised noise across the bottom fifth of the
+ * frame, which is exactly where the tester has been seeing peaking dots for
+ * six builds, and a frame whose content ends 20% early explains a zebra that
+ * lands 10-20% above the object it is supposed to be marking.
+ *
+ * Neither "the probe knows" nor "the fresh read knows" is a principle, so stop
+ * arguing and measure it.  A LiveView frame always changes between two fields,
+ * if only by sensor noise; a buffer nobody is writing does not.  Sample 16
+ * points in each candidate 150 ms apart and count the ones that moved.
+ *
+ * The winner is used for the rest of the session.  Both scores go into OVL.TXT
+ * so the next card pull says whether the test itself is trustworthy. */
+static volatile uint32_t lvp_live_a, lvp_live_b;
+static int lvp_use_fresh;
+
+static void lvp_sample(uint32_t ptr, int pitch, int lines, uint32_t *out)
+{
+    const uint8_t *p = (const uint8_t *) ptr;
+    for (int i = 0; i < 16; i++)
+    {
+        int row = (lines / 16) * i + 8;
+        int col = ((pitch / 8) * i) & ~3;
+        if (col > pitch - 4) col = pitch - 4;
+        out[i] = *(volatile uint32_t *)(p + row * pitch + col);
+    }
+}
+
+void lvp_probe_live(void)
+{
+    extern uint32_t lvp_frame_ptr_fresh(void);
+    uint32_t a = lvp_frame_ptr();
+    uint32_t b = lvp_frame_ptr_fresh();
+    int pitch = vram_lv.pitch  ? vram_lv.pitch  : 1472;
+    int lines = vram_lv.height ? vram_lv.height : 480;
+    if (!a || !b || pitch < 64 || lines < 32) return;
+
+    uint32_t s1a[16], s1b[16], s2a[16], s2b[16];
+    lvp_sample(a, pitch, lines, s1a);
+    lvp_sample(b, pitch, lines, s1b);
+    msleep(150);
+    lvp_sample(a, pitch, lines, s2a);
+    lvp_sample(b, pitch, lines, s2b);
+
+    int ma = 0, mb = 0;
+    for (int i = 0; i < 16; i++)
+    {
+        if (s1a[i] != s2a[i]) ma++;
+        if (s1b[i] != s2b[i]) mb++;
+    }
+    lvp_live_a = (uint32_t) ma;
+    lvp_live_b = (uint32_t) mb;
+
+    /* Switch away from the probe only when the other side is clearly alive and
+     * this side clearly is not: a static scene can make both read zero, and a
+     * tie must not move the pointer. */
+    if (mb >= 4 && ma * 2 + 2 < mb)      lvp_use_fresh = 1;
+    else if (ma >= 4 && mb * 2 + 2 < ma) lvp_use_fresh = 0;
+}
+
+uint32_t lvp_frame_ptr_auto(void)
+{
+    extern uint32_t lvp_frame_ptr_fresh(void);
+    return lvp_use_fresh ? lvp_frame_ptr_fresh() : lvp_frame_ptr();
+}
+
+uint32_t lvp_live_score(int which)
+{
+    return which ? lvp_live_b : lvp_live_a;
+}
+
 static void lvp_step(void)
 {
     /* Step 104: no longer gated on `lv`.
@@ -2792,6 +2869,51 @@ int bringup_dump_luma(const char *name)
     return f ? 1 : 0;
 }
 
+/* Step 114: dump a 422 frame at native width, one byte per pixel, Y1 only.
+ *
+ * The 360x240 decimation hides exactly the thing that is in question: what the
+ * edges of the frame look like.  Two full-width dumps - one per candidate
+ * pointer - cost 176 KB each and settle the layout question by eye: which one
+ * is a complete picture, where the picture ends, and whether the bottom band is
+ * real content or uninitialised memory.
+ *
+ * Rows are taken two at a time (480 -> 240) so that the allocation fits in the
+ * ~450 KB this body reports free; a row boundary is not what is being measured. */
+int bringup_dump_frame(const char *name, uint32_t ptr, int pitch, int w)
+{
+    if (!ptr || pitch < 64 || w < 64 || w > 1024) return 0;
+
+    const int H = 240;
+    int size = w * H;
+    uint8_t *buf = malloc(size + 32);
+    if (!buf) return 0;
+
+    char hdr[40];
+    int n = snprintf(hdr, sizeof(hdr), "P5\n%d %d\n255\n", w, H);
+    for (int i = 0; i < n; i++) buf[i] = (uint8_t) hdr[i];
+
+    const uint8_t *src = (const uint8_t *) ptr;
+    uint8_t *out = buf + n;
+    for (int y = 0; y < H; y++)
+    {
+        const uint8_t *row = src + (y * 2) * pitch;
+        for (int x = 0; x < w; x++)
+            out[y * w + x] = row[x * 2 + 1];        /* Y1 of the UYVY pair */
+    }
+
+    for (int i = 0; i < 4; i++)
+        if (FIO_RemoveFile(name) != 0) break;
+
+    FILE *f = FIO_CreateFile(name);
+    if (f)
+    {
+        FIO_WriteFile(f, buf, n + size);
+        FIO_CloseFile(f);
+    }
+    free(buf);
+    return f ? 1 : 0;
+}
+
 int bringup_dump_overlay(void)
 {
     uint8_t *b = bmp_vram_overlay();
@@ -2799,6 +2921,16 @@ int bringup_dump_overlay(void)
         mp_pgm_write("ML/OVL.PGM", b, 720, 480, BMPPITCH, 0, 0, 0, 2, 2);
 
     bringup_dump_luma("ML/LUMA.PGM");
+
+    /* Step 114: the two candidates, side by side, at native width. */
+    {
+        extern uint32_t lvp_frame_ptr(void);
+        extern uint32_t lvp_frame_ptr_fresh(void);
+        int pitch = vram_lv.pitch ? vram_lv.pitch : 1472;
+        int w = pitch / 2;
+        bringup_dump_frame("ML/LVA.PGM", lvp_frame_ptr(),       pitch, w);
+        bringup_dump_frame("ML/LVB.PGM", lvp_frame_ptr_fresh(), pitch, w);
+    }
     return 1;
 }
 
@@ -3326,7 +3458,18 @@ void refresh_yuv_from_rgb_task(void *unused)
                 osd_present();
             }
         }
-        msleep(50); // max 20 fps refresh
+        /* Step 114: 50 -> 16.
+         *
+         * "网格一闪一闪的" and "Canon 元素偶尔能盖过 ML" are the same race.  On
+         * this body ML does not own a compositor layer (CONFIG_COMPOSITOR_
+         * DEDICATED_LAYER is off), so Canon paints into the same surface we do;
+         * whoever writes last wins.  At 20 Hz against Canon's 30 Hz repaint,
+         * three frames in ten showed Canon's paint instead of ours.
+         *
+         * 16 ms is a ceiling, not a promise - refresh_yuv_from_rgb() converts
+         * 518400 pixels, so the achieved rate is whatever the convert allows.
+         * The real fix is the dedicated layer; this narrows the window. */
+        msleep(16); // up to ~60 fps, limited by the convert itself
     }
 }
 

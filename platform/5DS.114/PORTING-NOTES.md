@@ -5304,3 +5304,111 @@ absent.)
 1. Power on, enter LiveView, wait ~10 s, power off, pull the card.
 2. Photograph the screen once - the grid is already drawn.
 3. `ML/OVL.PGM`, `ML/LUMA.PGM`, `ML/LUMA2.PGM` will be on the card.
+
+---
+
+## 11.41 step 114 (2026-12-08) - the bottom fifth was never peaking, it was the buffer
+
+### 11.41.1 The 22:27 card: two PGMs, and they disagree with the screen
+
+The automatic dump worked on the first boot that used it.  `ML/LUMA.PGM` is
+360x240, sampled exactly the way the zebra samples (`BM2LV_R(y*2)`,
+`BM2LV_X(x*2)*2+1`), and it shows a normal, correctly exposed picture of a
+monitor - **with a band of salt-and-pepper noise across the bottom fifth**
+(rows 190..239 of 240).  `ML/OVL.PGM` agrees: the overlay has content on rows
+20..180, **nothing at all on rows 190..229**, and the calibration border's
+bottom line at row 230.
+
+So for six builds the "屏幕下方五分之一处有很多点点" have not been peaking
+marks on a scene.  They are peaking marks on *uninitialised memory*: the buffer
+ML was reading has its picture end about 20% early, and everything below that is
+garbage.  The same fact explains the other half of the report -
+"斑马纹位置比实际位置高出五分之一到十分之一" - because a frame whose content
+ends 20% early is a frame whose content sits at the wrong rows.
+
+### 11.41.2 Two pointers, and no principle to choose between them
+
+```
+lv_frame_raw  = 0x7F81E800    DispVCtrl+0x78, read at scan time
+lv_frame_disp = 0x7F035800    what the boot probe latched
+vram_lv_ptr   = 0x7F035800    what the overlays were using
+lcd_422_ptr   = 0x7F81E800    firmware helper
+fastrefresh   = 0x7F81E800    firmware helper
+```
+
+Steps 104 and 105 each picked one of these on the strength of a single tester
+sentence, and both times the other symptom came back.  There is no principle
+that decides it, so step 114 measures it:
+
+* `lvp_sample()` reads 16 points spread over the frame;
+* `lvp_probe_live()` reads both candidates, sleeps 150 ms, reads both again;
+* the score is how many of the 16 points moved.  A LiveView frame always
+  moves, if only by sensor noise; a buffer nobody writes does not;
+* the winner is used for the session; a tie leaves the pointer alone, because a
+  static scene makes both read zero and a tie must not move anything.
+
+`lvp_frame_ptr_auto()` is what `get_yuv422_vram()` now calls, and both scores
+are in `OVL.TXT` as `lvp_live_a` / `lvp_live_b` - so the next card pull says
+whether the test itself is trustworthy, not just what it decided.
+
+### 11.41.3 `ML/LVA.PGM` and `ML/LVB.PGM`
+
+A 360x240 decimation hides the one thing in question, which is what the edges
+of the frame look like.  Both candidates are now dumped at **native width**
+(736 x 240 rows, every other row) so the layout can be read by eye: which one
+is a complete picture, where the picture ends, and whether the bottom band is
+content or memory.
+
+### 11.41.4 The zebra was covering two thirds of the frame
+
+```
+zebra_max = 255   zebra_hi = 177   zebra_words = 27993 / 36716 samples
+hist_bin127 = 12182 / 86400       hist_peak = 127
+```
+
+255 is reached, and 14% of the frame sits in the last bin - so this body is
+**full range after all**, and the "luma tops out at 200" conclusion of steps
+101-105 was an artefact of the frozen buffer.  At 177 the zebra hatched 65% of
+the picture, which is a filter, not a warning.  Default goes back to **90
+(228)**: the top 10% of the range, i.e. the highlight.
+
+### 11.41.5 The flicker, and Canon painting over ML
+
+> 网格一闪一闪的，canon菜单部分元素偶尔能盖过咱们ML界面
+
+Both are one race, and it is structural: `CONFIG_COMPOSITOR_DEDICATED_LAYER` is
+**off** for 5DS, so ML does not own a layer - Canon paints into the same RGBA
+surface we do, and whoever writes last wins.  Two things made it visible:
+
+* `bringup_draw_calib()` drew **one frame in eight** (`tick++ & 7`), i.e. 12 Hz,
+  while Canon repaints at 30 Hz - so the grid and Canon's paint alternated;
+* the presentation loop slept 50 ms, capping the overlay at 20 Hz.
+
+Step 114 draws the grid on every pass and sets the refresh flag with it, and
+`msleep(50)` becomes `msleep(16)`.  The achieved rate is still whatever
+`refresh_yuv_from_rgb()` allows - it converts 518400 pixels - so this narrows
+the window rather than closing it.  The real fix is the dedicated compositor
+layer, which needs the Ximr context set up for this body; that is its own
+project and it is the next structural item after the overlays are correct.
+
+### 11.41.6 Build and deployment
+
+```
+build/autoexec.bin  384992 bytes   md5 778ad5abf701fa3fec7fc0fb5fe575c1
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step114.bin`, all three copies
+verified at the same md5.  `OVL.TXT` grows from 86 to 88 fields.
+
+### 11.41.7 One boot, no key presses
+
+1. Power on, enter LiveView, wait ~12 s (the liveness test runs at +4 s, the
+   dumps at +4 s and +6 s), power off, pull the card.
+2. Files: `ML/OVL.PGM`, `ML/LUMA.PGM`, `ML/LUMA2.PGM`, `ML/LVA.PGM`,
+   `ML/LVB.PGM`, plus `OVL.TXT` with `lvp_live_a` / `lvp_live_b`.
+3. The grid is on at boot, so a photograph of the screen is still useful but no
+   longer required.
+
+`LVA` vs `LVB` decides the layout question permanently; `lvp_live_a/b` decides
+which pointer the firmware is now using and whether the test fired.

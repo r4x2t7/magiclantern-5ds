@@ -921,7 +921,7 @@ void boot_log_hex(const char *label, unsigned int v)
 static void ovl_dump(void)
 {
     extern void bringup_overlay_gates(uint32_t *g);
-    uint32_t g[86];
+    uint32_t g[88];
     bringup_overlay_gates(g);
 
     /* Step 74 logged the LV frame addresses and the luma gate inputs.
@@ -934,7 +934,7 @@ static void ovl_dump(void)
     /* Step 93 adds the six counters that sit between "the gate said yes" and
      * "draw_zebra_and_focus() was called" - the stretch the 2026-12-07 card
      * narrowed the zebra bug down to. */
-    static const char *name[86] = {
+    static const char *name[88] = {
         "global_draw", "zebra_draw", "lv", "lv_paused",
         "lv_disp_mode", "gui_state", "gui_mode", "display_on",
         "bmp_is_on", "job_ready", "LVApp_dialog", "get_global_draw",
@@ -956,13 +956,14 @@ static void ovl_dump(void)
         "zebra_hi", "zebra_lo", "zebra_max", "zebra_min", "zebra_cs",
         "peak_words", "peak_thr", "peak_nover", "peak_alloc", "peak_ntotal",
         "zg_total", "zg_g1", "zg_g2", "zg_g3", "zg_ran", "zg_bp0", "zg_mp0",
-        "peak_gm"
+        "peak_gm",
+        "lvp_live_a", "lvp_live_b"
     };
 
     char line[96];
     char buf[6400];
     int len = 0;
-    for (int i = 0; i < 86; i++)
+    for (int i = 0; i < 88; i++)
     {
         int n = snprintf(line, sizeof(line), "%s = 0x%08X\n", name[i], g[i]);
         if (n < 0) n = 0;
@@ -1026,6 +1027,12 @@ static void ovl_dump(void)
                 if (!auto_t0) auto_t0 = now;
                 if (now - auto_t0 > 4000)
                 {
+                    /* Step 114: decide which candidate pointer is a live frame
+                     * before dumping, so the dumps and the overlays that follow
+                     * both use the winner.  Two reads 150 ms apart, 16 points
+                     * each - a live frame moves, a frozen buffer does not. */
+                    extern void lvp_probe_live(void);
+                    lvp_probe_live();
                     bringup_dump_overlay();
                     auto_state = 1;
                     auto_t0 = now;
