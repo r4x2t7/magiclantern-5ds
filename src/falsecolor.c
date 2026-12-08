@@ -89,8 +89,15 @@ void draw_false_downsampled( void )
             #define BN (*(bp + BMPPITCH/2))
             #define MN (*(mp + BMPPITCH/2))
             
-            if (BP != 0 && BP != MP) { little_cleanup(bp, mp); continue; }
-            if (BN != 0 && BN != MN) { little_cleanup(bp + BMPPITCH/2, mp + BMPPITCH/2); continue; }
+            /* Step 111: same three guards, same reason, same fix as the zebra.
+             *
+             * `BP != 0 && BP != MP` means "somebody else already painted this
+             * pixel, leave it alone", which was true on DIGIC 4/5 where the
+             * BMP buffer is the composited framebuffer.  On DIGIC 6 the surface
+             * bmp_vram_overlay() returns is ML's own indexed layer, so a
+             * non-zero word there says nothing about ownership - and on this
+             * body it rejected every pixel, which is why "伪彩开关没看出去呗".
+             * Only the cropmark bit-7 test survives. */
             if ((MP & 0x80808080) || (MN & 0x80808080)) continue;
             
             int c = fc[*lvp]; c |= (c << 8);

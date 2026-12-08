@@ -5038,3 +5038,101 @@ Battery was flat, so nothing has been run.  In order:
    to change between them).  Then the navigator is whatever the body says.
 2. Same page -> **TRASH** -> `ML/OVL.PGM` + `ML/LUMA.PGM`.
 3. Peaking should now mark real edges only - the desk should be clean.
+
+---
+
+## 11.38 step 111 (2026-12-08) - the menu locked itself, and the same three guards were hiding false colour
+
+### 11.38.1 Learning deadlocked the keyboard
+
+> 现在左右键失效了没法切换到测试菜单
+
+Step 109 waited for 500 ms of quiet before capturing.  On the 21:26 run that
+never came - the navigator (or the GUI queue) emits a continuous stream of
+events - so nothing was captured, `mp_learn_step` stayed at 1, and every key was
+swallowed.  The menu was dead.  The three values that did get saved are the
+proof of how bad the rule was:
+
+```
+keys.down  = 55  (0x37)   <- a release code
+keys.right = 59  (0x3b)   <- a release code
+keys.left  = 63  (0x3f)   <- a release code
+```
+
+Step 111:
+
+* the **first** event after arming is captured immediately, no waiting;
+* the next capture needs 700 ms of quiet, so a burst cannot fill the next slots;
+* **5 s with no capture, or MENU, aborts** - and an abort restores the four
+  values it started with, so a half-finished walk leaves nothing in MAGIC.CFG;
+* the config is only marked dirty when all four are captured.
+
+The card's `MAGIC.CFG` was also cleaned by hand: the three bad `keys.*` lines
+removed (defaults apply again), `zebra.draw` back to 1, `disp.mode.x` removed.
+
+### 11.38.2 `disp.mode.x` was wrong for the second time
+
+```
+disp.mode.x = 197
+```
+
+455 on the 18:11 card, 197 on the 21:26 one - and both times the histogram and
+spotmeter were wrong in the same session.  It is a bitmask of which display
+modes ML allows; changing it changes which LV buffer and crop Canon uses, and
+every overlay samples through a transform measured for one mode.
+
+`zebra_init()` sets it to the default, and `zebra_should_run()` normalises it
+once more - the config file is parsed after the init pass, so the init override
+alone can be undone by a saved value.  Writing 1 back also rewrites the config
+through the normal dirty handshake.
+
+### 11.38.3 False colour: the same three guards, third occurrence
+
+`falsecolor.c` had the identical pair of tests that were rejecting every pixel
+in the zebra before step 102:
+
+```c
+if (BP != 0 && BP != MP) { little_cleanup(bp, mp); continue; }
+if (BN != 0 && BN != MN) { little_cleanup(...);        continue; }
+```
+
+On DIGIC 6 the surface `bmp_vram_overlay()` returns is ML's indexed layer, not a
+record of what Canon drew, so these rejected the entire frame - which is exactly
+"伪彩开关没看出去呗".  Only the cropmark bit-7 test survives.
+
+That is now three files with the same inherited assumption (zebra, peaking,
+false colour).  Anything else ported from upstream that pokes the BMP buffer
+directly needs the same check.
+
+### 11.38.4 Zebra: thinner and selectable
+
+`zebra.thin` (default 1) drops the hatching from two pixels in four to **one in
+four** - a 1 px diagonal with 3 px gaps.  There is no alpha in an 8-bit palette
+overlay, so density is the only lever for "less intrusive"; 25% coverage leaves
+the picture readable while the marks stay unmistakable.
+
+`zebra.color`: 0 red (upstream), 1 yellow, 2 blue, 3 neutral grey.
+
+### 11.38.5 Build and deployment
+
+```
+build/autoexec.bin  383040 bytes   md5 b82033f5962af425a6243141f1c2e7c0
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step111.bin`.  The card's
+`MAGIC.CFG` was rewritten to:
+
+```
+zebra.draw = 1
+focus.peaking = 1
+zebra.colorspace = 0
+```
+
+### 11.38.6 What to check
+
+1. Left/right switch pages again (defaults restored).
+2. Zebra is back on, as a thin diagonal.
+3. 伪彩 should now actually colour the frame.
+4. 诊断 -> SET -> learn the four directions.  If it aborts after 5 s, the stream
+   is the problem and `KEYS.TXT` will show which code repeats.

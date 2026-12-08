@@ -1368,11 +1368,38 @@ static int get_focus_color(int thr, int d)
 #endif
 
 #ifdef FEATURE_ZEBRA
+/* Step 111: thinner, and a choice of colour.
+ *
+ * Upstream draws the zebra as diagonal hatching at 50% coverage - two of every
+ * four pixels - which is see-through on a 5D3 but reads as a solid pink wash on
+ * this body's smaller, higher-DPI panel: "斑马纹换个透明一些不太影响视频的颜色".
+ *
+ * `zebra.thin` (default 1) drops it to one pixel in four, a 1 px diagonal with
+ * 3 px gaps.  That is the closest thing to transparency an 8-bit palette
+ * overlay can do - there is no alpha channel to blend with - and it leaves the
+ * picture readable while the marks are still unmistakable.
+ *
+ * `zebra.color`: 0 red (upstream), 1 yellow, 2 blue, 3 neutral grey. */
+static CONFIG_INT( "zebra.thin",  zebra_thin, 1 );
+static CONFIG_INT( "zebra.color", zebra_color_sel, 0 );
+
 static inline int zebra_color_word_row(int c, int y)
 {
     if (!c) return 0;
     
     uint32_t cw = 0;
+    if (zebra_thin)
+    {
+        switch(y % 4)
+        {
+            case 0:  cw = c;        break;
+            case 1:  cw = c << 8;   break;
+            case 2:  cw = c << 16;  break;
+            default: cw = c << 24;  break;
+        }
+        return cw;
+    }
+
     switch(y % 4)
     {
         case 0:
@@ -1597,12 +1624,17 @@ static void draw_zebras( int Z )
         int zlg = zlh;
         int zlb = zlh;
 
+        /* Step 111: the colour the user picked for the over-exposure marks. */
+        int zcolor = zebra_color_sel == 3 ? COLOR_GRAY(70) :
+                     zebra_color_sel == 2 ? COLOR_BLUE :
+                     zebra_color_sel == 1 ? COLOR_YELLOW : COLOR_RED;
+
         // draw zebra in 16:9 frame
         // y is in BM coords
         int off = get_y_skip_offset_for_overlays();
         for(int y = os.y0 + off; y < os.y_max - off; y += 2 )
         {
-            #define color_over           zebra_color_word_row(COLOR_RED,  y)
+            #define color_over           zebra_color_word_row(zcolor,  y)
             #define color_under          zebra_color_word_row(COLOR_BLUE, y)
             #define color_over_2         zebra_color_word_row(COLOR_RED,  y+1)
             #define color_under_2        zebra_color_word_row(COLOR_BLUE, y+1)
@@ -4167,6 +4199,26 @@ int liveview_display_idle()
 // when it's safe to draw zebras and other on-screen stuff
 int zebra_should_run()
 {
+    /* Step 111: normalise disp.mode.x once, here rather than only in
+     * zebra_init() - the config file is parsed after the init pass, so an
+     * override there can be undone by a saved value.  This runs from the
+     * overlay loop, which is after everything else is loaded.
+     *
+     * The value has now turned up non-default twice (455, then 197), and both
+     * times the histogram and spotmeter were wrong in the same session: it
+     * changes which display mode ML allows, and the overlay transform is
+     * measured for one mode.  Writing 1 back also rewrites MAGIC.CFG through
+     * the normal dirty handshake, so the bad value stops coming back. */
+    {
+        static int fixed;
+        if (!fixed)
+        {
+            extern volatile int bringup_config_dirty;
+            fixed = 1;
+            if (disp_mode_x != 1) { disp_mode_x = 1; bringup_config_dirty = 1; }
+        }
+    }
+
     int r = liveview_display_idle() && get_global_draw() &&
         !is_zoom_mode_so_no_zebras() &&
         !(clearscreen == 1 && (get_halfshutter_pressed() || dofpreview)) &&
@@ -5473,6 +5525,20 @@ static void zebra_init()
     #ifdef FEATURE_CROPMARKS
     menu_add( "Overlay", cropmarks_menu, COUNT(cropmarks_menu) );
     #endif
+
+    /* Step 111: force disp.mode.x back to its default.
+     *
+     * `disp.mode.x` is a bitmask of which display modes ML allows.  It has now
+     * been found in MAGIC.CFG twice with a non-default value - 455 on the 18:11
+     * card, 197 on the 21:26 one - and both times the histogram and spotmeter
+     * were wrong in the same session.  Changing the allowed display mode
+     * changes which LV buffer and crop Canon uses, and every overlay samples
+     * through a transform measured for one particular mode.
+     *
+     * Nothing in this port needs to restrict display modes yet, so put the
+     * default back on every boot.  When the transform is verified per mode this
+     * line goes away. */
+    disp_mode_x = 1;
 }
 
 INIT_FUNC(__FILE__, zebra_init);

@@ -2019,9 +2019,24 @@ static CONFIG_INT( "keys.right", mp_key_right, 0x40 );
 
 static int mp_learn_step;       /* 0 = off, 1..4 = waiting for up/down/left/right */
 static int mp_learn_last_ms;
+static int mp_learn_ready;      /* next event is a direction press */
+static int mp_learn_last_capture_ms;
+static int mp_learn_saved[4];   /* values before learning, restored on abort */
 
 int mp_key_learn_step(void) { return mp_learn_step; }
-void mp_key_learn_start(void) { mp_learn_step = 1; mp_learn_last_ms = get_ms_clock(); }
+
+void mp_key_learn_start(void)
+{
+    extern int get_ms_clock(void);
+    mp_learn_step = 1;
+    mp_learn_ready = 1;
+    mp_learn_last_ms = get_ms_clock() - 1000;
+    mp_learn_last_capture_ms = get_ms_clock();
+    mp_learn_saved[0] = mp_key_up;
+    mp_learn_saved[1] = mp_key_down;
+    mp_learn_saved[2] = mp_key_left;
+    mp_learn_saved[3] = mp_key_right;
+}
 
 static void mp_draw_value(int tab, int row, int bx, int bw, int ry, int sel)
 {
@@ -2872,38 +2887,47 @@ int bringup_menu_demo_key(unsigned int key)
          * the press, the odd one on the release - and step 100 answered 1 for
          * both halves, so one physical press moved the selection two rows.
          * That is the "按上是两次向上" half of the report. */
-        /* Step 109: capture on a *quiet* period, not a fixed delay.
+        /* Step 111: learning must not be able to lock the menu.
          *
-         * Step 108 waited 250 ms after a capture and then took the next code.
-         * The 20:46 report - "我按第二个的时候一下触发了三个案件" - shows why
-         * that fails: one physical movement of this navigator emits a burst of
-         * codes (direction, release, and apparently a repeat), and the burst can
-         * span more than 250 ms, so the tail of one press was recorded as the
-         * following two directions.  The learned table then held three wrong
-         * values, which is worse than a wrong guess because it looks deliberate.
+         * Step 109 waited for 500 ms of quiet before capturing.  On the 21:26
+         * run that never happened - the navigator (or the GUI queue) emits a
+         * continuous stream of events - so nothing was captured, `mp_learn_step`
+         * stayed at 1, and every key was swallowed.  The menu became
+         * unresponsive: "左右键失效了没法切换到测试菜单".  The values that did
+         * get saved were release codes (0x37 / 0x3b / 0x3f), because a capture
+         * only slipped through in the rare quiet gap.
          *
-         * Now every event refreshes the timestamp, and a capture happens only
-         * when nothing at all has arrived for 500 ms.  The first code of a burst
-         * is still taken immediately (it is the real direction); the rest of the
-         * burst keeps pushing the quiet deadline forward and is discarded.
-         *
-         * MENU cancels without saving, so a half-finished walk cannot leave a
-         * mixed table behind. */
+         * Three changes:
+         *   - the FIRST event after arming is captured immediately, no waiting;
+         *   - the next capture needs 700 ms of quiet, so the rest of a burst
+         *     cannot fill the following slots;
+         *   - 5 s with no capture, or MENU, aborts - and an abort restores the
+         *     four values it started with, so a half-finished walk leaves no
+         *     trace in MAGIC.CFG. */
         if (mp_learn_step)
         {
             extern int bringup_config_dirty;
             extern int get_ms_clock(void);
             int now = get_ms_clock();
-            int quiet = now - mp_learn_last_ms;
+            int gap = now - mp_learn_last_ms;
+            mp_learn_last_ms = now;
 
-            if (key == 0x06)                    /* MENU: abandon */
+            int abort = (key == 0x06) ||
+                        (now - mp_learn_last_capture_ms > 5000);
+
+            if (abort)
             {
+                mp_key_up    = mp_learn_saved[0];
+                mp_key_down  = mp_learn_saved[1];
+                mp_key_left  = mp_learn_saved[2];
+                mp_key_right = mp_learn_saved[3];
                 mp_learn_step = 0;
+                mp_learn_ready = 0;
                 mp_draw();
                 return 1;
             }
 
-            if (quiet > 500)
+            if (mp_learn_ready || gap > 700)
             {
                 switch (mp_learn_step)
                 {
@@ -2912,13 +2936,12 @@ int bringup_menu_demo_key(unsigned int key)
                     case 3: mp_key_left  = (int) key; break;
                     case 4: mp_key_right = (int) key; break;
                 }
+                mp_learn_last_capture_ms = now;
+                mp_learn_ready = 0;
                 mp_learn_step = (mp_learn_step >= 4) ? 0 : mp_learn_step + 1;
-                bringup_config_dirty = 1;
+                if (!mp_learn_step) bringup_config_dirty = 1;  /* save only a complete table */
             }
 
-            /* Refresh on every event, captured or not - that is what makes the
-             * rest of the burst part of the same gesture. */
-            mp_learn_last_ms = now;
             mp_draw();
             return 1;
         }
