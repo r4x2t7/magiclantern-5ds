@@ -5630,3 +5630,63 @@ Deployed to `H:/autoexec.bin` and `H:/autoexec.step116.bin`, version `s116`.
 2. 斑马纹 should cover more of the blown areas than it did at 22:55.
 3. 上限 on the 功能 page is still the zebra knob; `focus.peaking.thr` is the
    peaking density (per mille).
+
+---
+
+## 11.44 step 117 (2026-12-08) - the zebra's single-sample test was not measuring the picture
+
+### 11.44.1 The number that ends the threshold argument
+
+```
+LUMA.PGM (sampled with the zebra's own expression):
+    5.34% of pixels > 212      2.95% > 240      max 255
+OVL.TXT:
+    zebra_words = 17           zebra_hi = 212  zebra_max = 250
+```
+
+Five per cent of the frame is above the threshold and the zebra marked
+seventeen samples.  A factor of a hundred.  And `zebra_max` reported 250 for a
+frame whose maximum is 255 - the zebra is not seeing the same values the dump
+sees, even though both use the identical byte expression.
+
+Seven builds have been spent moving the constant between 251, 229, 203, 177,
+216 and 212, and the answer was never in the constant: a per-sample test on this
+frame is not measuring the picture.
+
+### 11.44.2 Decide on a block, not on a sample
+
+A clipped highlight is a region; grain is not.  The loop already works in 4x2
+blocks and already holds two luma samples in the word it loads - the other two
+are one stride away, one extra load:
+
+```c
+int pavg = (p0 + p1 + p2 + p3 + 2) >> 2;   /* 2x2 luma average */
+if (pavg > zlh) { paint }
+```
+
+The threshold now means "this block is blown", which is what a zebra is
+supposed to say.  `ovl_zg_hi` counts the blocks over the threshold, so the next
+card pull can tell "the read is wrong" (`zg_hi` also ~17) from "the paint path
+is wrong" (`zg_hi` in the hundreds, `zebra_words` still 17).  That distinction
+did not exist before and it is the reason this took seven builds.
+
+### 11.44.3 Step 116's integrator never accumulated
+
+`thr` is a function static, but every pass began with `thr = next_thr` from the
+percentile selector and then applied one integrator step.  One step from a fixed
+starting point, every pass, for ever: a correction that cannot accumulate is not
+a loop.  That is why `peak_words` was still 95 on the 23:20 card with
+`peak_nover = 691` and a target of 372.
+
+Step 117 seeds `thr` once and lets the loop own it, with the selector only
+capping upward drift at 3x.
+
+### 11.44.4 Build and deployment
+
+```
+build/autoexec.bin  385632 bytes   md5 562b4cd8525542e99a1190920776a259
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step117.bin`.  `OVL.TXT` grows
+from 88 to 89 fields (`zg_hi`).

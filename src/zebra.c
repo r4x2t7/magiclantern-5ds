@@ -329,6 +329,7 @@ volatile uint32_t ovl_zg_g1;
 volatile uint32_t ovl_zg_g2;
 volatile uint32_t ovl_zg_g3;
 volatile uint32_t ovl_zg_ran;
+volatile uint32_t ovl_zg_hi;      /* Step 117: block averages over the threshold */
 volatile uint32_t ovl_zg_bp0;
 volatile uint32_t ovl_zg_mp0;
 
@@ -1623,6 +1624,10 @@ static void draw_zebras( int Z )
         uint8_t * lvram = get_yuv422_vram()->vram;
         if (!lvram) return;
 
+        /* Step 117: the stride of the frame we are sampling, needed to average
+         * the two rows a 4x2 block covers. */
+        const int zpitch = get_yuv422_vram()->pitch;
+
         int zlr = zlh;
         int zlg = zlh;
         int zlb = zlh;
@@ -1791,35 +1796,48 @@ static void draw_zebras( int Z )
                 }
                 else // luma
                 {
+                    /* Step 117: decide on a 2x2 average, not on one sample.
+                     *
+                     * Seven builds have oscillated between "no zebra" and "a
+                     * field of dots", and every one of them changed the
+                     * threshold.  The 23:20 card finally shows that the
+                     * threshold was never the problem: LUMA.PGM says 5.34% of
+                     * the frame is above 212, and the zebra marked 17 samples
+                     * - a factor of a hundred - while `zebra_max` read 250
+                     * against a frame whose maximum is 255.  A single-sample
+                     * test on a frame like this is not measuring the picture.
+                     *
+                     * A clipped highlight is a region; sensor grain is not.
+                     * The 4x2 block already covers two pixels in the word we
+                     * hold, and two rows one stride apart, so averaging those
+                     * four samples costs one extra load and removes the grain
+                     * while keeping the region.  The threshold then means what
+                     * it says: "this block is blown".
+                     *
+                     * This is the same shape of fix as step 115's two-sample
+                     * test, one level up: instead of "the neighbour must also
+                     * be over", it is "the block average must be over". */
                     int p0 = (*lvp) >> 8 & 0xFF;
-
-                    /* Step 115: a highlight is at least two pixels wide.
-                     *
-                     * The 22:39 overlay dump has 611 zebra marks scattered
-                     * evenly over the whole frame - a uniform field of dots,
-                     * not a hatch over a clipped region - and the tester reads
-                     * that as "又不对了".  A single sample above the threshold
-                     * is noise: sensor grain at the top of the range, not a
-                     * blown highlight.  A real clipped area is always several
-                     * pixels across, so require the neighbouring Y sample in
-                     * the same 32-bit word to be over the threshold too.
-                     *
-                     * This costs nothing - p1 is the other half of the word we
-                     * already loaded - and it is the difference between a
-                     * warning and a snowstorm.  The trade-off is honest: if
-                     * nothing in the frame is two pixels wide above the
-                     * threshold, nothing is clipped, and the zebra correctly
-                     * draws nothing.  上限 on the 功能 page is the knob. */
                     int p1 = (*lvp) >> 24 & 0xFF;
-                    if (p0 > lvmax) lvmax = p0;
-                    if (p0 < lvmin) lvmin = p0;
-                    if (unlikely(p0 > zlh && p1 > zlh - 20))
+                    int p2 = p0, p3 = p1;
+                    if (zpitch > 0)
                     {
+                        const uint32_t * lvp2 = (const uint32_t *)((const uint8_t *) lvp + zpitch);
+                        p2 = (*lvp2) >> 8 & 0xFF;
+                        p3 = (*lvp2) >> 24 & 0xFF;
+                    }
+                    int pavg = (p0 + p1 + p2 + p3 + 2) >> 2;
+
+                    if (pavg > lvmax) lvmax = pavg;
+                    if (pavg < lvmin) lvmin = pavg;
+                    if (unlikely(pavg > zlh))
+                    {
+                        ovl_zg_hi++;
                         BP = MP = color_over;
                         BN = MN = color_over_2;
                         painted++;
                     }
-                    else if (unlikely(p0 < zll))
+                    else if (unlikely(pavg < zll))
                     {
                         BP = MP = color_under;
                         BN = MN = color_under_2;
@@ -2220,6 +2238,7 @@ draw_zebra_and_focus( int Z, int F )
      * percentile selector takes over from the second pass. */
     static int thr = 96;
     static int thr_delta = 0;
+    static int thr_seeded = 0;
 
     if (F && focus_peaking)
     {
@@ -2478,7 +2497,18 @@ draw_zebra_and_focus( int Z, int F )
             }
 
             if (next_thr < 24) next_thr = 24;
-            thr = next_thr;
+
+            /* Step 117: the percentile is a SEED, not a reset.
+             *
+             * Step 116's integrator was applied on top of `thr = next_thr`, so
+             * every pass restarted from the selector's answer and took exactly
+             * one step.  A correction that never accumulates is not a loop, and
+             * that is why peak_words was still 95 on the 23:20 card with
+             * peak_nover = 691 and a target of 372.  Seed once, then let the
+             * loop own the value; the selector only caps how far it may drift
+             * upward. */
+            if (!thr_seeded) { thr = next_thr; thr_seeded = 1; }
+            if (thr > next_thr * 3) thr = next_thr * 3;
 
             /* Step 116: close the loop on the number actually painted.
              *
@@ -6040,6 +6070,7 @@ void bringup_overlay_gates(uint32_t *g)
         extern uint32_t lvp_live_score(int which);
         g[86] = lvp_live_score(0);
         g[87] = lvp_live_score(1);
+        g[88] = ovl_zg_hi;
     }
 }
 
