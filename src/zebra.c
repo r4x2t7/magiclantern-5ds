@@ -4349,16 +4349,22 @@ static int FAST ovl_lv_live(void)
  * frame of a take: a red dot and the elapsed time, top left.  It reads
  * __recording, which ML already maintains from Canon's property handler, so it
  * costs one branch and no property write.
+ *
+ * Step 99: the block is OFF at boot now.  It existed because nothing on this
+ * port had ever put a pixel into this buffer, so the answer had to be visible
+ * without the user doing anything; that answer came back "yes" on the body,
+ * and from here on the block is noise over the live view.  It is a switch in
+ * the 工具 page for the next time the question comes up.
  * ===================================================================== */
 
-static int ovl_selftest = 1;    /* on at boot, see bringup_draw_selftest() */
+static int ovl_selftest = 0;    /* a switch in 工具, see bringup_draw_selftest() */
 static int ovl_rec_indicator = 1;
 static volatile uint32_t ovl_selftest_frames;
 static int ovl_selftest_armed_at;   /* seconds clock when it was switched on */
 
-/* How long the boot-time self-test stays up.  Long enough to power the body
- * on, get into LiveView and look; short enough that it is gone before anyone
- * starts composing a shot.  The panel can arm it again at any time. */
+/* How long an armed self-test stays up.  Long enough to get into LiveView and
+ * look; short enough that it is gone before anyone starts composing a shot.
+ * The panel can arm it again at any time. */
 #define OVL_SELFTEST_SECONDS 30
 
 void bringup_selftest_set(int v);

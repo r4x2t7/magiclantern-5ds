@@ -982,120 +982,269 @@ static void ovl_dump(void)
 #endif
 
 /* =====================================================================
- * Step 97 - the SD card benchmark.
+ * Step 99 - the SD card benchmark, rebuilt around how the driver actually
+ * wants to be called.
  *
- * "发挥一下 5DS 真正的能力，5D3 不支持高速 SD 啊咱们支持高速 SD 卡" is the one
- * requirement that no amount of upstream porting answers: ML's own SD speed
- * test is a module (bench.mo) whose job is to call the same FIO_* entry points
- * this port already links against.  Modules are not loadable here yet - the
- * loader, the relocation and the module task are all upstream code that has
- * never run on this body - so the test is done natively instead: one file, one
- * sequential write, one sequential read, both through the card driver Canon
- * itself uses.
+ * "发挥一下 5DS 真正的能力，5D3 不支持高速 SD 啊咱们支持高速 SD 卡" is still the
+ * one requirement no amount of upstream porting answers: ML's own SD speed
+ * test is a module (bench.mo) that calls the same FIO_* entry points this port
+ * already links against, and modules do not load here yet.  So the test is
+ * native.  Step 97 wrote it; step 99 fixes why it did not work.
  *
- * It runs from the parked init task and never from a key handler: opening a
- * 16 MB file from the GUI task is precisely the kind of card I/O that
- * CONFIG_BRINGUP_NO_CARD_EARLY exists to keep out of Canon's way.  The menu
- * only sets sd_bench_request; the numbers come back in sd_bench_*_x10 so they
- * can be printed as "12.3 MB/s" without floating point.
+ * Step 97 reported a write speed and a read speed of exactly 0.0, and the
+ * write number moved by tens of percent between runs.  Neither fault was the
+ * card's.  Both were in this file, and both had the same cause: FIO_* was
+ * handed a *cacheable* buffer.
+ *
+ *   read   src/fio-ml.c:FIO_ReadFile() treats a cacheable pointer as a bug
+ *          report - it printf()s "fixme: please use fio_malloc", then
+ *          ASSERT(count <= 8192) and diverts through a temporary
+ *          fio_malloc().  This test read 64 KB at a time, so the assert
+ *          fired; and fio_malloc() has no DMA pool on this body (step 78 hit
+ *          the same wall), so it returned NULL and the read returned 0.  A
+ *          failed ASSERT is not quiet here: ml_assert_handler() writes an
+ *          ASSERTnn.LOG and calls console_show(), which is the wall of text
+ *          that appeared over the live view.
+ *
+ *   write  src/fio-ml.c:FIO_WriteFile() calls sync_caches() whenever the
+ *          source is cacheable - once per call.  256 calls of 64 KB meant 256
+ *          full data-cache flushes, each one throwing away the BMP mirror and
+ *          everything else ML had warm.  That is the jitter.
+ *
+ * The cure is the one upstream's own modules/bench/card_bench.c uses: pass an
+ * *uncacheable* alias of the buffer.  FIO_ReadFile() then skips the whole
+ * assert branch (ptr != CACHEABLE(ptr)) and FIO_WriteFile() skips
+ * sync_caches(), because in both cases the driver is already pointed at
+ * memory the DMA engine can read directly.  This is not a guess about the
+ * memory map: FIO_WriteFile() has always forwarded UNCACHEABLE(ptr) to Canon,
+ * so the alias is proven mapped and usable on this body.
+ *
+ * The catch is that the buffer must be *filled* through that same alias.
+ * Writing the pattern to the cacheable pointer would leave it dirty in the
+ * cache and the card would receive stale bytes.
+ *
+ * Two more habits came from card_bench.c:
+ *
+ *   - a warm-up pass that is measured and then thrown away.  The first
+ *     megabytes into a freshly created file pay for FAT and directory updates
+ *     and for the card's own garbage collection; that is the slow outlier,
+ *     and it was dragging down a single-sample average on every run.
+ *   - several measured passes, best kept.  The worst pass is reported too, so
+ *     the spread is visible instead of hidden behind one number.
+ *
+ * Everything still runs from the parked init task and never from a key
+ * handler: creating a 16 MB file from the GUI task is exactly the kind of
+ * card I/O CONFIG_BRINGUP_NO_CARD_EARLY exists to keep out of Canon's way.
+ * The menu only sets sd_bench_request.  Per-pass numbers also go to
+ * ML/DATA/SPDBENCH.TXT so they can be read on a PC.
  * ===================================================================== */
 volatile int sd_bench_request;   /* 1 = run it on the next parked-task tick */
 volatile int sd_bench_state;     /* 0 idle, 1 running, 2 done              */
-volatile int sd_bench_wr_x10;    /* write MB/s x 10                        */
-volatile int sd_bench_rd_x10;    /* read  MB/s x 10                        */
+volatile int sd_bench_wr_x10;    /* best measured write,  MB/s x 10        */
+volatile int sd_bench_rd_x10;    /* best measured read,   MB/s x 10        */
+volatile int sd_bench_wr_lo_x10; /* worst measured write pass, MB/s x 10   */
+volatile int sd_bench_rd_lo_x10; /* worst measured read  pass, MB/s x 10   */
 
-#define SD_BENCH_CHUNK  (64 * 1024)
-#define SD_BENCH_CHUNKS 256                     /* 16 MB total */
 #define SD_BENCH_FILE   "ML/DATA/SPDTEST.BIN"
+#define SD_BENCH_LOG    "ML/DATA/SPDBENCH.TXT"
+#define SD_BENCH_TOTAL  (16 * 1024 * 1024)      /* bytes per measured pass */
+#define SD_BENCH_PASSES 3                       /* measured passes, best kept */
+
+extern int get_ms_clock(void);
+extern void *_AllocateMemory(size_t size);
+extern void  _FreeMemory(void *ptr);
+
+/* MB/s x 10.  int64 because 16 MB * 10000 is 1.7e11, and because the divisor
+ * (ms * 1024 * 1024) overflows 32 bits as soon as a pass takes 4 s. */
+static int sd_bench_mbps_x10(long long bytes, int ms)
+{
+    if (ms <= 0 || bytes <= 0) return 0;
+    return (int)((bytes * 10000) / ((long long) ms * 1024 * 1024));
+}
+
+/* One measured write pass.  The file is removed first so every pass starts
+ * from an empty file - a pass that appended to the previous one would be
+ * measuring a different thing every time. */
+static long long sd_bench_write_pass(const uint8_t *ub, int chunk, int chunks, int *out_ms)
+{
+    FIO_RemoveFile(SD_BENCH_FILE);
+    FILE *f = FIO_CreateFile(SD_BENCH_FILE);
+    if (!f) { *out_ms = 0; return 0; }
+
+    int t0 = get_ms_clock();
+    long long wrote = 0;
+    for (int i = 0; i < chunks; i++)
+    {
+        if (FIO_WriteFile(f, ub, chunk) != chunk) break;
+        wrote += chunk;
+    }
+    FIO_CloseFile(f);
+    *out_ms = get_ms_clock() - t0;
+    return wrote;
+}
+
+/* One measured read pass.  O_SYNC is what upstream uses: it keeps the file
+ * from being satisfied out of Canon's own buffer cache, which would report
+ * RAM speed instead of card speed.  Never reads past what the write pass
+ * actually landed, so a card that filled up halfway cannot inflate the
+ * number. */
+static long long sd_bench_read_pass(uint8_t *ub, int chunk, long long limit, int *out_ms)
+{
+    FILE *f = FIO_OpenFile(SD_BENCH_FILE, O_RDONLY | O_SYNC);
+    if (!f) { *out_ms = 0; return 0; }
+
+    int t0 = get_ms_clock();
+    long long got = 0;
+    while (got + chunk <= limit)
+    {
+        int done = 0;
+        while (done < chunk)
+        {
+            int n = FIO_ReadFile(f, ub + done, chunk - done);
+            if (n <= 0) break;
+            done += n;
+        }
+        if (done < chunk) break;
+        got += chunk;
+    }
+    FIO_CloseFile(f);
+    *out_ms = get_ms_clock() - t0;
+    return got;
+}
 
 static void sd_bench_run(void)
 {
-    extern void *_AllocateMemory(size_t size);
-    extern int get_ms_clock(void);
+    sd_bench_state = 1;
+    sd_bench_wr_x10 = sd_bench_rd_x10 = 0;
+    sd_bench_wr_lo_x10 = sd_bench_rd_lo_x10 = 0;
 
-    sd_bench_state  = 1;
-    sd_bench_wr_x10 = 0;
-    sd_bench_rd_x10 = 0;
-
-    /* 64 KB chunks, not 4 KB: below the card's own erase/write granularity a
-     * "sequential" test measures the buffer cache, not the media.  Falling
-     * back to 4 KB keeps the feature working on a body whose allocator is
-     * already carrying the BMP mirror. */
-    int chunk = SD_BENCH_CHUNK;
-    uint8_t *buf = (uint8_t *) _AllocateMemory(chunk);
-    if (!buf)
+    /* Descending probe.  1 MB is 16 calls per pass, which is where per-call
+     * overhead stops mattering; but this body's allocator is already holding
+     * the 518400-byte BMP mirror and may refuse.  Whatever succeeds is used.
+     * 64 KB is the step-97 size and the floor: below that the card's own
+     * erase granularity dominates and the number stops meaning anything. */
+    static const int probe[] = { 1024*1024, 512*1024, 256*1024, 128*1024, 64*1024 };
+    uint8_t *buf = 0;
+    int chunk = 0;
+    for (unsigned i = 0; i < sizeof(probe) / sizeof(probe[0]); i++)
     {
-        static uint8_t small[4096];
-        buf = small;
-        chunk = sizeof(small);
+        buf = (uint8_t *) _AllocateMemory(probe[i]);
+        if (buf) { chunk = probe[i]; break; }
+    }
+    if (!buf) { boot_log("BS no buffer"); sd_bench_state = 2; return; }
+
+    /* Fill through the alias, not through buf: buf's lines would stay dirty in
+     * the cache and the DMA engine would read whatever was in RAM before. */
+    uint8_t *ub = (uint8_t *) UNCACHEABLE(buf);
+    {
+        uint32_t *w = (uint32_t *) ub;
+        for (int i = 0; i < chunk / 4; i++) w[i] = 0x5A5A5A5A;
     }
 
-    for (int i = 0; i < chunk; i++) buf[i] = (uint8_t)(i * 31);
+    int chunks = SD_BENCH_TOTAL / chunk;
+    boot_log_hex("BS chunk",  (unsigned) chunk);
+    boot_log_hex("BS chunks", (unsigned) chunks);
 
-    int chunks = (16 * 1024 * 1024) / chunk;
-    boot_log_hex("BS chunk", (unsigned int) chunk);
-    boot_log_hex("BS chunks", (unsigned int) chunks);
+    int wr_pass[SD_BENCH_PASSES];
+    int rd_pass[SD_BENCH_PASSES];
+    for (int p = 0; p < SD_BENCH_PASSES; p++) wr_pass[p] = rd_pass[p] = 0;
 
-    /* --- write --- */
+    /* --- warm-up: a real half-size write, measured, then thrown away --- */
     {
-        FILE *f = FIO_CreateFile(SD_BENCH_FILE);
-        if (!f)
-        {
-            boot_log("BS create FAILED");
-            sd_bench_state = 2;
-            return;
-        }
-        int t0 = get_ms_clock();
-        long long wrote = 0;
-        for (int i = 0; i < chunks; i++)
-        {
-            if (FIO_WriteFile(f, buf, chunk) != chunk)
-            {
-                boot_log_hex("BS write short at", (unsigned int) i);
-                break;
-            }
-            wrote += chunk;
-        }
-        FIO_CloseFile(f);
-        int dt = get_ms_clock() - t0;
-        boot_log_hex("BS write ms", (unsigned int) dt);
-        /* Divide by what actually landed, not by what was asked for: a card
-         * that fills up halfway must not report twice its real speed. */
-        if (dt > 0 && wrote > 0)
-            sd_bench_wr_x10 = (int)((wrote * 10000 / 1024 / 1024) / dt);
+        int ms = 0;
+        long long b = sd_bench_write_pass(ub, chunk, chunks / 2, &ms);
+        boot_log_hex("BS warm wr", (unsigned) sd_bench_mbps_x10(b, ms));
     }
 
-    /* --- read --- */
+    /* --- measured writes; the last one leaves the file behind for the reads --- */
+    long long file_bytes = 0;
+    int wbest = 0, wworst = 0;
+    for (int p = 0; p < SD_BENCH_PASSES; p++)
     {
-        FILE *f = FIO_OpenFile(SD_BENCH_FILE, O_RDONLY | O_SYNC);
-        if (f)
+        int ms = 0;
+        long long b = sd_bench_write_pass(ub, chunk, chunks, &ms);
+        file_bytes = b;
+        int v = sd_bench_mbps_x10(b, ms);
+        wr_pass[p] = v;
+        if (v > 0)
         {
-            int t0 = get_ms_clock();
-            int got = 0;
-            for (int i = 0; i < chunks; i++)
-            {
-                int want = chunk, done = 0;
-                while (done < want)
-                {
-                    int n = FIO_ReadFile(f, buf + done, want - done);
-                    if (n <= 0) break;
-                    done += n;
-                }
-                if (done < want) break;
-                got += done;
-            }
-            FIO_CloseFile(f);
-            int dt = get_ms_clock() - t0;
-            boot_log_hex("BS read ms", (unsigned int) dt);
-            if (dt > 0 && got > 0)
-                sd_bench_rd_x10 = (int)(((long long) got * 10000 / 1024 / 1024) / dt);
+            if (v > wbest) wbest = v;
+            if (!wworst || v < wworst) wworst = v;
         }
-        else boot_log("BS reopen FAILED");
+        boot_log_hex("BS wr pass", (unsigned) v);
+    }
+    sd_bench_wr_x10    = wbest;
+    sd_bench_wr_lo_x10 = wworst;
+
+    /* --- reads, off the file the last write pass left on the card --- */
+    if (file_bytes <= 0)
+    {
+        boot_log("BS nothing written");
+    }
+    else
+    {
+        /* Let the card settle: upstream sleeps 2 s between its write and read
+         * phases for the same reason - a card still flushing its own write
+         * buffer answers reads from that buffer and reports RAM speed. */
+        msleep(1000);
+
+        int rbest = 0, rworst = 0;
+        for (int p = 0; p < SD_BENCH_PASSES; p++)
+        {
+            int ms = 0;
+            long long b = sd_bench_read_pass(ub, chunk, file_bytes, &ms);
+            int v = sd_bench_mbps_x10(b, ms);
+            rd_pass[p] = v;
+            if (v > 0)
+            {
+                if (v > rbest) rbest = v;
+                if (!rworst || v < rworst) rworst = v;
+            }
+            boot_log_hex("BS rd pass", (unsigned) v);
+        }
+        sd_bench_rd_x10    = rbest;
+        sd_bench_rd_lo_x10 = rworst;
+    }
+
+    /* --- the numbers, on the card, per pass --- */
+    {
+        FILE *log = FIO_CreateFile(SD_BENCH_LOG);
+        if (log)
+        {
+            my_fprintf(log, "ML 5DS SD benchmark (step 99)\n");
+            my_fprintf(log, "chunk %d KB x %d = %d MB per pass, %d measured passes + 1 warm-up\n",
+                       chunk / 1024, chunks, chunk / 1024 * chunks / 1024, SD_BENCH_PASSES);
+
+            my_fprintf(log, "\n-- write (MB/s) --\n");
+            for (int p = 0; p < SD_BENCH_PASSES; p++)
+                my_fprintf(log, "pass %d : %d.%d\n", p + 1, wr_pass[p] / 10, wr_pass[p] % 10);
+            my_fprintf(log, "best %d.%d   worst %d.%d\n",
+                       sd_bench_wr_x10 / 10, sd_bench_wr_x10 % 10,
+                       sd_bench_wr_lo_x10 / 10, sd_bench_wr_lo_x10 % 10);
+
+            my_fprintf(log, "\n-- read (MB/s) --\n");
+            for (int p = 0; p < SD_BENCH_PASSES; p++)
+                my_fprintf(log, "pass %d : %d.%d\n", p + 1, rd_pass[p] / 10, rd_pass[p] % 10);
+            my_fprintf(log, "best %d.%d   worst %d.%d\n",
+                       sd_bench_rd_x10 / 10, sd_bench_rd_x10 % 10,
+                       sd_bench_rd_lo_x10 / 10, sd_bench_rd_lo_x10 % 10);
+
+            my_fprintf(log, "\n-- context --\n");
+            my_fprintf(log, "5D3 SD slot    : ~20 MB/s (legacy, and it slows the whole body)\n");
+            my_fprintf(log, "5DS SD slot    : UHS-I SDR104, 104 MB/s bus\n");
+            my_fprintf(log, "write / bus    : %d percent (60-80 is normal for sustained write)\n",
+                       sd_bench_wr_x10 ? sd_bench_wr_x10 * 100 / 1040 : 0);
+            my_fprintf(log, "read  / bus    : %d percent\n",
+                       sd_bench_rd_x10 ? sd_bench_rd_x10 * 100 / 1040 : 0);
+            FIO_CloseFile(log);
+        }
     }
 
     FIO_RemoveFile(SD_BENCH_FILE);
-    boot_log_hex("BS wr x10", (unsigned int) sd_bench_wr_x10);
-    boot_log_hex("BS rd x10", (unsigned int) sd_bench_rd_x10);
+    _FreeMemory(buf);
+
+    boot_log_hex("BS wr x10", (unsigned) sd_bench_wr_x10);
+    boot_log_hex("BS rd x10", (unsigned) sd_bench_rd_x10);
     sd_bench_state = 2;
 }
 

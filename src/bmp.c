@@ -276,6 +276,8 @@ extern volatile int sd_bench_request;
 extern volatile int sd_bench_state;
 extern volatile int sd_bench_wr_x10;
 extern volatile int sd_bench_rd_x10;
+extern volatile int sd_bench_wr_lo_x10;
+extern volatile int sd_bench_rd_lo_x10;
 
 /* Step 98: the 工具 page's table (init.c) and the two draw self-tests
  * (zebra.c).  Same contract as the 功能 table above - a count, a label, a value
@@ -2103,9 +2105,11 @@ static void mp_draw_list(int which, int bx, int by, int bw)
                        (unsigned)(uintptr_t) get_bvram_mirror());
 
             bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(45), COLOR_BG), bx + 26, note_y + 18,
-                       "sd  write %d.%d MB/s   read %d.%d MB/s   %s",
+                       "sd  wr %d.%d/%d.%d  rd %d.%d/%d.%d  %s",
                        sd_bench_wr_x10 / 10, sd_bench_wr_x10 % 10,
+                       sd_bench_wr_lo_x10 / 10, sd_bench_wr_lo_x10 % 10,
                        sd_bench_rd_x10 / 10, sd_bench_rd_x10 % 10,
+                       sd_bench_rd_lo_x10 / 10, sd_bench_rd_lo_x10 % 10,
                        sd_bench_state == 1 ? "running" :
                        sd_bench_state == 2 ? "done" : "not run");
         }
