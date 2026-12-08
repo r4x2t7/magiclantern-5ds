@@ -4908,3 +4908,74 @@ Deployed to `H:/autoexec.bin` and `H:/autoexec.step107.bin`.
 2. Point at something bright, open 诊断, press **SET** - the card gets
    `ML/OVL.PGM` and `ML/LUMA.PGM`.  Those two decide the zebra and the
    histogram question without another round of photographs.
+
+---
+
+## 11.36 step 108 (2026-12-08) - four guesses is enough: the navigator learns its own codes
+
+### 11.36.1 What the 20:31 report killed
+
+> 右键和上建依旧不行，现在按下遥感触发右键。不过按住遥感还是可以触发上下左右的
+
+Clicking the stick centre sends `0x40`, so `0x40` is the **centre button**, not
+RIGHT - and step 107's four-pair table was wrong for the third time.  Holding
+the stick does reach all four directions, so the codes exist; they are just not
+the ones any of the three tables proposed.
+
+Step 100 said quadrants, step 102 said `0x36..0x3d` cardinals, step 107 said
+`0x37/0x38, 0x39/0x3a, 0x3b/0x3c, 0x3f/0x40`.  All three were guesses dressed as
+deductions, and each cost a build and a trip to the camera.
+
+### 11.36.2 So the body learns them
+
+Four config values are now the mapping:
+
+```c
+static CONFIG_INT( "keys.up",    mp_key_up,    0x38 );
+static CONFIG_INT( "keys.down",  mp_key_down,  0x3a );
+static CONFIG_INT( "keys.left",  mp_key_left,  0x3c );
+static CONFIG_INT( "keys.right", mp_key_right, 0x40 );
+```
+
+**SET on the 诊断 page** starts a four-step walk: the row that normally shows the
+key ring becomes `按 上`, then `按 下`, `按 左`, `按 右`.  Each press is captured
+into the matching config value; anything arriving within 250 ms of a capture is
+swallowed, so the release that follows a press cannot be mistaken for the next
+direction.  `bringup_config_dirty` is set, so the parked task writes them to
+`MAGIC.CFG` and they survive a power cycle.
+
+`mp_key_is_release()` now derives its swallow list from the learned codes
+(`press + 1`, the numbering SET proves) instead of a hard-coded set, so a
+correctly learned pair cannot double-step.
+
+`bmp.c` needed `#include "config.h"` for `CONFIG_INT`; it had never used the
+macro before.
+
+### 11.36.3 Zebra confirmed, peaking still bottom-heavy
+
+The 20:31 frame shows the zebra working across the whole picture - the first
+time on this port.  That is consistent with step 107's finding that
+`zebra_words = 0` was the counter, not the draw.
+
+Peaking still concentrates in the lower part of the frame.  `peak_ntotal =
+46464` with `xEnd - xStart = 704` means `yEnd - yStart = 396`, i.e. `off = 34`
+and the loop covers BMP rows 42..438 - the middle 82%, not the bottom fifth.  So
+either the scene really is textured only there, or the pixels the user sees are
+not peaking.  `ML/OVL.PGM` answers it directly.
+
+### 11.36.4 Build and deployment
+
+```
+build/autoexec.bin  382208 bytes   md5 a693817c226171fa3a9e6c805e00ffcf
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step108.bin`.
+
+### 11.36.5 What to do
+
+1. `s108` -> 诊断 page -> **SET** -> press up, down, left, right when prompted.
+   The mapping is then whatever the body says, and no further guessing is
+   possible or needed.
+2. On the same page, **TRASH** writes `ML/OVL.PGM` and `ML/LUMA.PGM`.  Those two
+   files settle the peaking distribution and the histogram in one look.

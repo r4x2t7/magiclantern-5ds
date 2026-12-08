@@ -28,6 +28,7 @@
 #include "bmp.h"
 #include "font.h"
 #include "compositor.h"
+#include "config.h"     /* Step 108: CONFIG_INT for the learned navigator codes */
 #include <stdarg.h>
 #include "propvalues.h"
 /* Step 96: the 功能 tab walks the real ML menu tree.  menu.h is data only -
@@ -2016,11 +2017,15 @@ static void mp_draw_value(int tab, int row, int bx, int bw, int ry, int sel)
         if      (row == 0) txt = lvp_ptr ? "有" : "无";
         else if (row == 1)
         {
-            /* Step 103: the last eight codes, oldest first.  Press up, down,
-             * left, right once each and this row reads the four codes plus
-             * their releases. */
+            /* Step 108: while learning, this row is the prompt. */
+            extern int mp_key_learn_step(void);
             extern void bringup_key_ring(char *, int);
-            bringup_key_ring(num, sizeof(num));
+            int step = mp_key_learn_step();
+            if (step)
+                txt = (step == 1) ? "按 上" : (step == 2) ? "按 下" :
+                      (step == 3) ? "按 左" : "按 右";
+            else
+                bringup_key_ring(num, sizeof(num));
         }
         else if (row == 2) snprintf(num, sizeof(num), "%d", ml_hook_task_count());
         else               txt = MP_VERSION_TEXT;
@@ -2765,57 +2770,60 @@ int bringup_menu_key_dump(void)
  * (handle_ml_menu_keys(), case BGMT_MENU -> give_semaphore): the key that would
  * otherwise open Canon's menu becomes "leave ML's menu", so the two screens
  * never open at once. */
-/* Step 107: the real codes, read off the card instead of guessed.
+/* Step 108: stop guessing, learn the four codes from the body.
  *
- * KEYS.TXT from the 20:13 run - the counts were unreadable (`%u` is not
- * implemented in ML's formatter) but the codes themselves came through:
+ * Steps 100, 102 and 107 each proposed a mapping for the 5DS navigator and each
+ * was wrong in a different way - quadrants, then 0x36..0x3d cardinals, then four
+ * press/release pairs read off KEYS.TXT.  The 20:31 report killed the third one
+ * too: "按下摇杆触发右键" - clicking the stick centre sends 0x40, so 0x40 is the
+ * centre button, not RIGHT.
  *
- *     0x37  0x38  0x39  0x3b  0x3c  0x3f  0x40
+ * Four guesses is enough.  These four config values are the mapping, and SET on
+ * the 诊断 page walks the user through filling them in:
  *
- * Four adjacent pairs, and in every pair the odd member is the release - the
- * same numbering SET proves (0x04 press, 0x05 release):
+ *     按 SET -> "按 上" -> press up -> "按 下" -> ... -> "按 右" -> saved
  *
- *     0x37 / 0x38   up     release / press
- *     0x39 / 0x3a   down   release / press
- *     0x3b / 0x3c   left   release / press
- *     0x3f / 0x40   right  release / press
- *
- * The tester's own report pins two of them: "这个按钮按下去是0x40" (right is
- * 0x40), and left already worked on 0x3c.  That leaves up/down as the two
- * remaining pairs in body order.
- *
- * It also explains both halves of "我按右和下是没反应的": 0x40 was not mapped
- * at all, and 0x3a was mapped as "next page", so pressing down changed tab
- * instead of moving the row.
- *
- * Step 100 read these as joystick quadrants and step 102 read them as
- * 0x36..0x3d; both were wrong for the same reason - they assumed the codes
- * were contiguous cardinals.  They are four buttons with two codes each.
- *
- * Returns -1 for up, +1 for down, 0 for anything else. */
+ * Each capture ignores anything arriving within 250 ms, so the release that
+ * follows a press cannot be mistaken for the next direction.  The values go
+ * through the normal CONFIG_INT path, so they land in MAGIC.CFG and survive a
+ * power cycle. */
+static CONFIG_INT( "keys.up",    mp_key_up,    0x38 );
+static CONFIG_INT( "keys.down",  mp_key_down,  0x3a );
+static CONFIG_INT( "keys.left",  mp_key_left,  0x3c );
+static CONFIG_INT( "keys.right", mp_key_right, 0x40 );
+
+static int mp_learn_step;       /* 0 = off, 1..4 = waiting for up/down/left/right */
+static int mp_learn_last_ms;
+
+int mp_key_learn_step(void) { return mp_learn_step; }
+void mp_key_learn_start(void) { mp_learn_step = 1; mp_learn_last_ms = get_ms_clock(); }
+
 static int mp_key_vertical(unsigned int key)
 {
-    switch (key)
-    {
-        case 0x38: return -1;   /* up    press */
-        case 0x36: return -1;   /* up    - kept as an alias, costs nothing */
-        case 0x3a: return 1;    /* down  press */
-    }
+    if ((int) key == mp_key_up)   return -1;
+    if ((int) key == mp_key_down) return 1;
     return 0;
 }
 
-/* The release of the button whose press was just handled.  Swallowing it is
- * what turns "two rows per press" into one; answering 0 would hand it to
- * Canon, which would then move its own selection. */
+/* The release of a button whose press was just handled.  Canon numbers the
+ * release as press + 1 (SET is 0x04 / 0x05), so the learned codes define their
+ * own releases and the odd list below is only a backstop.  Swallowing a release
+ * is what turns "two rows per press" into one. */
 static int mp_key_is_release(unsigned int key)
 {
+    unsigned int c;
+    c = (unsigned int) mp_key_up;    if (!(c & 1) && key == c + 1) return 1;
+    c = (unsigned int) mp_key_down;  if (!(c & 1) && key == c + 1) return 1;
+    c = (unsigned int) mp_key_left;  if (!(c & 1) && key == c + 1) return 1;
+    c = (unsigned int) mp_key_right; if (!(c & 1) && key == c + 1) return 1;
+
     switch (key)
     {
-        case 0x37:              /* up    release */
+        case 0x37:              /* up    release (step 107 guess, harmless) */
         case 0x39:              /* down  release */
         case 0x3b:              /* left  release */
-        case 0x3f:              /* right release */
-        case 0x3d:              /* old guess, still harmless to swallow */
+        case 0x3f:              /* centre release */
+        case 0x3d:
             return 1;
     }
     return 0;
@@ -2840,12 +2848,44 @@ int bringup_menu_demo_key(unsigned int key)
          * the press, the odd one on the release - and step 100 answered 1 for
          * both halves, so one physical press moved the selection two rows.
          * That is the "按上是两次向上" half of the report. */
+        /* Step 108: key learning owns the keyboard while it runs.  Anything
+         * within 250 ms of the previous capture is part of the same gesture
+         * (the release), so it is swallowed rather than recorded as the next
+         * direction. */
+        if (mp_learn_step)
+        {
+            extern int bringup_config_dirty;
+            extern int get_ms_clock(void);
+            int now = get_ms_clock();
+            if (now - mp_learn_last_ms > 250)
+            {
+                switch (mp_learn_step)
+                {
+                    case 1: mp_key_up    = (int) key; break;
+                    case 2: mp_key_down  = (int) key; break;
+                    case 3: mp_key_left  = (int) key; break;
+                    case 4: mp_key_right = (int) key; break;
+                }
+                mp_learn_last_ms = now;
+                mp_learn_step = (mp_learn_step >= 4) ? 0 : mp_learn_step + 1;
+                bringup_config_dirty = 1;
+                mp_draw();
+                return 1;
+            }
+            return 1;
+        }
+
         if (mp_key_is_release(key)) return 1;
 
-        /* Step 106: SET on the 诊断 page asks the parked task for a screenshot.
-         * Two PGM files, ML/OVL.PGM and ML/LUMA.PGM - see bringup_dump_overlay()
-         * for why the stock take_screenshot() cannot run on this body. */
+        /* Step 106/108: on the 诊断 page, SET starts the key learning and TRASH
+         * asks the parked task for the two PGM screenshots. */
         if (mp_tab == 1 && key == 0x04)
+        {
+            mp_key_learn_start();
+            mp_draw();
+            return 1;
+        }
+        if (mp_tab == 1 && key == 0x0D)
         {
             extern volatile int mp_dump_request;
             mp_dump_request = 1;
@@ -2927,13 +2967,10 @@ int bringup_menu_demo_key(unsigned int key)
             }
         }
 
-        /* Step 107: LEFT/RIGHT walk the tab strip.  0x3c is left and 0x40 is
-         * right - the two presses that KEYS.TXT and the tester's report agree
-         * on.  Step 93 bound 0x39 as RIGHT, but 0x39 is DOWN's release, so
-         * releasing down changed page. */
-        if (key == 0x40 || key == 0x3c)             /* RIGHT / LEFT: page */
+        /* Step 108: LEFT/RIGHT walk the tab strip, using the learned codes. */
+        if ((int) key == mp_key_right || (int) key == mp_key_left)
         {
-            mp_tab = (mp_tab + (key == 0x40 ? 1 : MP_TABS - 1)) % MP_TABS;
+            mp_tab = (mp_tab + ((int) key == mp_key_right ? 1 : MP_TABS - 1)) % MP_TABS;
             if (mp_sel >= mp_row_count[mp_tab]) mp_sel = mp_row_count[mp_tab] - 1;
             if (mp_sel < 0) mp_sel = 0;
             /* Step 97: the 功能 page has thirteen rows behind a five-row
