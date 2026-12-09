@@ -1457,6 +1457,80 @@ uint32_t lvp_frame_ptr_fresh(void)
     return lvp_frame_ptr();
 }
 
+/* Step 125: read the frame through the cache, not around it.
+ *
+ * Step 122 published `UNCACHEABLE(p)` because the cached view held stale
+ * lines - and that fixed correctness, at a price the tester measured as "延迟
+ * 非常大，感觉有半秒".  The price is the access type: an uncached read on this
+ * body is a single strongly-ordered transaction with no line fill, so the
+ * peaking scan (46464 samples x 5 taps) and the zebra scan (43200 blocks x 1
+ * word) turn into ~280000 of them per pass.  At even 1 us each that is 280 ms,
+ * which is the half second.
+ *
+ * The fix is not to stop caching but to keep the cache coherent: invalidate
+ * the range once at the top of a pass, then read through the cached alias.
+ * One line fill then serves eight luma samples instead of one, and the reads
+ * hit L1 afterwards.
+ *
+ * `dcache_inval_range` (not clean+inval) is the right operation: ML never
+ * writes this buffer, Canon does, so discarding local lines is exactly what is
+ * wanted and there is nothing dirty to write back. */
+/* Step 125: is `CACHEABLE(p)` really the same memory as `p`?
+ *
+ * The whole speed fix rests on that, and it is exactly the kind of assumption
+ * that has cost this port twenty builds: `lv` read 0, `disp_mode_x` turned out
+ * to be an output, `DISPLAY_IS_ON` was a constant from another body, and the
+ * three `YUV422_LV_BUFFER_*` addresses are marked "FIXME these are wrong".  So
+ * do not assume it - measure it.
+ *
+ * Read 64 words through both views after invalidating the cached one.  If the
+ * two views are the same DRAM with different attributes they agree exactly;
+ * if bit 30 selects a different region they disagree almost everywhere.  The
+ * answer decides which pointer get_yuv422_vram() publishes, and it is logged
+ * so the card says which path the build took.
+ *
+ * Returns 1 for "same memory, read it cached", 0 for "different, stay
+ * uncached".  Evaluated once per boot. */
+static int lvp_alias_ok = -1;
+
+int lvp_cached_alias_ok(void)
+{
+    if (lvp_alias_ok >= 0) return lvp_alias_ok;
+
+    extern uint32_t lvp_frame_ptr_best(void);
+    uint32_t p = lvp_frame_ptr_best();
+    if (!p) p = lvp_frame_ptr_fresh();
+    if (!p) p = lvp_frame_ptr();
+
+    uint32_t c = (uint32_t) CACHEABLE(p);
+    if (!p || c == p) { lvp_alias_ok = 0; boot_log("LV alias none"); return 0; }
+
+    dcache_inval_range((void *) c, 8192);
+
+    int same = 0;
+    for (int i = 0; i < 64; i++)
+    {
+        uint32_t o = (uint32_t) i * 64;
+        if (*(volatile uint32_t *)(p + o) == *(volatile uint32_t *)(c + o)) same++;
+    }
+
+    lvp_alias_ok = (same >= 60) ? 1 : 0;
+    boot_log_hex("LV alias  ", (uint32_t)((same << 8) | lvp_alias_ok));
+    return lvp_alias_ok;
+}
+
+void lvp_frame_inval(void)
+{
+    extern uint32_t lvp_frame_ptr_best(void);
+    uint32_t p = lvp_frame_ptr_best();
+    if (!p) p = lvp_frame_ptr_fresh();
+    if (!p) p = lvp_frame_ptr();
+
+    unsigned int sz = (unsigned int) vram_lv.pitch * (unsigned int) vram_lv.height;
+    if (p && sz > 64)
+        dcache_inval_range((void *) CACHEABLE(p), sz);
+}
+
 /* Step 114: decide which of the two pointers is a live frame, by measurement.
  *
  * Five builds have been spent arguing about this.  `lvp_frame_ptr()` returns
@@ -3118,6 +3192,14 @@ int bringup_dump_frame(const char *name, uint32_t ptr, int pitch, int w)
 
 int bringup_dump_overlay(void)
 {
+    /* Step 125: the frame is read through the cache now, so a dump taken from
+     * this task - which is not the draw task - has to invalidate first or it
+     * writes whatever the cache happened to hold. */
+    {
+        extern void lvp_frame_inval(void);
+        lvp_frame_inval();
+    }
+
     uint8_t *b = bmp_vram_overlay();
     if (b)
         mp_pgm_write("ML/OVL.PGM", b, 720, 480, BMPPITCH, 0, 0, 0, 2, 2);

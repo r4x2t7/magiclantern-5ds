@@ -6261,3 +6261,85 @@ MAKE_EXIT=2                        (zip only)
 ```
 
 Deployed to `H:/autoexec.bin` and `H:/autoexec.step124.bin`, version `s124`.
+
+---
+
+## 11.52 step 125 (2026-12-09) - half a second, and where it went
+
+The 22:08 photograph is the first one showing both overlays working at once:
+green peaking on the edges of a keyboard and a bag, a red hatch on the
+highlights, the histogram in the corner, 17% on the spotmeter.  Three faults
+remain visible in it, and one of them explains the lag.
+
+### 11.52.1 The cost of being correct
+
+Step 122 published `UNCACHEABLE(p)` - the uncached view - because the cached one
+held stale lines.  That was right, and it is also the half second:
+
+```
+zebra   43200 blocks x 1 word
+peaking 46464 samples x 5 taps (plus one for the shadow test)
+        ~280000 uncached reads per pass
+```
+
+An uncached read on this body is a single strongly-ordered transaction with no
+line fill, so it costs a bus round trip rather than a cache hit.  At ~1 us that
+is 280 ms per pass, and the pass only runs every second or third frame, which is
+the "延迟非常大，感觉有半秒".
+
+### 11.52.2 Keep the cache, keep it coherent
+
+The fix is not to stop caching; it is to invalidate once and read through the
+cached alias:
+
+```c
+/* top of draw_zebra_and_focus() */
+lvp_frame_inval();          /* dcache_inval_range over pitch*height */
+
+/* and get_yuv422_vram() publishes CACHEABLE(p) */
+```
+
+One 32-byte line fill then serves eight luma samples instead of one, and the
+peaking taps hit L1.  `dcache_inval_range` rather than clean+inval is correct
+here: ML never writes this buffer, Canon does, so there is nothing dirty to
+write back and discarding local lines is exactly what is wanted.
+
+### 11.52.3 But do not assume the alias
+
+Whether `0x3F......` is the cached mapping of the same DRAM as `0x7F......` is
+the one assumption this whole speed-up rests on, and it is the same shape of
+assumption that has cost this port twenty builds.  So `lvp_cached_alias_ok()`
+measures it: 64 words read through both views after invalidating, and the
+answer decides which pointer is published.
+
+* 60 of 64 agree -> cached, fast;
+* fewer -> the uncached pointer, correct and slow, and `B2.TXT` says so with
+  `LV alias = 0x....` (the count in the high byte, the verdict in the low).
+
+The same function is why this cannot silently regress into the stale-frame bug
+of steps 113-122.
+
+### 11.52.4 The grid was still on, and so was the debug HUD
+
+`ovl_calib` had defaulted to 1 since step 113, so every boot drew a white border,
+two quarter lines and a red cross over the picture - visible in the 22:08
+photograph as the red lines through the frame.  Default 0; INFO on 诊断 still
+turns it on.
+
+`bringup_lv_hud()` drew three lines of counters in the top-left corner
+("rdu liu zdu" in the photograph, with the CJK glyphs missing).  Behind
+`hud.draw`, default 0.
+
+### 11.52.5 Published
+
+`platform/5DS.114/EXPERIMENTAL.md` states what works, what does not, and which
+constants in the tree are known to be wrong, because the repository is now
+public and a reader deserves that list more than a feature list.  Tagged
+`v0.1-experimental` on branch `dev`.
+
+### 11.52.6 Build
+
+```
+build/autoexec.bin  387488 bytes   md5 e0582f984943271972973a29c7ca1496
+MAKE_EXIT=2                        (zip only)
+```

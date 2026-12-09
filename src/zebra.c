@@ -2260,6 +2260,18 @@ draw_zebra_and_focus( int Z, int F )
     }
     ovl_draw_pass++;
 
+    /* Step 125: one invalidate per pass, then every scan below reads through
+     * the cache.  vram_lv.vram is the cached alias (see get_yuv422_vram), and
+     * without this line it would hold whatever was cached before Canon wrote
+     * the frame - which is the stale-frame bug of steps 113-122.  Doing it
+     * here, once, is also why the scans can afford to be thorough: the cost of
+     * 706 KB of invalidate is about a millisecond, and it removes ~280000
+     * uncached reads. */
+    {
+        extern void lvp_frame_inval(void);
+        lvp_frame_inval();
+    }
+
     uint8_t * const bvram = bmp_vram_overlay();
     if (unlikely(!bvram)) { ovl_bvram_null++; return 0; }
     if (unlikely(!bvram_mirror)) { ovl_mirror_null++; return 0; }
@@ -4957,7 +4969,16 @@ static void ovl_paint_both(int x, int y, int w, int h, uint8_t color)
 /* Step 113: ON at boot.  The tester should not have to navigate to produce the
  * one measurement this port still needs - boot, photograph the screen, done.
  * INFO on the 诊断 page turns it off again. */
-static int ovl_calib = 1;
+/* Step 125: off by default.  It was on at boot since step 113 so a single
+ * power-on produced a photograph of the grid without a key press - the
+ * alignment work is done, and the 22:08 photograph shows the red cross and the
+ * white quarter lines sitting on top of a working overlay, which is a
+ * diagnostic tool being mistaken for a defect.  INFO on the 诊断 page still
+ * turns it on. */
+static int ovl_calib = 0;
+
+/* Step 125: the top-left debug HUD, off by default - see the call site. */
+static CONFIG_INT( "hud.draw", hud_draw, 0 );
 
 void bringup_calib_set(int v)
 {
@@ -5557,7 +5578,12 @@ livev_lopriority_task( void* unused )
         {
             draw_histogram_and_waveform(0);
             #ifdef CONFIG_BRINGUP_LV_HUD
-            bringup_lv_hud();
+            /* Step 125: off unless asked for.  Three lines of debug text in the
+             * top-left corner of every frame is a bring-up instrument, and the
+             * 22:08 photograph shows what it looks like next to a working
+             * overlay: "rdu liu zdu" over the picture.  `hud.draw = 1` in
+             * MAGIC.CFG brings it back. */
+            if (hud_draw) bringup_lv_hud();
             #endif
         }
     }

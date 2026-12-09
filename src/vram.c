@@ -832,7 +832,16 @@ struct vram_info * get_yuv422_vram()
         if (!p) p = lvp_frame_ptr_fresh();
         if (!p) p = lvp_frame_ptr();
 
-        if (p) vram_lv.vram = (void *) UNCACHEABLE(p);
+        /* Step 125: publish the cached alias - but only if the body agrees that
+         * it is an alias.  lvp_cached_alias_ok() compares 64 words through both
+         * views and answers from the hardware rather than from a macro name;
+         * if bit 30 turns out to select a different region, this stays on the
+         * uncached pointer and the overlays stay correct, just slow. */
+        if (p)
+        {
+            extern int lvp_cached_alias_ok(void);
+            vram_lv.vram = (void *)(lvp_cached_alias_ok() ? (uint32_t) CACHEABLE(p) : p);
+        }
     }
     #endif
     return &vram_lv;
