@@ -799,32 +799,35 @@ struct vram_info * get_yuv422_vram()
      * lvp_draw_hist() reads the raw pointer and always showed real changes,
      * so use exactly that pointer here.  No-op until the probe completes. */
     {
-        /* Step 114: no longer a fixed choice between "the probe" and "the fresh
-         * read".  lvp_frame_ptr_auto() runs a liveness test at boot - a live
-         * frame changes between two fields, a buffer nobody writes does not -
-         * and returns whichever pointer won.  Before the test has run it
-         * returns the probe's pointer, which is the one that produced a correct
-         * spotmeter in step 104. */
+        /* Step 122: three sources, in order, and never a CACHEABLE() address.
+         *
+         * The 20:54 card settles what steps 120 and 121 actually did, and the
+         * answer is nothing: B2.TXT contains no "LV pick" line, so
+         * lvp_pick_buffer() never ran, so lvp_frame_ptr_best() returned 0, so
+         * this block fell through and `vram_lv.vram` kept the value the
+         * CACHEABLE() assignment above produced - 0x3F42A000.
+         *
+         * That is the cached alias of the frame (mem_defs.h: CACHEABLE clears
+         * bit 30, UNCACHEABLE sets it).  Canon's display engine writes through
+         * the uncached view, so the cached alias holds whatever the data cache
+         * happened to contain - stale bytes.  LUMA.PGM was salt-and-pepper for
+         * exactly this reason, and every threshold in steps 101-119 was being
+         * tuned against stale bytes.
+         *
+         * So the fallback chain is explicit and unconditional:
+         *   the measured pick, else the live DispVCtrl read, else the probe,
+         * and whichever it is, it is converted to the UNCACHED view before it
+         * is published.  No dependence on a boot-time latch that a wrong
+         * DISPLAY_IS_ON can suppress. */
         extern uint32_t lvp_frame_ptr_best(void);
+        extern uint32_t lvp_frame_ptr_fresh(void);
+        extern uint32_t lvp_frame_ptr(void);
+
         uint32_t p = lvp_frame_ptr_best();
-        if (p)
-        {
-            /* Step 121: force the 0x7F...... view.
-             *
-             * The 20:46 card reads `vram_lv_ptr = 0x3F42A000` while the frame
-             * pointer is `0x7F42A000` - the same address with bit 30 cleared,
-             * which is what CACHEABLE() does.  On this body that is not the
-             * same memory: 0x3F42xxxx is a different, static region, and it is
-             * what every overlay has been reading.  LUMA.PGM was pure noise for
-             * exactly this reason.
-             *
-             * Canon writes the LV frame through the 0x7F...... alias, so read it
-             * back through the same alias.  The bit is set here rather than
-             * trusted upstream because CACHEABLE() is applied on several paths
-             * and one of them is reached after this assignment. */
-            p |= 0x40000000u;
-            vram_lv.vram = (void *) p;
-        }
+        if (!p) p = lvp_frame_ptr_fresh();
+        if (!p) p = lvp_frame_ptr();
+
+        if (p) vram_lv.vram = (void *) UNCACHEABLE(p);
     }
     #endif
     return &vram_lv;

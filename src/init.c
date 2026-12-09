@@ -1021,33 +1021,46 @@ static void ovl_dump(void)
 
         if (auto_state == 0)
         {
-            if (DISPLAY_IS_ON)
+            /* Step 122: the gate was DISPLAY_IS_ON, and that is why none of
+             * this ever ran.
+             *
+             * `DISPLAY_IS_ON` is `*(int *)0x58f4`, a constant copied from
+             * another body.  B2.TXT has never contained the "P7 disp_on" line
+             * that lvp_step() writes unconditionally, and - the decisive one -
+             * it has never contained "LV pick", which lvp_pick_buffer() writes
+             * here.  So this whole block has been dead code since step 114:
+             * lvp_pick_buffer() never picked, lvp_pick stayed 0, and
+             * get_yuv422_vram() kept handing out the CACHEABLE() alias of the
+             * frame, i.e. stale bytes.
+             *
+             * The replacement gate is the frame pointer itself: if DispVCtrl
+             * names a plausible buffer, there is something to measure.  That
+             * is true whether or not 0x58f4 is right. */
+            extern uint32_t lvp_frame_ptr_fresh(void);
+            int now = get_ms_clock();
+            if (!auto_t0) auto_t0 = now;
+            if (now - auto_t0 > 4000 && lvp_frame_ptr_fresh())
             {
-                int now = get_ms_clock();
-                if (!auto_t0) auto_t0 = now;
-                if (now - auto_t0 > 4000)
-                {
-                    /* Step 114: decide which candidate pointer is a live frame
-                     * before dumping, so the dumps and the overlays that follow
-                     * both use the winner.  Two reads 150 ms apart, 16 points
-                     * each - a live frame moves, a frozen buffer does not. */
-                    extern void lvp_probe_live(void);
-                    extern void lvp_measure_content(void);
-                    extern void lvp_sync_bm2lv(void);
-                    extern void lvp_pick_buffer(void);
-                    /* Step 120: choose the LV buffer by looking at it before
-                     * anything else reads it. */
-                    lvp_pick_buffer();
-                    lvp_probe_live();
-                    /* Step 118: how much of the frame is picture, then rebuild
-                     * the transform around that measurement.  Done here because
-                     * this task may sleep and the scan is 240 row reads. */
-                    lvp_measure_content();
-                    lvp_sync_bm2lv();
-                    bringup_dump_overlay();
-                    auto_state = 1;
-                    auto_t0 = now;
-                }
+                /* Step 114: decide which candidate pointer is a live frame
+                 * before dumping, so the dumps and the overlays that follow
+                 * both use the winner.  Two reads 150 ms apart, 16 points
+                 * each - a live frame moves, a frozen buffer does not. */
+                extern void lvp_probe_live(void);
+                extern void lvp_measure_content(void);
+                extern void lvp_sync_bm2lv(void);
+                extern void lvp_pick_buffer(void);
+                /* Step 120: choose the LV buffer by looking at it before
+                 * anything else reads it. */
+                lvp_pick_buffer();
+                lvp_probe_live();
+                /* Step 118: how much of the frame is picture, then rebuild
+                 * the transform around that measurement.  Done here because
+                 * this task may sleep and the scan is 240 row reads. */
+                lvp_measure_content();
+                lvp_sync_bm2lv();
+                bringup_dump_overlay();
+                auto_state = 1;
+                auto_t0 = now;
             }
         }
         else if (auto_state == 1)

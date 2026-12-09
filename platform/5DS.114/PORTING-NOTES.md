@@ -5971,3 +5971,107 @@ MAKE_EXIT=2                        (zip only)
 ```
 
 Deployed to `H:/autoexec.bin` and `H:/autoexec.step121.bin`, version `s121`.
+
+---
+
+## 11.49 step 122 (2026-12-09) - steps 120 and 121 never ran, and that is the whole story
+
+### 11.49.1 The line that is missing
+
+`B2.TXT` from the 20:54 boot, complete and in order:
+
+```
+LV ptr   =0x7F035800     the probe's latch (DispVCtrl+0x78 at boot)
+LV type  =0x00000001
+LV dma   =0x7F42A000     DispVCtrl+0x74, the buffer being written
+LV other =0x00000000     DispVCtrl+0x70
+LV pitch =0x00000F00
+LV lines =0x00000438
+LV score = ...
+```
+
+There is **no `LV pick` line**, and no `LV noise` line. Those two are written by
+`lvp_pick_buffer()`, which steps 120 and 121 both relied on. So:
+
+* `lvp_pick_buffer()` never ran;
+* `lvp_pick` stayed 0;
+* `lvp_frame_ptr_best()` returned 0;
+* `get_yuv422_vram()`'s override block fell through;
+* `vram_lv.vram` kept the `CACHEABLE(...)` value assigned above it -
+  `0x3F42A000`.
+
+Steps 120 and 121 were therefore no-ops on hardware. Two builds, one card pull,
+zero effect.
+
+### 11.49.2 Why it never ran: `DISPLAY_IS_ON`
+
+The auto-measure block was gated on `DISPLAY_IS_ON`, i.e. `*(int *)0x58f4`, a
+constant copied from another body. `lvp_step()` writes a `P7 disp_on` line
+unconditionally and that line is also absent from B2.TXT, which says the word at
+0x58f4 is 0 on this camera. So the gate was false for ever.
+
+This is the third time a copied constant has silently disabled working code
+(`lv` in step 104, `disp_mode_x` in step 111, `DISPLAY_IS_ON` here). The lesson
+is mechanical: **a new code path needs a log line that must appear, and that
+line is checked before any conclusion is drawn from the feature.**
+
+### 11.49.3 And `0x3F42A000` is the cached alias, not a different region
+
+`mem_defs.h`:
+
+```c
+#define UNCACHEABLE(x) ((void*)(((uint32_t)(x)) | (((uint32_t)(x)) < 0x40000000 ? 0x40000000 : 0)))
+#define CACHEABLE(x)   ((void*)(((uint32_t)(x)) & ~0x40000000))
+```
+
+So `CACHEABLE(0x7F42A000)` is exactly `0x3F42A000`: the **same RAM, cached
+view**. Canon's display engine writes through the uncached view and does not
+maintain ML's data cache, so the cached view holds whatever the cache last
+happened to contain. `LUMA.PGM` was salt-and-pepper because it was reading stale
+cache lines, not because the address was wrong.
+
+That is good news: the frame pointer was right the whole time. `lv_frame_raw`,
+`lv_frame_disp`, `lcd_422_ptr` and `fastrefresh_ptr` all read `0x7F42A000` on
+that dump, and `lvp_frame_ptr_fresh()` gets it right by reading DispVCtrl at
+scan time.
+
+### 11.49.4 The two changes
+
+`get_yuv422_vram()`:
+
+```c
+uint32_t p = lvp_frame_ptr_best();
+if (!p) p = lvp_frame_ptr_fresh();
+if (!p) p = lvp_frame_ptr();
+if (p) vram_lv.vram = (void *) UNCACHEABLE(p);
+```
+
+Three sources in order, no dependence on a boot-time latch, and the published
+address is always the uncached view.
+
+The auto-measure block's gate becomes `lvp_frame_ptr_fresh()` instead of
+`DISPLAY_IS_ON` - if DispVCtrl names a plausible buffer there is something to
+measure, and that is true whether or not 0x58f4 is right.
+
+### 11.49.5 Build and deployment
+
+```
+build/autoexec.bin  386976 bytes   md5 e08ec599f5d0cf3bb3fb878f0e6161af
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step122.bin`, three copies at the
+same md5, version `s122`.
+
+### 11.49.6 The check that decides it
+
+`B2.TXT` **must** now contain
+
+```
+LV pick  =0x........
+LV noise =0x........
+```
+
+If those two lines appear, the machinery is alive for the first time and the
+numbers mean something. If they do not, the parked task is not reaching that
+block at all and that is the next thing to fix - not the overlays.
