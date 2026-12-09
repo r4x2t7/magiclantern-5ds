@@ -181,7 +181,19 @@ static CONFIG_INT("disp.mode", disp_mode, 0);
 static CONFIG_INT("disp.mode.a", disp_mode_a, 1);
 static CONFIG_INT("disp.mode.b", disp_mode_b, 1);
 static CONFIG_INT("disp.mode.c", disp_mode_c, 1);
-static CONFIG_INT("disp.mode.x", disp_mode_x, 1);
+
+/* Step 123: NOT a config item any more.
+ *
+ * `update_disp_mode_bits_from_params()` writes this from Canon's own
+ * display-mode property - it is an output, a mirror of what the body is
+ * currently doing, not a setting.  As a CONFIG_INT it was persisted on every
+ * config_save(), so the card kept coming back with `disp.mode.x = 455`, then
+ * 197, then 199, and three separate builds were spent correlating that number
+ * with the histogram.  It was never a cause; it was a symptom of the config
+ * system saving a variable nobody should be able to set.
+ *
+ * Plain RAM now: it still tracks Canon, and it never reaches the card. */
+static int disp_mode_x = 1;
 
 static CONFIG_INT( "transparent.overlay", transparent_overlay, 0);
 static CONFIG_INT( "transparent.overlay.x", transparent_overlay_offx, 0);
@@ -6267,6 +6279,8 @@ enum
     BCTL_PEAK,
     BCTL_PEAKC,
     BCTL_PEAKT,
+    BCTL_LVDY,
+    BCTL_LVSC,
     BCTL_FALSE,
     BCTL_FCPAL,
     BCTL_HIST,
@@ -6286,6 +6300,12 @@ extern volatile int sd_bench_state;     /* 0 idle, 1 running, 2 done */
 extern volatile int sd_bench_wr_x10;    /* write MB/s x 10 */
 extern volatile int sd_bench_rd_x10;    /* read  MB/s x 10 */
 
+/* Step 123: the two alignment trims are defined in vram.c, next to the
+ * transform they modify.  Editing them here takes effect on the next frame,
+ * because lvp_sync_bm2lv() re-applies them every time the geometry changes. */
+extern int lv_dy;
+extern int lv_scale;
+
 int bringup_ctl_count(void) { return BCTL_COUNT; }
 
 const char * bringup_ctl_label(int i)
@@ -6293,7 +6313,7 @@ const char * bringup_ctl_label(int i)
     static const char *n[BCTL_COUNT] =
     {
         "斑马纹", "上限", "下限", "斑马色", "对焦峰值", "峰值颜色",
-        "阈值",   "伪彩", "伪彩板", "直方图", "波形",     "点测光",
+        "阈值",   "对齐", "缩放", "伪彩", "伪彩板", "直方图", "波形", "点测光",
         "保存",   "测速"
     };
     return (i >= 0 && i < BCTL_COUNT) ? n[i] : "";
@@ -6312,6 +6332,10 @@ static int * bringup_ctl_ptr(int i)
         case BCTL_PEAK:  return &focus_peaking;
         case BCTL_PEAKC: return &focus_peaking_color;
         case BCTL_PEAKT: return &focus_peaking_pthr;
+        /* Step 123: the two alignment trims live in vram.c, next to the
+         * transform they modify.  Non-static there for exactly this reason. */
+        case BCTL_LVDY:  return &lv_dy;
+        case BCTL_LVSC:  return &lv_scale;
         case BCTL_FALSE: return &falsecolor_draw;
         case BCTL_FCPAL: return &falsecolor_palette;
         case BCTL_HIST:  return &hist_draw;
@@ -6321,7 +6345,16 @@ static int * bringup_ctl_ptr(int i)
     return 0;
 }
 
-static int bringup_ctl_min(int i) { return i == BCTL_PEAKT ? 1 : 0; }
+static int bringup_ctl_min(int i)
+{
+    if (i == BCTL_PEAKT) return 1;
+    /* 对齐 is in BMP rows: +20 is a tenth of the 480-row panel, so -80..80
+     * covers anything a wrong scan-out model can produce and still lets the
+     * useful part of the range be reached in ten presses. */
+    if (i == BCTL_LVDY)  return -80;
+    if (i == BCTL_LVSC)  return 850;
+    return 0;
+}
 
 static int bringup_ctl_max(int i)
 {
@@ -6337,6 +6370,8 @@ static int bringup_ctl_max(int i)
         case BCTL_PEAKT: return 20;
         case BCTL_FCPAL: return 5;
         case BCTL_HIST:  return 2;
+        case BCTL_LVDY:  return 80;
+        case BCTL_LVSC:  return 1150;
     }
     return 1;
 }
@@ -6345,7 +6380,12 @@ static int bringup_ctl_step(int i)
 {
     /* Zebra thresholds are percentages; 5 is the useful granularity and
      * matches the step upstream's pickbox uses. */
-    return (i == BCTL_ZHI || i == BCTL_ZLO) ? 5 : 1;
+    if (i == BCTL_ZHI || i == BCTL_ZLO) return 5;
+    /* 对齐 moves two rows per press: one row is invisible on a 480-row panel,
+     * and two lets the whole -80..80 range be crossed in 80 presses. */
+    if (i == BCTL_LVDY) return 2;
+    if (i == BCTL_LVSC) return 5;
+    return 1;
 }
 
 /* The value column.  "开"/"关" for the switches, a letter for the peaking
@@ -6439,6 +6479,16 @@ int bringup_ctl_step_value(int i, int dir)
 
     if (*p == v) return 0;
     *p = v;
+
+    /* Step 123: the two alignment rows must be visible immediately.  The
+     * transform is rebuilt from scratch on every sync (it derives sy from the
+     * measured content height, not from its own previous value), so calling it
+     * here is idempotent and costs one division. */
+    if (i == BCTL_LVDY || i == BCTL_LVSC)
+    {
+        extern void lvp_sync_bm2lv(void);
+        lvp_sync_bm2lv();
+    }
 
     /* Zebra and false colour share one draw slot upstream -
      * `if (falsecolor_draw) draw_false_downsampled(); else

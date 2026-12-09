@@ -544,10 +544,15 @@ void _update_vram_params()
  * so a different frame size still works.  vram_update_luts() is static here,
  * hence this helper lives in vram.c; lvp_apply_vram() calls it both from the
  * LV probe and from the end of _update_vram_params(). */
-/* Step 118: the alignment trim - see the comment inside lvp_sync_bm2lv(). */
-static CONFIG_INT( "lv.scale",  lv_scale,  1000 );
-static CONFIG_INT( "lv.dy",     lv_dy,        0 );
-static CONFIG_INT( "lv.autocal", lv_autocal,  1 );
+/* Step 118: the alignment trim - see the comment inside lvp_sync_bm2lv().
+ *
+ * Step 123: global, not static, because the 功能 page edits them while the
+ * tester is looking at the screen.  Getting the alignment wrong used to cost a
+ * rebuild and a card swap; 对齐 and 缩放 on that page make it two key presses,
+ * and the change is visible in the next frame. */
+CONFIG_INT( "lv.scale",  lv_scale,  1000 );
+CONFIG_INT( "lv.dy",     lv_dy,        0 );
+CONFIG_INT( "lv.autocal", lv_autocal,  1 );
 
 void lvp_sync_bm2lv(void)
 {

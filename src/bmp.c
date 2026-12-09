@@ -1707,7 +1707,17 @@ void lvp_measure_content(void)
         else break;
     }
 
-    int h = cut;
+    /* Step 123: +16 rows, and the reason is the tester, not the code.
+     *
+     * The static test says the picture ends at row 404 of 480, and LVA.PGM
+     * agrees - the salt-and-pepper band starts exactly there.  But with sy set
+     * from 404 the zebra lands *slightly low*, which means the panel is showing
+     * a little more than 404 rows worth of picture: the true height is
+     * somewhere in 404..480, and "slightly" puts it near the bottom of that
+     * range.  16 rows is a 3.9% upward stretch, the smallest correction that
+     * moves a mark by a visible amount on a 480-row panel, and 缩放 on the 功能
+     * page covers whatever is left - one press per 0.5%. */
+    int h = cut + 16;
     if (statics >= 3 && h > lines * 60 / 100 && h < lines * 99 / 100)
     {
         lvp_content_h = h;

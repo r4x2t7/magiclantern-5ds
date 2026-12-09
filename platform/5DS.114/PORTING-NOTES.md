@@ -6075,3 +6075,110 @@ LV noise =0x........
 If those two lines appear, the machinery is alive for the first time and the
 numbers mean something. If they do not, the parked task is not reaching that
 block at all and that is the next thing to fix - not the overlays.
+
+---
+
+## 11.50 step 123 (2026-12-09) - the read path is fixed, and the features were switched off in the config file
+
+### 11.50.1 s122 worked
+
+```
+LV pick  = 0x7F035800      <- the pick ran for the first time
+LV noise = 0x00000000
+LV content = 0x00000194    <- 404 of 480 rows
+```
+
+and `ML/LVA.PGM` - 736x240 at native width - is a **real photograph of a desk**:
+a small pig figure, a toy, keys, a mug, clean to row 204 of 240 (= frame row
+408) with the salt-and-pepper band below.  No shear, no tearing, no repeated
+rows.  The frame pointer and the cache attribute were the whole of steps
+113-122, and both are now right: the spotmeter reads correctly and the zebra
+lands on the picture instead of above it.
+
+The tester's "斑马纹比实际位置略低" is the remaining 3-4%: the static test says
+the picture ends at 404 rows, and if the panel were stretching 404 rows across
+480 the transform would be exact - so the panel shows slightly more than 404,
+and the true height is a little above it.
+
+### 11.50.2 The features were off, in the saved config
+
+`ML/SETTINGS/MAGIC.CFG`, saved at 21:13 by the config handshake:
+
+```
+keys.right = 59
+keys.down = 63
+focus.peaking = 0     <- peaking NEVER RAN
+zebra.draw = 0        <- the zebra switch read 关
+disp.mode.x = 197     <- a mirror of Canon's property, persisted
+```
+
+`focus.peaking = 0` is why `peak_ntotal = 0` on every dump since step 113 and
+why "峰值对焦依旧不可用" survived four builds of algorithm work: the loop was
+never entered.  The default is 1, but a saved value always wins, and the value
+was saved while it was 0.
+
+So three of the four complaints in the last report were configuration, not code:
+the feature set exists (the 功能 page has fourteen rows), it was simply switched
+off and the switch was persisted.
+
+### 11.50.3 `disp.mode.x` is no longer a config item
+
+`static CONFIG_INT("disp.mode.x", disp_mode_x, 1)` is written by
+`update_disp_mode_bits_from_params()` from Canon's display-mode property.  As a
+CONFIG_INT it was persisted on every `config_save()`, which is why the card kept
+coming back with 455, then 197, then 199, and why three builds were spent
+correlating that number with the histogram.  It is a plain `static int` now: it
+still tracks Canon and it never reaches the card.
+
+### 11.50.4 The alignment is now a live control
+
+The two trims from step 118 were only reachable by editing MAGIC.CFG and
+rebooting.  They are global and the 功能 page edits them:
+
+| row | range | step | meaning |
+|---|---|---|---|
+| 对齐 (`lv.dy`) | -80..80 | 2 | BMP rows of offset |
+| 缩放 (`lv.scale`) | 850..1150 | 5 | per-mille vertical scale |
+
+`bringup_ctl_step_value()` calls `lvp_sync_bm2lv()` after either change, and the
+sync derives `sy` from the measured content height rather than from its own
+previous value, so repeated calls are idempotent and the effect is visible in
+the next frame.  Getting the alignment wrong now costs two key presses instead
+of a rebuild and a card swap.
+
+`lvp_measure_content()` also adds 16 rows to its result (404 -> 420, a 3.9%
+upward stretch) because the tester reports the marks slightly low and the static
+test cannot see the transition rows.  缩放 covers whatever is left.
+
+### 11.50.5 Zebra density is right, and that is worth recording
+
+`LUMA.PGM` from the 21:11 card, sampled exactly the way the zebra samples:
+
+```
+> 203 : 0.13%      > 228 : 0.02%      > 250 : 0.01%      max 255
+```
+
+So on an ordinary desk scene about one pixel in eight hundred is above the
+default 上限.  A sparse hatch on a mug and a few specular highlights is the
+correct answer, not a failure - `上限` on the 功能 page is the knob, and 5 per
+press.
+
+### 11.50.6 Build and deployment
+
+```
+build/autoexec.bin  387040 bytes   md5 48b8d95e2fa4a12c922f9361db81c8fc
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step123.bin`, three copies at the
+same md5, version `s123`.  Card config rewritten to just the two learned key
+codes (`MAGIC.CFG.step122.bak` keeps the old one).
+
+### 11.50.7 What to check
+
+1. 对焦峰值 should be **on** now, for the first time in this port - a coloured
+   outline on in-focus edges.  `peak_ntotal` in OVL.TXT must be non-zero; if it
+   is still 0, the gate is elsewhere and that is the next thing to look at.
+2. 斑马纹 lands slightly higher than at 21:00; 功能 -> 对齐 (-) or 缩放 (1000+)
+   finishes it in one press each.
+3. `MAGIC.CFG` after a save should no longer contain `disp.mode.x`.
