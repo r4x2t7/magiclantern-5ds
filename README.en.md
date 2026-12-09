@@ -7,20 +7,30 @@ This fork of [`reticulatedpines/magiclantern_simplified`](https://github.com/ret
 contains the 5Ds platform directory (`platform/5DS.114`) plus the boot, GUI and
 display fixes needed to get ML running on that body.
 
-> **Status (2026-12-07, step 75 milestone): upstream Magic Lantern overlays now
-> draw on the LiveView image, and the histogram and centre spotmeter percentage
-> follow the scene.**
-> Not a diagnostic page in a home-grown menu: Histogram / Zebra / Waveform /
-> Vectorscope / Spotmeter / False Color / Cropmarks are OSD overlays as upstream
-> ML does it, with the menu holding only the switches and settings. Real shots:
-> pure black → `0%`, an everyday scene → `92%`, pure white → `100%`, and the small
-> RGB histogram at the bottom right shifts its peak accordingly. Canon's own
-> luminance histogram in M mode is there as a reference.
-> The body still boots, shoots and plays back normally; MENU stays Canon's and
-> ML's menu opens on the erase key.
-> **This is a work-in-progress open-source port milestone, not an official ML
-> release.** Accuracy is still being iterated and flashing third-party firmware
-> carries risk.
+> **Status (2026-12-09, step 124): the zebra and focus peaking work on the same
+> frame.** Green is focus peaking on the in-focus edges, the red hatching is the
+> over-exposure zebra, `17%` is the spotmeter and the histogram sits in the
+> corner - all four read the same LiveView buffer. The menu has five tabs and
+> seventeen adjustable rows, and the four navigator directions are learned from
+> the body itself and stored in `MAGIC.CFG`.
+>
+> **Not working:** the official ML menu (`handle_buttons()` is never called on
+> this port, so every upstream `FEATURE_*` key handler is dead code), modules,
+> raw video, shutter half-press. The full list, and the constants in the tree
+> that are known to be wrong, is in
+> [`platform/5DS.114/EXPERIMENTAL.md`](platform/5DS.114/EXPERIMENTAL.md).
+>
+> **This is a work-in-progress open-source port, not an official ML release.**
+> Flashing third-party firmware carries risk.
+
+![Zebra and focus peaking on the same frame](platform/5DS.114/shots/20261209-peaking-zebra.jpg)
+
+*2026-12-09, step 124. Green: focus peaking. Red hatching: over-exposure zebra.
+`17%`: spotmeter. Bottom right: histogram. The red cross and white horizontal
+lines are the calibration grid, which was on by default up to step 124 and is off
+from step 125.*
+
+### Earlier evidence (2026-12-07, step 75)
 
 ![5DS LiveView overlay milestone](screenshots/5ds-lv-overlay-cover-2026-12-07.png)
 
