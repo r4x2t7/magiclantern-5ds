@@ -805,8 +805,8 @@ struct vram_info * get_yuv422_vram()
          * and returns whichever pointer won.  Before the test has run it
          * returns the probe's pointer, which is the one that produced a correct
          * spotmeter in step 104. */
-        extern uint32_t lvp_frame_ptr_auto(void);
-        uint32_t p = lvp_frame_ptr_auto();
+        extern uint32_t lvp_frame_ptr_best(void);
+        uint32_t p = lvp_frame_ptr_best();
         if (p) vram_lv.vram = (void *) p;
     }
     #endif

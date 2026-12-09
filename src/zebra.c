@@ -2216,6 +2216,22 @@ draw_zebra_and_focus( int Z, int F )
 {
     ovl_draw_call++;
     if (unlikely(!get_global_draw())) return 0;
+
+    /* Step 120: nothing may be drawn on a buffer that is not a picture.
+     *
+     * The 19:46 photographs show the same red speckle on Canon's INFO screen -
+     * which has no live image at all - as on the LiveView frame.  That is not a
+     * threshold problem, it is ML painting over uninitialised memory: the
+     * overlays were reading whichever buffer DispVCtrl happened to name, and two
+     * of the three LV buffers are stale at any moment.
+     *
+     * lvp_pick_buffer() scores the candidates and lvp_frame_ok() says whether
+     * the best of them is actually a picture.  When it is not, there is nothing
+     * to describe, so the overlays stay off and the screen stays clean. */
+    {
+        extern int lvp_frame_ok(void);
+        if (unlikely(!lvp_frame_ok())) { ovl_lv_fallback++; return 0; }
+    }
     ovl_draw_pass++;
 
     uint8_t * const bvram = bmp_vram_overlay();

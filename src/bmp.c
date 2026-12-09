@@ -1491,6 +1491,93 @@ static void lvp_sample(uint32_t ptr, int pitch, int lines, uint32_t *out)
     }
 }
 
+/* Step 120: pick the LV buffer by looking at it.
+ *
+ * LUMA.PGM from the 19:46 card is salt-and-pepper from edge to edge with a dark
+ * band on top - no picture at all.  Every consumer of get_yuv422_vram() has been
+ * reading uninitialised memory, which is why the zebra, the peaking, the
+ * histogram and the spotmeter could all be "consistent with each other" and all
+ * be wrong, and why ten builds of threshold work changed nothing.
+ *
+ * The address was never a mystery: platform/5DS.114/consts.h - from the ROM work
+ * in 5ds-files - already names three LV buffers:
+ *
+ *     YUV422_LV_BUFFER_1  0x5F422800
+ *     YUV422_LV_BUFFER_2  0x5F817000
+ *     YUV422_LV_BUFFER_3  0x5FC0B800
+ *
+ * The display cycles through them, so DispVCtrl+0x78 names whichever one Canon
+ * happened to be on when it was read - and the probe latched one at boot.  Two
+ * of the three are stale at any moment, and stale DRAM is exactly what LUMA.PGM
+ * shows.
+ *
+ * So do not trust an address: score the candidates.  A row of picture has almost
+ * no horizontal gradient, a row of unwritten memory is 30-50%.  Take the
+ * candidate with the lowest garbage fraction, and if even the best one is mostly
+ * garbage there is no frame to draw on and the overlays must stay off.
+ */
+static uint32_t lvp_pick;
+static uint32_t lvp_pick_noise = 1000;
+
+static int lvp_noise_pm(uint32_t ptr, int pitch, int lines)
+{
+    if (!ptr || pitch < 64 || lines < 64) return 1000;
+
+    int bad = 0, rows = 0;
+    int step = lines / 40; if (step < 8) step = 8;
+
+    for (int r = 0; r < lines; r += step)
+    {
+        const uint8_t *row = (const uint8_t *) ptr + (uint32_t) r * (uint32_t) pitch;
+        int hit = 0, cnt = 0;
+        for (int x = 8; x < 640; x += 8)
+        {
+            int a = row[x * 2 + 1];
+            int b = row[(x + 2) * 2 + 1];
+            if (a - b > 40 || b - a > 40) hit++;
+            cnt++;
+        }
+        rows++;
+        if (cnt && hit * 100 > cnt * 35) bad++;
+    }
+    return rows ? bad * 1000 / rows : 1000;
+}
+
+int lvp_frame_ok(void) { return lvp_pick_noise < 700; }
+uint32_t lvp_frame_ptr_best(void) { return lvp_pick; }
+
+void lvp_pick_buffer(void)
+{
+    extern void *get_lcd_422_buf(void);
+    extern void *get_fastrefresh_422_buf(void);
+    extern uint32_t lvp_frame_ptr_fresh(void);
+
+    uint32_t cand[4];
+    cand[0] = (uint32_t)(uintptr_t) get_lcd_422_buf();
+    cand[1] = (uint32_t)(uintptr_t) get_fastrefresh_422_buf();
+    cand[2] = lvp_frame_ptr();
+    cand[3] = lvp_frame_ptr_fresh();
+
+    int pitch = vram_lv.pitch  ? vram_lv.pitch  : 3840;
+    int lines = vram_lv.height ? vram_lv.height : 1080;
+
+    int best = -1, best_n = 100000;
+    for (int i = 0; i < 4; i++)
+    {
+        if (!cand[i] || !lvp_plausible(cand[i])) continue;
+        int n = lvp_noise_pm(cand[i], pitch, lines);
+        if (n < best_n) { best_n = n; best = i; }
+    }
+
+    if (best >= 0)
+    {
+        lvp_pick = cand[best];
+        lvp_pick_noise = (uint32_t) best_n;
+        boot_log_hex("LV pick  ", lvp_pick);
+        boot_log_hex("LV noise ", lvp_pick_noise);
+    }
+}
+
 void lvp_probe_live(void)
 {
     extern uint32_t lvp_frame_ptr_fresh(void);

@@ -1034,6 +1034,10 @@ static void ovl_dump(void)
                     extern void lvp_probe_live(void);
                     extern void lvp_measure_content(void);
                     extern void lvp_sync_bm2lv(void);
+                    extern void lvp_pick_buffer(void);
+                    /* Step 120: choose the LV buffer by looking at it before
+                     * anything else reads it. */
+                    lvp_pick_buffer();
                     lvp_probe_live();
                     /* Step 118: how much of the frame is picture, then rebuild
                      * the transform around that measurement.  Done here because

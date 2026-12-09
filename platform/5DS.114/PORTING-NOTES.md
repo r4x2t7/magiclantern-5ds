@@ -5858,3 +5858,62 @@ MAKE_EXIT=2                        (zip only)
 ```
 
 Deployed to `H:/autoexec.bin` and `H:/autoexec.step119.bin`, version `s119`.
+
+---
+
+## 11.47 step 120 (2026-12-09) - the overlays were painting on uninitialised memory
+
+### 11.47.1 LUMA.PGM is not a picture
+
+The 19:46 card's `ML/LUMA.PGM` - 360x240, sampled with the zebra's own
+expression - is **salt-and-pepper from edge to edge** with a dark band across the
+top.  No scene, no edges, nothing.  Every consumer of `get_yuv422_vram()` has
+been reading DRAM that Canon never wrote.
+
+That single fact explains the whole saga:
+
+* the zebra marks scattered dots because the "highlights" are random bytes;
+* the peaking marks scattered dots for the same reason;
+* the histogram reports a peak bin and a clip count for noise;
+* the spotmeter looked *plausible* - and that is the trap - because noise
+  amplitude tracks sensor gain, so the percentage moved when the exposure did;
+* and the same speckle appears on Canon's INFO screen (19:46:11), which has no
+  live image at all, because the overlays ran regardless of what was on screen.
+
+Ten builds of threshold work could not have fixed any of it.
+
+### 11.47.2 The addresses were in the tree all along
+
+`platform/5DS.114/consts.h`, from the ROM work in `5ds-files/`:
+
+```
+YUV422_LV_BUFFER_1   0x5F422800
+YUV422_LV_BUFFER_2   0x5F817000
+YUV422_LV_BUFFER_3   0x5FC0B800
+```
+
+**Three** buffers.  The display cycles through them, so `DispVCtrl+0x78` names
+whichever one Canon was on when it was read - and `lvp_step()` latched one at
+boot and (after step 104) published it as *the* frame.  Two of the three are
+stale at any moment, and stale DRAM is exactly what LUMA.PGM shows.
+
+### 11.47.3 Score the candidates, do not trust an address
+
+`lvp_pick_buffer()` scores four candidates - `get_lcd_422_buf()`,
+`get_fastrefresh_422_buf()`, the probe's pointer and the live DispVCtrl read -
+by **garbage fraction**: a row of picture has almost no horizontal gradient, a
+row of unwritten memory is 30-50%.  The candidate with the lowest fraction wins;
+`lvp_frame_ok()` is false when even the best is above 70%.
+
+`get_yuv422_vram()` now uses the winner, and the overlay entry point refuses to
+draw at all when there is no picture - so a screen with no live image stays
+clean instead of being covered in speckle.
+
+### 11.47.4 Build and deployment
+
+```
+build/autoexec.bin  386848 bytes   md5 45a1e8d0...  (see card)
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step120.bin`, version `s120`.
