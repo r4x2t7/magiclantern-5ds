@@ -1564,7 +1564,10 @@ void lvp_pick_buffer(void)
     int best = -1, best_n = 100000;
     for (int i = 0; i < 4; i++)
     {
-        if (!cand[i] || !lvp_plausible(cand[i])) continue;
+        if (!cand[i]) continue;
+        /* Step 121: score the 0x7F...... view, which is the one Canon writes. */
+        cand[i] |= 0x40000000u;
+        if (!lvp_plausible(cand[i])) continue;
         int n = lvp_noise_pm(cand[i], pitch, lines);
         if (n < best_n) { best_n = n; best = i; }
     }

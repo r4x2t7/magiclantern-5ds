@@ -807,7 +807,24 @@ struct vram_info * get_yuv422_vram()
          * spotmeter in step 104. */
         extern uint32_t lvp_frame_ptr_best(void);
         uint32_t p = lvp_frame_ptr_best();
-        if (p) vram_lv.vram = (void *) p;
+        if (p)
+        {
+            /* Step 121: force the 0x7F...... view.
+             *
+             * The 20:46 card reads `vram_lv_ptr = 0x3F42A000` while the frame
+             * pointer is `0x7F42A000` - the same address with bit 30 cleared,
+             * which is what CACHEABLE() does.  On this body that is not the
+             * same memory: 0x3F42xxxx is a different, static region, and it is
+             * what every overlay has been reading.  LUMA.PGM was pure noise for
+             * exactly this reason.
+             *
+             * Canon writes the LV frame through the 0x7F...... alias, so read it
+             * back through the same alias.  The bit is set here rather than
+             * trusted upstream because CACHEABLE() is applied on several paths
+             * and one of them is reached after this assignment. */
+            p |= 0x40000000u;
+            vram_lv.vram = (void *) p;
+        }
     }
     #endif
     return &vram_lv;

@@ -5917,3 +5917,57 @@ MAKE_EXIT=2                        (zip only)
 ```
 
 Deployed to `H:/autoexec.bin` and `H:/autoexec.step120.bin`, version `s120`.
+
+---
+
+## 11.48 step 121 (2026-12-09) - bit 30
+
+### 11.48.1 The one number that ends it
+
+```
+vram_lv_ptr  = 0x3F42A000      <- what the overlays were reading
+lv_frame_raw = 0x7F42A000      <- the frame pointer Canon publishes
+```
+
+`0x3F42A000` is `0x7F42A000` with **bit 30 cleared**.  That is exactly what
+`CACHEABLE()` does, and `consts.h` already warned about it in the comment above
+`YUV422_LV_BUFFER_DISPLAY_ADDR`:
+
+> `get_yuv422_vram()` used to CACHEABLE() the DispVCtrl address, which on this
+> body clears bit30 and lands on 0x3F42xxxx - a different, static region.
+
+Different **and static**: not an alias of the same memory but another region, so
+the overlays were reading memory that never contained a frame.  That is why
+`LUMA.PGM` was salt-and-pepper, why the zebra and the peaking marked scattered
+dots, why the histogram had a peak bin at all, and why the spotmeter still looked
+plausible - noise amplitude tracks sensor gain, so it moved when the exposure did.
+
+### 11.48.2 The fix
+
+`get_yuv422_vram()` sets bit 30 on whatever pointer it is about to publish, and
+`lvp_pick_buffer()` scores its candidates in the same 0x7F...... view.  The bit is
+forced here rather than trusted upstream because `CACHEABLE()` is applied on
+several paths and one of them runs after the assignment.
+
+False colour gets the same `lvp_frame_ok()` gate as the zebra: it paints every
+pixel it walks, so on a non-picture it is a full-screen mess ("伪彩直接花屏")
+rather than a few stray marks.
+
+### 11.48.3 What the 20:46 card also settled
+
+* `zebra_words = 0`, `peak_words = 0`, `zebra_max = 0` - the gate worked and the
+  overlays correctly refused to draw on a buffer with no picture;
+* `falsecolor = 0` with `gate_false = 29` - false colour was the one path still
+  painting, which is why the screen looked like a garble rather than empty;
+* `LV ptr 0x7F035800 / pitch 0xF00 / lines 0x438` - the boot probe measured a
+  1920x1080 frame, so the geometry model was right; only the read address was
+  wrong.
+
+### 11.48.4 Build and deployment
+
+```
+build/autoexec.bin  386912 bytes   md5 2c86caf5370e5a74e9da189a9896a1ee
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step121.bin`, version `s121`.

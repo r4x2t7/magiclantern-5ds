@@ -5308,7 +5308,12 @@ livev_hipriority_task( void* unused )
             #ifdef FEATURE_FALSE_COLOR
             if (falsecolor_draw)
             {
-                if (k % 4 == 0)
+                /* Step 121: same gate as the zebra.  False colour paints every
+                 * pixel it walks, so on a buffer that is not a picture it is a
+                 * full-screen mess rather than a few stray marks - the 20:46
+                 * report of "伪彩直接花屏" is that. */
+                extern int lvp_frame_ok(void);
+                if (k % 4 == 0 && lvp_frame_ok())
                     BMP_LOCK( if (ovl_lv_live()) draw_false_downsampled(); )
             }
             else
