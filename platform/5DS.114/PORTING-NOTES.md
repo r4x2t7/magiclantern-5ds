@@ -6182,3 +6182,82 @@ codes (`MAGIC.CFG.step122.bak` keeps the old one).
 2. 斑马纹 lands slightly higher than at 21:00; 功能 -> 对齐 (-) or 缩放 (1000+)
    finishes it in one press each.
 3. `MAGIC.CFG` after a save should no longer contain `disp.mode.x`.
+
+---
+
+## 11.51 step 124 (2026-12-09) - density, one colour, and a quarter of the reads
+
+Both overlays work now.  The report is about feel: peaking has few marks in two
+colours, the zebra hatch is too dense, and both lag.
+
+### 11.51.1 The zebra was reading four uncached words per block
+
+Step 119 moved the block test from 2 samples to 8 - four rows by two pixels -
+because the source was garbage: the frame pointer had the wrong cache attribute
+and every "highlight" was a random byte.  Step 122 fixed the source, so those
+eight samples became **four uncached DRAM reads per 4x2 block**:
+
+```
+720/4 x 480/2 = 43200 blocks x 4 reads = 172800 uncached reads per frame
+```
+
+on a buffer that is deliberately mapped uncached (`UNCACHEABLE()` in
+`get_yuv422_vram()`, which is what made the overlays correct in the first
+place).  That is the lag.
+
+Two samples is one read, a quarter of the cost, and it is the step-115 rule that
+produced the hatch the tester liked: a blown highlight is at least two pixels
+wide, so the two luma bytes of the same 32-bit word are a region test, not a
+point test.
+
+`k % ((focus_peaking ? 5 : 3) ...)` also meant the zebra only redrew **every
+fifth frame** while peaking is on - about 6 Hz.  It is every third now, and
+every second when peaking is off.
+
+### 11.51.2 Density is a control, not a constant
+
+`zebra.thin` default 0 -> 1: two pixels in four (50% coverage) -> one in four, a
+1 px diagonal with 3 px gaps.  And it is on the 功能 page as **密度** (密 / 疏),
+so the hatch can be changed while looking at it.
+
+### 11.51.3 Peaking: one colour, and more of it
+
+`focus.peaking.color` default 7.  Value 7 is upstream's *graded* mode - it picks
+the colour from the edge strength (`d > 50 ? red : d > 40 ? orange : ...`), so
+one frame legitimately contains red, orange, yellow, cyan and light blue marks.
+The tester read that as "有蓝的有红的".  Default is 1, one colour.
+
+`focus.peaking.thr` 8 -> 14 per mille: the support filter from step 115 removes
+most of what the percentile selects, so the painted count sat near 95.  14 per
+mille of 46464 samples is ~650 marks, and the closed loop from step 116 actually
+holds that number now that the source is a real picture.
+
+### 11.51.4 斑马色 only coloured every other row
+
+```c
+#define color_over    zebra_color_word_row(zcolor,  y)
+#define color_over_2  zebra_color_word_row(COLOR_RED, y+1)
+```
+
+The second row of every block was hard-coded red, so selecting yellow gave a
+red-yellow hatch.  Both rows follow `zcolor` now.
+
+### 11.51.5 Still slow?  The peaking scan is the next thing
+
+`calc_peak()` reads five bytes per sample and the loop walks 46464 samples every
+second frame - 232k uncached reads.  That is now the largest single cost.  The
+fix is a three-row staging buffer (copy rows y-1, y, y+1 into cached RAM with
+`memcpy`, then run the same Laplacian against it), which turns 232k scattered
+reads into ~580 KB of sequential ones.  It is not in this build: it changes the
+hot loop and a mistake there breaks the only overlay that currently works.
+Measure first - `peak_ntotal` and the frame rate on the 自省 page decide whether
+it is worth the risk.
+
+### 11.51.6 Build and deployment
+
+```
+build/autoexec.bin  387040 bytes   md5 f37b8c1b6d363f587685376538a5a642
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:/autoexec.bin` and `H:/autoexec.step124.bin`, version `s124`.

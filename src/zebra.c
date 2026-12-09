@@ -513,8 +513,8 @@ int nondigic_zoom_overlay_enabled()
 static CONFIG_INT( "focus.peaking", focus_peaking, 1);
 //~ static CONFIG_INT( "focus.peaking.method", focus_peaking_method, 1);
 static CONFIG_INT( "focus.peaking.filter.edges", focus_peaking_filter_edges, 0); // prefer texture details rather than strong edges
-static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 8); // per mille: 8 = 0.8% of samples painted, closed loop
-static CONFIG_INT( "focus.peaking.color", focus_peaking_color, 7); // R,G,B,C,M,Y,cc1,cc2
+static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 14); // per mille: 14 = 1.4% of samples, ~650 marks, a line drawing not a sprinkle
+static CONFIG_INT( "focus.peaking.color", focus_peaking_color, 1); // Step 124: one colour. 7 graded the marks by edge strength, which read as "blue and red dots".
 CONFIG_INT( "focus.peaking.grayscale", focus_peaking_grayscale, 0); // R,G,B,C,M,Y,cc1,cc2
 
 #if defined(CONFIG_DISPLAY_FILTERS) && defined(FEATURE_FOCUS_PEAK_DISP_FILTER)
@@ -1396,7 +1396,7 @@ static int get_focus_color(int thr, int d)
  * default.
  *
  * `zebra.color`: 0 red (upstream), 1 yellow, 2 blue, 3 neutral grey. */
-static CONFIG_INT( "zebra.thin",  zebra_thin, 0 );
+static CONFIG_INT( "zebra.thin",  zebra_thin, 1 );
 static CONFIG_INT( "zebra.color", zebra_color_sel, 0 );
 
 static inline int zebra_color_word_row(int c, int y)
@@ -1651,6 +1651,10 @@ static void draw_zebras( int Z )
         /* Step 117: the stride of the frame we are sampling, needed to average
          * the two rows a 4x2 block covers. */
         const int zpitch = get_yuv422_vram()->pitch;
+        (void) zpitch;   /* Step 124: the block test is one word again, so the
+                          * row stride is no longer walked here.  Kept because
+                          * the RGB branch below still uses vram_lv.pitch and a
+                          * reader looking for the stride should find it here. */
 
         int zlr = zlh;
         int zlg = zlh;
@@ -1668,7 +1672,11 @@ static void draw_zebras( int Z )
         {
             #define color_over           zebra_color_word_row(zcolor,  y)
             #define color_under          zebra_color_word_row(COLOR_BLUE, y)
-            #define color_over_2         zebra_color_word_row(COLOR_RED,  y+1)
+            /* Step 124: row two used a hard-coded COLOR_RED, so 斑马色 only
+             * ever changed every other row of the hatch - the first row of the
+             * block followed the setting and the second stayed red.  Both rows
+             * use the selected colour now. */
+            #define color_over_2         zebra_color_word_row(zcolor,  y+1)
             #define color_under_2        zebra_color_word_row(COLOR_BLUE, y+1)
             
             #define color_rgb_under      zebra_rgb_color(1, 0, 0, 0, y)
@@ -1851,20 +1859,26 @@ static void draw_zebras( int Z )
                      * grain, not detail.  Four rows bring it down by 2.8x for
                      * three extra loads, and a block that still averages over
                      * the threshold after that is a region, not a spike. */
-                    int acc = 0, cnt = 0;
-                    {
-                        const uint8_t * lp = (const uint8_t *) lvp;
-                        for (int rr = 0; rr < 4; rr++)
-                        {
-                            const uint32_t * w = (const uint32_t *) lp;
-                            acc += (*w) >> 8 & 0xFF;
-                            acc += (*w) >> 24 & 0xFF;
-                            cnt += 2;
-                            if (zpitch <= 0) break;
-                            lp += zpitch;
-                        }
-                    }
-                    int pavg = cnt ? acc / cnt : 0;
+                    /* Step 124: two samples again, and this time it is a
+                     * speed decision, not a noise one.
+                     *
+                     * Step 119 moved from 2 samples to 8 because the source
+                     * was garbage: the frame pointer had the wrong cache
+                     * attribute and every "highlight" was a random byte, so a
+                     * block average was the only way to get a region out of
+                     * noise.  Step 122 fixed the source, and LVA.PGM is now a
+                     * clean photograph - so the eight samples are four
+                     * *uncached* DRAM reads per block, 172800 of them per
+                     * frame, and they are what made the overlay feel slow.
+                     *
+                     * Two samples is one read, a quarter of the cost, and it
+                     * is the step-115 rule that produced a proper hatch: a
+                     * blown highlight is at least two pixels wide, so the two
+                     * luma bytes of the same 32-bit word are a region test, not
+                     * a point test. */
+                    int p0 = (*lvp) >> 8 & 0xFF;
+                    int p1 = (*lvp) >> 24 & 0xFF;
+                    int pavg = (p0 + p1 + 1) >> 1;
 
                     if (pavg > lvmax) lvmax = pavg;
                     if (pavg < lvmin) lvmin = pavg;
@@ -5340,7 +5354,7 @@ livev_hipriority_task( void* unused )
                 BMP_LOCK(
                     if (ovl_lv_live())
                         draw_zebra_and_focus(
-                            k % ((focus_peaking ? 5 : 3) * (RECORDING ? 5 : 1)) == 0, /* should redraw zebras? */
+                            k % ((focus_peaking ? 3 : 2) * (RECORDING ? 5 : 1)) == 0, /* should redraw zebras? */
                             k % 2 == 1  /* should redraw focus peaking? */
                         ); 
                 )
@@ -6276,6 +6290,7 @@ enum
     BCTL_ZHI,
     BCTL_ZLO,
     BCTL_ZCS,
+    BCTL_ZTHIN,
     BCTL_PEAK,
     BCTL_PEAKC,
     BCTL_PEAKT,
@@ -6312,7 +6327,7 @@ const char * bringup_ctl_label(int i)
 {
     static const char *n[BCTL_COUNT] =
     {
-        "斑马纹", "上限", "下限", "斑马色", "对焦峰值", "峰值颜色",
+        "斑马纹", "上限", "下限", "斑马色", "密度", "对焦峰值", "峰值颜色",
         "阈值",   "对齐", "缩放", "伪彩", "伪彩板", "直方图", "波形", "点测光",
         "保存",   "测速"
     };
@@ -6329,6 +6344,9 @@ static int * bringup_ctl_ptr(int i)
         case BCTL_ZHI:   return &zebra_level_hi;
         case BCTL_ZLO:   return &zebra_level_lo;
         case BCTL_ZCS:   return &zebra_colorspace;
+        /* Step 124: 密度.  The hatch was 50% coverage (two pixels in four) and
+         * read as "太密"; 疏 is one in four, a 1 px diagonal with 3 px gaps. */
+        case BCTL_ZTHIN: return &zebra_thin;
         case BCTL_PEAK:  return &focus_peaking;
         case BCTL_PEAKC: return &focus_peaking_color;
         case BCTL_PEAKT: return &focus_peaking_pthr;
@@ -6424,6 +6442,15 @@ void bringup_ctl_value(int i, char *out, int outsz)
     if (i == BCTL_ZCS)
     {
         snprintf(out, outsz, "%s", v ? "RGB" : "亮度");
+        return;
+    }
+
+    /* Step 124: 密度 is a two-state hatch, not a switch - printing 开/关 here
+     * would say "on" for the dense one and "off" for the thin one, which reads
+     * as a broken toggle. */
+    if (i == BCTL_ZTHIN)
+    {
+        snprintf(out, outsz, "%s", v ? "疏" : "密");
         return;
     }
 
