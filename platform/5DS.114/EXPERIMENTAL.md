@@ -4,8 +4,29 @@ This is a bring-up port, not a release. It boots, it draws, and four of the
 overlays work. Most of Magic Lantern does not, and the parts that do work have
 only been tested on one body.
 
-Build tag `s125`. Binary: `build/autoexec.bin`, md5 in `PORTING-NOTES.md`
-§11.52.
+Build tag `s124` for the photograph below. `s125` is in the tree and changes the
+frame read path (cache-coherent instead of uncached); it has not been run on a
+body yet. Binaries and md5s are in `PORTING-NOTES.md` §11.51 and §11.52.
+
+## What it looks like
+
+![LiveView with zebra and focus peaking](shots/20261209-peaking-zebra.jpg)
+
+Rear LCD of a 5DS, `s124`, pointed at a bag and a keyboard:
+
+* **green** marks along the in-focus edges - focus peaking, one colour, about
+  six hundred marks per frame;
+* **red** diagonal hatching on the brightest parts of the keyboard and the bag -
+  the over-exposure zebra, 1 px line with 3 px gaps, threshold at 80% of the
+  luma range;
+* **17%** - the spotmeter, reading the same frame the two overlays are reading;
+* histogram bottom right, drawn from the same buffer.
+
+The red cross and the white quarter lines that appear in earlier photographs are
+the calibration grid, which was on by default up to `s124` and is off from `s125`
+(INFO on the 诊断 page brings it back). The three lines of text in the top-left
+corner of earlier frames are the debug HUD, behind `hud.draw`.
+
 
 ## What works
 
