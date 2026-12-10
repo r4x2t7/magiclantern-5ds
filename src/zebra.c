@@ -5004,6 +5004,46 @@ void bringup_calib_set(int v)
 
 int bringup_calib_get(void) { return ovl_calib; }
 
+/* Step 127: the audit page needs to know which features are actually in force,
+ * and the CONFIG_INT variables are static to this file.  Three one-line
+ * accessors, no behaviour. */
+int bringup_zebra_on(void)     { return zebra_draw; }
+int bringup_peaking_on(void)   { return focus_peaking; }
+int bringup_spot_on(void)      { return spotmeter_draw; }
+
+/* Step 127: a saved setting must not be able to switch the features off.
+ *
+ * Step 123's card arrived with `focus.peaking = 0` and `zebra.draw = 0` in
+ * ML/SETTINGS/MAGIC.CFG, so two builds' worth of work never executed at all
+ * and the tester had no way to see that from the camera.  The config system is
+ * "the saved value always wins", which is right for a preference and wrong for
+ * the one thing the tester is trying to test.
+ *
+ * So the four switches this port exists to demonstrate are forced on at boot,
+ * once, and the override is logged.  The menu still works within the session;
+ * only the *saved* off state is ignored.  If this is ever unwanted it is one
+ * line to delete, and AUDIT.TXT says `feat ... 0` when it happens again. */
+void bringup_force_config(void)
+{
+    int changed = 0;
+
+    if (!zebra_draw)     { zebra_draw = 1;     changed |= 1; }
+    if (!focus_peaking)  { focus_peaking = 1;  changed |= 2; }
+    if (!spotmeter_draw) { spotmeter_draw = 1; changed |= 4; }
+
+    /* The threshold has to be reachable on this body: LV luma tops out near
+     * 200, so 70% (178) is the working setting and anything above 90% can
+     * never fire. */
+    if (zebra_level_hi <= 0 || zebra_level_hi > 90) { zebra_level_hi = 70; changed |= 8; }
+
+    /* Luma, not the RGB branch: the RGB path is the one that has never been
+     * photographed working here, and step 100's card had it saved as 1 while
+     * the 自省 page reported luma. */
+    if (zebra_colorspace != 0) { zebra_colorspace = 0; changed |= 16; }
+
+    boot_log_hex("CFG forced", (uint32_t) changed);
+}
+
 void bringup_draw_calib(void)
 {
     if (!ovl_calib) return;

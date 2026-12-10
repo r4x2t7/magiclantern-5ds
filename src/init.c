@@ -1016,10 +1016,20 @@ static void ovl_dump(void)
         extern int get_ms_clock(void);
         extern int bringup_dump_overlay(void);
         extern int bringup_dump_luma(const char *name);
+        extern void bringup_force_config(void);
         static int auto_state;
         static int auto_t0;
 
+        /* Step 127: the saved settings are overridden once, before anything
+         * measures or draws, so a MAGIC.CFG that says "off" cannot make the
+         * next card look like a code regression again. */
         if (auto_state == 0)
+        {
+            bringup_force_config();
+            auto_state = 10;
+        }
+
+        if (auto_state == 10)
         {
             /* Step 122: the gate was DISPLAY_IS_ON, and that is why none of
              * this ever ran.
@@ -1070,6 +1080,36 @@ static void ovl_dump(void)
             {
                 bringup_dump_luma("ML/LUMA2.PGM");
                 auto_state = 2;
+                auto_t0 = now;
+            }
+        }
+        /* Step 127: a second, later audit with LiveView definitely running.
+         *
+         * The 4 s pass can land before Canon has started scanning out frames -
+         * which is exactly how step 125's alias self-check "confirmed" two
+         * empty buffers.  Eight seconds later there is a real picture, so the
+         * candidate ranking is re-run and everything is dumped again.  Two
+         * snapshots, one power-on, no key presses: AUDIT.TXT from the first
+         * pass and AUDIT2.TXT from the second are enough to tell "wrong
+         * pointer" apart from "wrong threshold" from "wrong geometry" without
+         * another build. */
+        else if (auto_state == 2)
+        {
+            extern void lvp_measure_content(void);
+            extern void lvp_sync_bm2lv(void);
+            extern void lvp_pick_buffer(void);
+            extern uint32_t lvp_frame_ptr_fresh(void);
+            extern int bringup_audit_dump(const char *name);
+            int now = get_ms_clock();
+            if (now - auto_t0 > 6000 && lvp_frame_ptr_fresh())
+            {
+                lvp_pick_buffer();
+                lvp_measure_content();
+                lvp_sync_bm2lv();
+                bringup_dump_overlay();
+                bringup_audit_dump("ML/AUDIT2.TXT");
+                bringup_dump_luma("ML/LUMA3.PGM");
+                auto_state = 3;
             }
         }
     }

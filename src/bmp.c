@@ -1612,6 +1612,25 @@ static void lvp_sample(uint32_t ptr, int pitch, int lines, uint32_t *out)
 static uint32_t lvp_pick;
 static uint32_t lvp_pick_noise = 1000;
 
+/* Step 127: what the four candidates scored, kept for AUDIT.TXT.
+ *
+ * The pick has been wrong often enough that the numbers behind it have to be
+ * on the card, not in a comment: for each candidate, the address, how much of
+ * it looks like garbage, and how many of 16 sample words changed between two
+ * reads 150 ms apart. */
+static uint32_t lvp_sc_ptr[4];
+static uint32_t lvp_sc_noise[4];
+static uint32_t lvp_sc_live[4];
+static uint32_t lvp_sc_fill[4];
+
+/* Step 127: follow DispVCtrl+0x78 on every call, or stay on the latch.
+ *
+ * Set from measurement in lvp_pick_buffer(): if the display field is alive it
+ * is authoritative by definition (the ROM calls it "CurrentImgAddr"), and if
+ * it is dead while some other candidate moves, our model of the body is wrong
+ * and the measured winner is safer. */
+static int lvp_follow_display = 1;
+
 static int lvp_noise_pm(uint32_t ptr, int pitch, int lines)
 {
     if (!ptr || pitch < 64 || lines < 64) return 1000;
@@ -1636,8 +1655,128 @@ static int lvp_noise_pm(uint32_t ptr, int pitch, int lines)
     return rows ? bad * 1000 / rows : 1000;
 }
 
+/* Step 127: is this pointer even pointing at a picture?
+ *
+ * This is the test that was missing, and its absence is the whole reason the
+ * picker kept choosing an empty buffer.
+ *
+ * `lvp_noise_pm()` scores a candidate by how few of its rows contain horizontal
+ * detail, so a buffer that has never been written scores ZERO - perfectly
+ * clean.  Filler beats every real photograph.  The 21:39 card is the proof:
+ * LUMA.PGM, taken through the published pointer, is 170 (0xAA) from row 25 to
+ * row 240 with a few speckles in it, and `hist_peak` in OVL.TXT reads 85, which
+ * is 170/2 - the histogram's brightest bin is the fill byte.
+ *
+ * 0xAA is what this firmware fills freshly allocated memory with.  A real YUV
+ * word is U,Y0,V,Y1 with U/V near 128 and Y anywhere, so all four bytes being
+ * identical essentially never happens in a picture, and never for a whole
+ * buffer.  Sample 48 words spread over the frame and count them.
+ *
+ * Returns the filler fraction in per mille: 0 is a picture, 1000 is an
+ * untouched allocation. */
+static int lvp_filler_pm(uint32_t ptr, int pitch, int lines)
+{
+    if (!ptr || pitch < 64 || lines < 32) return 1000;
+
+    int n = 0, bad = 0;
+    for (int i = 0; i < 48; i++)
+    {
+        int row = (lines / 48) * i + 2;
+        int col = ((pitch / 48) * i) & ~3;
+        if (col > pitch - 4) col = pitch - 4;
+
+        uint32_t w = *(volatile uint32_t *)((const uint8_t *) ptr
+                       + (uint32_t) row * (uint32_t) pitch + (uint32_t) col);
+        uint8_t b0 = (uint8_t)(w), b1 = (uint8_t)(w >> 8);
+        uint8_t b2 = (uint8_t)(w >> 16), b3 = (uint8_t)(w >> 24);
+        n++;
+        if (b0 == b1 && b1 == b2 && b2 == b3 &&
+            (b0 == 0x00 || b0 == 0x55 || b0 == 0xAA || b0 == 0xFF || b0 == 0xCC))
+            bad++;
+    }
+    return n ? bad * 1000 / n : 1000;
+}
+
+/* Step 127: the cheap version, for the draw path.  Sixteen samples instead of
+ * forty-eight, and it only has to answer "is this obviously not a picture".
+ * Sixteen uncached reads against the zebra's forty-three thousand. */
+static int lvp_ptr_is_picture(uint32_t ptr, int pitch, int lines)
+{
+    if (!ptr || pitch < 64 || lines < 32) return 0;
+
+    int bad = 0;
+    for (int i = 0; i < 16; i++)
+    {
+        int row = (lines / 16) * i + 2;
+        int col = ((pitch / 16) * i) & ~3;
+        if (col > pitch - 4) col = pitch - 4;
+        uint32_t w = *(volatile uint32_t *)((const uint8_t *) ptr
+                       + (uint32_t) row * (uint32_t) pitch + (uint32_t) col);
+        if ((w & 0xFF) == ((w >> 8) & 0xFF) && ((w >> 8) & 0xFF) == ((w >> 16) & 0xFF)
+            && ((w >> 16) & 0xFF) == ((w >> 24) & 0xFF))
+            bad++;
+    }
+    return bad < 8;
+}
+
 int lvp_frame_ok(void) { return lvp_pick_noise < 700; }
-uint32_t lvp_frame_ptr_best(void) { return lvp_pick; }
+
+/* Step 127: THE FRAME POINTER IS A READING, NOT A LATCH.  This is the bug.
+ *
+ * Steps 120-126 spent seven builds on the overlay reading the wrong memory, and
+ * each one fixed a different wrong memory: 0x3F42xxxx instead of 0x7F42xxxx
+ * (cache alias), then the boot-time probe instead of the live field, then
+ * `lvp_pick` - a *snapshot* taken once, four seconds after boot, of whichever
+ * buffer the panel happened to be showing at that instant.
+ *
+ * Canon does not show one buffer.  The three `YUV422_LV_BUFFER_*` addresses in
+ * consts.h are 0x3F4800 apart because the display engine rotates through three
+ * 1080p frames, and `DispVCtrl+0x78` names the one on the panel *right now*
+ * (the ROM's own symbol table calls the field "CurrentImgAddr").  A snapshot of
+ * that field is correct for one frame and wrong for the next two.
+ *
+ * That single fact explains the entire contradictory history of this feature:
+ *
+ *   "斑马纹能出来了"        the latch happened to name the displayed buffer
+ *   "斑马纹又变成到处都是的点点"  Canon had rotated; the scan read a frame that
+ *                          was not on the panel, so every threshold was
+ *                          compared against the wrong picture
+ *   "点测光直方图都不准了"   the same wrong frame, read by the same pointer
+ *   "124 明明还好好的"       s124 was tested on a plain scene and the latch
+ *                          held; s126 was tested against a detailed monitor
+ *
+ * and, secondarily, why the *choice* was unstable: `lvp_noise_pm()` scores a
+ * candidate by how few of its rows contain horizontal detail.  On a detailed
+ * scene - a monitor full of text - the live frame scores badly and a smooth,
+ * stale, never-written buffer scores well, so the picker preferred garbage.
+ * Cleanliness is a tiebreak, never the deciding vote.
+ *
+ * So: read the field.  Two volatile loads per call, and the pointer cannot go
+ * stale by construction.  `lvp_pick` survives only as a fallback for the case
+ * where the field is unreadable, which is what it should always have been. */
+uint32_t lvp_frame_ptr_best(void)
+{
+    extern uint32_t lvp_frame_ptr_fresh(void);
+    int pitch = vram_lv.pitch  ? vram_lv.pitch  : 3840;
+    int lines = vram_lv.height ? vram_lv.height : 1080;
+
+    if (lvp_follow_display)
+    {
+        uint32_t live = lvp_frame_ptr_fresh();
+        /* Step 127: and it has to hold a picture.  On the 21:39 card the field
+         * named 0x7F81E800, which is 0xAA from row 25 down - a plausible
+         * address, a plausible geometry, and no image.  Sixteen reads is a
+         * cheap price for not drawing on an empty allocation. */
+        if (live && lvp_ptr_is_picture(live, pitch, lines)) return live;
+    }
+    return lvp_pick;
+}
+
+uint32_t lvp_cand_ptr(int i)   { return (i >= 0 && i < 4) ? lvp_sc_ptr[i]   : 0; }
+uint32_t lvp_cand_noise(int i) { return (i >= 0 && i < 4) ? lvp_sc_noise[i] : 0; }
+uint32_t lvp_cand_live(int i)  { return (i >= 0 && i < 4) ? lvp_sc_live[i]  : 0; }
+uint32_t lvp_cand_fill(int i)  { return (i >= 0 && i < 4) ? lvp_sc_fill[i]  : 0; }
+int      lvp_following_display(void) { return lvp_follow_display; }
 
 void lvp_pick_buffer(void)
 {
@@ -1654,24 +1793,86 @@ void lvp_pick_buffer(void)
     int pitch = vram_lv.pitch  ? vram_lv.pitch  : 3840;
     int lines = vram_lv.height ? vram_lv.height : 1080;
 
-    int best = -1, best_n = 100000;
+    /* Step 127: score liveness and cleanliness separately, and let liveness
+     * decide.
+     *
+     * The old ranking was "lowest garbage fraction wins", and on a detailed
+     * scene that is backwards: the live frame is full of text edges, a stale
+     * buffer is smooth, and the picker chose the stale one.  Liveness is the
+     * property that matters - a frame that changes between two reads is a frame
+     * something is writing - so it ranks first and noise only breaks ties.
+     *
+     * All four candidates are sampled twice, 150 ms apart, in one pass so the
+     * comparison is between the same two instants. */
+    uint32_t s1[4][16], s2[4][16];
+    int noise[4], live[4], ok[4], fill[4];
+
     for (int i = 0; i < 4; i++)
     {
+        noise[i] = 1000; live[i] = 0; ok[i] = 0; fill[i] = 1000;
+        lvp_sc_ptr[i] = cand[i];
         if (!cand[i]) continue;
         /* Step 121: score the 0x7F...... view, which is the one Canon writes. */
         cand[i] |= 0x40000000u;
+        lvp_sc_ptr[i] = cand[i];
         if (!lvp_plausible(cand[i])) continue;
-        int n = lvp_noise_pm(cand[i], pitch, lines);
-        if (n < best_n) { best_n = n; best = i; }
+        ok[i] = 1;
+        noise[i] = lvp_noise_pm(cand[i], pitch, lines);
+        fill[i]  = lvp_filler_pm(cand[i], pitch, lines);
+        lvp_sample(cand[i], pitch, lines, s1[i]);
+    }
+
+    msleep(150);
+
+    for (int i = 0; i < 4; i++)
+    {
+        if (!ok[i]) continue;
+        lvp_sample(cand[i], pitch, lines, s2[i]);
+        int n = 0;
+        for (int k = 0; k < 16; k++) if (s1[i][k] != s2[i][k]) n++;
+        live[i] = n;
+        lvp_sc_noise[i] = (uint32_t) noise[i];
+        lvp_sc_live[i]  = (uint32_t) n;
+        lvp_sc_fill[i]  = (uint32_t) fill[i];
+    }
+
+    /* Step 127: a candidate that is mostly fill bytes is not a frame, however
+     * clean it scores.  Ranking is: has a picture, then is alive, then is
+     * clean.  See lvp_filler_pm() for why "clean" was actively harmful. */
+    int best = -1;
+    for (int i = 0; i < 4; i++)
+    {
+        if (!ok[i]) continue;
+        if (best < 0) { best = i; continue; }
+        if ((fill[i] < 400) != (fill[best] < 400)) { if (fill[i] < 400) best = i; continue; }
+        if (live[i] > live[best]) { best = i; continue; }
+        if (live[i] < live[best]) continue;
+        if (noise[i] < noise[best]) best = i;
     }
 
     if (best >= 0)
     {
         lvp_pick = cand[best];
-        lvp_pick_noise = (uint32_t) best_n;
+        lvp_pick_noise = (uint32_t) noise[best];
         boot_log_hex("LV pick  ", lvp_pick);
         boot_log_hex("LV noise ", lvp_pick_noise);
     }
+
+    /* Step 127: follow the display field unless it is measurably dead.
+     *
+     * Index 3 is `lvp_frame_ptr_fresh()`, i.e. DispVCtrl+0x78, "CurrentImgAddr".
+     * If it moves between the two samples it is the picture on the panel and it
+     * is authoritative.  If it does not move but some other candidate does, the
+     * model of the body is wrong somewhere and the measured winner is safer than
+     * the field.  If nothing moves - no LiveView yet - follow the field anyway,
+     * because it will start moving before the candidates do. */
+    lvp_follow_display = ((live[3] > 0) || (live[0] == 0 && live[1] == 0 && live[2] == 0))
+                         && (fill[3] < 400);
+
+    boot_log_hex("LV live4 ", (uint32_t)((live[0] << 24) | (live[1] << 16) | (live[2] << 8) | live[3]));
+    boot_log_hex("LV noise4", (uint32_t)(noise[0] + noise[1] + noise[2] + noise[3]));
+    boot_log_hex("LV fill4 ", (uint32_t)((fill[0] << 24) | (fill[1] << 16) | (fill[2] << 8) | fill[3]));
+    boot_log_hex("LV follow", (uint32_t) lvp_follow_display);
 }
 
 void lvp_probe_live(void)
@@ -3173,18 +3374,29 @@ int bringup_dump_luma(const char *name)
  * real content or uninitialised memory.
  *
  * Rows are taken two at a time (480 -> 240) so that the allocation fits in the
- * ~450 KB this body reports free; a row boundary is not what is being measured. */
+ * ~450 KB this body reports free; a row boundary is not what is being measured.
+ *
+ * Step 127: and a 1080p frame is 1920 pixels wide, which the old `w > 1024`
+ * guard rejected outright - so LVA.PGM and LVB.PGM, the two dumps every layout
+ * argument of steps 114-126 was supposed to be settled by, were never written
+ * once.  A silent refusal in a diagnostic is worse than no diagnostic.  Wide
+ * frames are decimated by two horizontally now (1920 -> 960), which keeps the
+ * aspect ratio of the row and still shows where the picture ends. */
 int bringup_dump_frame(const char *name, uint32_t ptr, int pitch, int w)
 {
-    if (!ptr || pitch < 64 || w < 64 || w > 1024) return 0;
+    if (!ptr || pitch < 64 || w < 64) return 0;
+
+    int step = 1;
+    while (w / step > 1024) step++;
 
     const int H = 240;
-    int size = w * H;
+    int ow = w / step;
+    int size = ow * H;
     uint8_t *buf = malloc(size + 32);
     if (!buf) return 0;
 
     char hdr[40];
-    int n = snprintf(hdr, sizeof(hdr), "P5\n%d %d\n255\n", w, H);
+    int n = snprintf(hdr, sizeof(hdr), "P5\n%d %d\n255\n", ow, H);
     for (int i = 0; i < n; i++) buf[i] = (uint8_t) hdr[i];
 
     const uint8_t *src = (const uint8_t *) ptr;
@@ -3192,8 +3404,8 @@ int bringup_dump_frame(const char *name, uint32_t ptr, int pitch, int w)
     for (int y = 0; y < H; y++)
     {
         const uint8_t *row = src + (y * 2) * pitch;
-        for (int x = 0; x < w; x++)
-            out[y * w + x] = row[x * 2 + 1];        /* Y1 of the UYVY pair */
+        for (int x = 0; x < ow; x++)
+            out[y * ow + x] = row[(x * step) * 2 + 1];  /* Y1 of the UYVY pair */
     }
 
     for (int i = 0; i < 4; i++)
@@ -3206,6 +3418,71 @@ int bringup_dump_frame(const char *name, uint32_t ptr, int pitch, int w)
         FIO_CloseFile(f);
     }
     free(buf);
+    return f ? 1 : 0;
+}
+
+/* Step 127: one page that says what the firmware decided and why.
+ *
+ * OVL.TXT already carries ninety counters, and adding four more to an array
+ * whose name table has to stay index-matched is how a diagnostic ends up
+ * lying.  This is a separate file with its own content: the four candidate
+ * addresses with the two scores that ranked them, which one won, whether the
+ * display field is being followed, the measured content height, the feature
+ * switches actually in force, and the three stage timings.
+ *
+ * Everything here is also enough to replay the frame offline - the four PGMs
+ * next to it are the same four addresses. */
+int bringup_audit_dump(const char *name)
+{
+    extern uint32_t lvp_cand_ptr(int i);
+    extern uint32_t lvp_cand_noise(int i);
+    extern uint32_t lvp_cand_live(int i);
+    extern uint32_t lvp_cand_fill(int i);
+    extern int lvp_following_display(void);
+    extern int lvp_content_rows(void);
+    extern uint32_t lvp_frame_ptr_best(void);
+    extern int bringup_zebra_on(void);
+    extern int bringup_peaking_on(void);
+    extern int bringup_spot_on(void);
+    extern uint32_t perf_refresh_ms, perf_zebra_ms, perf_draw_ms;
+
+    char line[96];
+    char buf[1200];
+    int len = 0;
+
+    #define AUD(...) do { \
+        int _n = snprintf(line, sizeof(line), __VA_ARGS__); \
+        if (_n < 0) _n = 0; \
+        if (_n > (int)sizeof(line) - 1) _n = sizeof(line) - 1; \
+        if (len + _n < (int)sizeof(buf) - 1) { memcpy(buf + len, line, _n); len += _n; } \
+    } while (0)
+
+    #ifdef ML_BUILD_TAG
+    AUD("5DS audit " ML_BUILD_TAG "\n");
+    #else
+    AUD("5DS audit\n");
+    #endif
+    for (int i = 0; i < 4; i++)
+        AUD("cand%d 0x%08X noise %d live %d\n", i,
+            lvp_cand_ptr(i), (int) lvp_cand_noise(i), (int) lvp_cand_live(i));
+    AUD("pick 0x%08X\n", lvp_frame_ptr_best());
+    AUD("follow %d content %d\n", lvp_following_display(), lvp_content_rows());
+    AUD("feat zebra %d peak %d spot %d\n",
+        bringup_zebra_on(), bringup_peaking_on(), bringup_spot_on());
+    AUD("perf refresh %d zebra %d draw %d\n",
+        (int) perf_refresh_ms, (int) perf_zebra_ms, (int) perf_draw_ms);
+    #undef AUD
+
+    buf[len] = '\0';
+    for (int i = 0; i < 4; i++)
+        if (FIO_RemoveFile("ML/AUDIT.TXT") != 0) break;
+
+    FILE *f = FIO_CreateFile("ML/AUDIT.TXT");
+    if (f)
+    {
+        FIO_WriteFile(f, buf, len);
+        FIO_CloseFile(f);
+    }
     return f ? 1 : 0;
 }
 
@@ -3225,15 +3502,29 @@ int bringup_dump_overlay(void)
 
     bringup_dump_luma("ML/LUMA.PGM");
 
-    /* Step 114: the two candidates, side by side, at native width. */
+    /* Step 127: every candidate that was scored, not just two of them.
+     *
+     * These four files are the whole point of the exercise: each is one of the
+     * addresses in AUDIT.TXT, dumped with the same pitch the firmware used, so
+     * the ranking can be recomputed on a PC and compared against what the
+     * firmware decided.  LVA..LVD are cand0..cand3 in that order.
+     *
+     * The pitch is the measured one; when it is 3840 the dump decimates by two
+     * rather than refusing (see bringup_dump_frame). */
     {
-        extern uint32_t lvp_frame_ptr(void);
-        extern uint32_t lvp_frame_ptr_fresh(void);
+        extern uint32_t lvp_cand_ptr(int i);
+        static const char * const nm[4] =
+            { "ML/LVA.PGM", "ML/LVB.PGM", "ML/LVC.PGM", "ML/LVD.PGM" };
         int pitch = vram_lv.pitch ? vram_lv.pitch : 1472;
         int w = pitch / 2;
-        bringup_dump_frame("ML/LVA.PGM", lvp_frame_ptr(),       pitch, w);
-        bringup_dump_frame("ML/LVB.PGM", lvp_frame_ptr_fresh(), pitch, w);
+        for (int i = 0; i < 4; i++)
+        {
+            uint32_t p = lvp_cand_ptr(i);
+            if (p) bringup_dump_frame(nm[i], p, pitch, w);
+        }
     }
+
+    bringup_audit_dump("ML/AUDIT.TXT");
     return 1;
 }
 
