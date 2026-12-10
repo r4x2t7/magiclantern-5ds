@@ -1592,6 +1592,56 @@ void lvp_frame_inval(void)
         dcache_inval_range((void *) CACHEABLE(p), sz);
 }
 
+/* Step 129: is `CACHEABLE(p)` really the same DRAM as `p`?
+ *
+ * This is the question step 125 asked and answered wrongly: it compared the two
+ * views at boot, before Canon had written a frame, so both read the same fill
+ * pattern and the check "confirmed" an alias between two empty buffers.  Every
+ * overlay then read the cached view and the tester got "满屏点".
+ *
+ * Asked properly it is worth a lot: the peaking scan is ~232000 uncached reads
+ * per pass and the zebra ~43000, and on this body an uncached read costs about
+ * a hundred cycles.  If bit 30 really only changes the cache attribute, the
+ * same reads through the cached view cost a line fill for eight samples.
+ *
+ * So: only ever ask it with a live frame, after invalidating the cached view,
+ * and spread the samples over the whole frame rather than the first 8 KB.
+ * Returns the agreement in per mille, or -1/-2 for "no pointer"/"same pointer".
+ * Report only for now - AUDIT.TXT carries the number and the next build either
+ * uses the cached view or stops asking. */
+uint32_t lvp_alias_pm = 0xFFFFFFFF;
+
+int lvp_alias_probe(void)
+{
+    extern uint32_t lvp_frame_ptr_best(void);
+    uint32_t p = lvp_frame_ptr_best();
+    if (!p) return -1;
+
+    uint32_t c = (uint32_t) CACHEABLE(p);
+    if (c == p) return -2;
+
+    unsigned int sz = (unsigned int) vram_lv.pitch * (unsigned int) vram_lv.height;
+    if (sz < 4096) sz = 4096;
+    dcache_inval_range((void *) c, sz);
+
+    unsigned int step = sz / 256;
+    if (step < 4) step = 4;
+    step &= ~3u;
+
+    int same = 0, n = 0;
+    for (int i = 0; i < 256; i++)
+    {
+        uint32_t o = step * (uint32_t) i;
+        if (o + 4 > sz) break;
+        if (*(volatile uint32_t *)(p + o) == *(volatile uint32_t *)(c + o)) same++;
+        n++;
+    }
+
+    lvp_alias_pm = n ? (uint32_t)(same * 1000 / n) : 0;
+    boot_log_hex("LV alias%", lvp_alias_pm);
+    return (int) lvp_alias_pm;
+}
+
 /* Step 114: decide which of the two pointers is a live frame, by measurement.
  *
  * Five builds have been spent arguing about this.  `lvp_frame_ptr()` returns
@@ -3495,6 +3545,7 @@ int bringup_audit_dump(const char *name)
     extern uint32_t lvp_cand_noise(int i);
     extern uint32_t lvp_cand_live(int i);
     extern uint32_t lvp_cand_fill(int i);
+    extern uint32_t lvp_alias_pm;
     extern int lvp_following_display(void);
     extern int lvp_content_rows(void);
     extern uint32_t lvp_frame_ptr_best(void);
@@ -3524,6 +3575,7 @@ int bringup_audit_dump(const char *name)
             lvp_cand_ptr(i), (int) lvp_cand_noise(i), (int) lvp_cand_live(i));
     AUD("pick 0x%08X\n", lvp_frame_ptr_best());
     AUD("follow %d content %d\n", lvp_following_display(), lvp_content_rows());
+    AUD("alias %d per-mille (-1 = not probed)\n", (int) lvp_alias_pm);
     AUD("feat zebra %d peak %d spot %d\n",
         bringup_zebra_on(), bringup_peaking_on(), bringup_spot_on());
     AUD("perf refresh %d zebra %d draw %d\n",

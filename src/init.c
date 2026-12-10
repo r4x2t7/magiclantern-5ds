@@ -1112,6 +1112,11 @@ static void ovl_dump(void)
              * eat it. */
             if (now - auto_t0 > 3000)
             {
+                /* Step 129: ask the cache-alias question with a live frame in
+                 * front of it.  Report only - see lvp_alias_probe(). */
+                extern int lvp_alias_probe(void);
+                lvp_alias_probe();
+
                 bringup_audit_dump("ML/AUDIT2.TXT");
                 lvp_pick_buffer();
                 lvp_measure_content();

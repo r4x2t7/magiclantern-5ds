@@ -2351,12 +2351,25 @@ draw_zebra_and_focus( int Z, int F )
         dirty_pixels_num = 0;
         
         #ifdef CONFIG_BRINGUP_LV_FRAME_ALIAS
-        /* Step 74: the focus-peak reader must use the same raw LV frame as
-         * everything else.  This branch sits behind FEATURE_FOCUS_PEAK (off
-         * on 5DS), but keep it consistent so enabling that feature later does
-         * not silently reintroduce the frozen-frame bug. */
+        /* Step 129: THE FOCUS-PEAK SCAN WAS READING A DIFFERENT FRAME.
+         *
+         * The zebra reads `get_yuv422_vram()->vram`, which step 127 made follow
+         * DispVCtrl+0x78 on every call.  This branch read `lvp_frame_ptr()`,
+         * which returns `lvp_ptr` - the value the boot probe latched, four
+         * seconds after power-on, and never updated.  So on every pass the
+         * zebra sampled the frame on the panel and the peaking sampled
+         * whichever buffer Canon happened to be showing at boot.
+         *
+         * Two different 1080p frames of a moving scene are a few rows apart at
+         * any given coordinate, and that is exactly the report: "峰值对焦比
+         * 正常对焦轮廓略高一点点".  It is not a threshold and it is not the
+         * sampling step - the marks were computed from the wrong picture.
+         *
+         * Same pointer as the zebra now.  If it is missing, fall back the old
+         * way rather than drawing nothing. */
         extern uint32_t lvp_frame_ptr(void);
-        uint32_t vram = lvp_frame_ptr();
+        uint32_t vram = (uint32_t) get_yuv422_vram()->vram;
+        if (!vram) vram = lvp_frame_ptr();
         if (!vram) vram = (uint32_t) YUV422_LV_BUFFER_DISPLAY_ADDR;
         #else
         uint32_t vram = (uint32_t)CACHEABLE(YUV422_LV_BUFFER_DISPLAY_ADDR);

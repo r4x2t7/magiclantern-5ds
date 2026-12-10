@@ -2,8 +2,8 @@ import sys
 sys.path.insert(0, 'tools')
 from replay import read_pgm, mask_on_luma, gradient, best_shift
 
-w, h, mx, luma = read_pgm('evidence/s127/LUMA.PGM')
-ow, oh, _, ovl = read_pgm('evidence/s127/OVL.PGM')
+w, h, mx, luma = read_pgm('evidence/s128/LUMA.PGM')
+ow, oh, _, ovl = read_pgm('evidence/s128/OVL.PGM')
 m = mask_on_luma(ovl, ow, oh, w, h)
 g = gradient(luma, w, h)
 
