@@ -1635,6 +1635,12 @@ static int lvp_noise_pm(uint32_t ptr, int pitch, int lines)
 {
     if (!ptr || pitch < 64 || lines < 64) return 1000;
 
+    /* Step 127: never sample further than 1 MB from the base.  A 1080p frame is
+     * 4.1 MB, and a wrong pointer is a wrong pointer, so the extra reach buys
+     * nothing and could fault if the address is not a frame buffer at all. */
+    { int span = 1048576 / pitch; if (lines > span) lines = span; }
+    if (lines < 64) return 1000;
+
     int bad = 0, rows = 0;
     int step = lines / 40; if (step < 8) step = 8;
 
@@ -1678,6 +1684,10 @@ static int lvp_filler_pm(uint32_t ptr, int pitch, int lines)
 {
     if (!ptr || pitch < 64 || lines < 32) return 1000;
 
+    /* Same 1 MB ceiling as lvp_noise_pm - see there. */
+    { int span = 1048576 / pitch; if (lines > span) lines = span; }
+    if (lines < 32) return 1000;
+
     int n = 0, bad = 0;
     for (int i = 0; i < 48; i++)
     {
@@ -1703,6 +1713,11 @@ static int lvp_filler_pm(uint32_t ptr, int pitch, int lines)
 static int lvp_ptr_is_picture(uint32_t ptr, int pitch, int lines)
 {
     if (!ptr || pitch < 64 || lines < 32) return 0;
+
+    /* Same 1 MB ceiling as lvp_noise_pm: this runs on the draw path, on a
+     * pointer that came from a field, not from a measurement. */
+    { int span = 1048576 / pitch; if (lines > span) lines = span; }
+    if (lines < 32) return 0;
 
     int bad = 0;
     for (int i = 0; i < 16; i++)
