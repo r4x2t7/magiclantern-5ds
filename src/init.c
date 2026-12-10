@@ -1020,13 +1020,29 @@ static void ovl_dump(void)
         static int auto_state;
         static int auto_t0;
 
-        /* Step 127: the saved settings are overridden once, before anything
-         * measures or draws, so a MAGIC.CFG that says "off" cannot make the
-         * next card look like a code regression again. */
+        /* Step 130: the diagnostics were part of the slow boot.
+         *
+         * Step 127 made every boot write ~1.1 MB of PGMs and two reports, and
+         * step 113 made the park task rewrite OVL.TXT plus the key, property
+         * and hook dumps every ten seconds forever.  On a card whose read path
+         * measures 0.0 MB/s that is not free, and "ML 启动速度有点慢" is the
+         * bill.  Neither is needed once the question they answer has been
+         * answered:
+         *
+         *   - the one-shot audit runs only if AUDIT2.TXT is not on the card.
+         *     Delete that file (or the whole ML/AUDIT*.TXT pair) to arm it
+         *     again for the next boot.
+         *   - the periodic dumps stop after the first minute.  The files stay,
+         *     with the numbers from the moment they matter. */
         if (auto_state == 0)
         {
             bringup_force_config();
-            auto_state = 10;
+
+            uint32_t asz = 0;
+            if (FIO_GetFileSize("ML/AUDIT2.TXT", &asz) == 0)
+                auto_state = 99;            /* already audited on an earlier boot */
+            else
+                auto_state = 10;
         }
 
         if (auto_state == 10)
@@ -1724,6 +1740,10 @@ static void ml_traced_task_entry(void *arg)
 /* This runs ML initialization routines and starts user tasks.
  * Unlike init_task, from here we can do file I/O and others.
  */
+/* Step 130: how long ML takes to get out of Canon's way.  Written once, and
+ * read by AUDIT.TXT, so "启动速度有点慢" becomes a number instead of a feeling. */
+uint32_t boot_ms_ml_ready;
+
 static void my_big_init_task()
 {
     /* Every stage below costs exactly one long blink, counted from the moment
@@ -1975,6 +1995,7 @@ static void my_big_init_task()
     uart_printf("hello from ML, after late tasks");
 #endif
 
+    boot_ms_ml_ready = (uint32_t) get_ms_clock();
     boot_log("09 ml tasks created - my_big_init_task complete");
     boot_led_tick();        /* 9: ML tasks created - my_big_init_task complete */
     ml_started = 1;
@@ -2027,7 +2048,7 @@ static void my_big_init_task()
         /* Step 62/66: write out what the dispatch hook collected, from this
          * task rather than from the scheduler.  Only when it changed, so a
          * quiet body does not spend the log on repeats. */
-        if (tick >= 2 && (tick & 1) == 0)
+        if (tick >= 2 && (tick & 1) == 0 && tick < 12)
         {
             static int last_tasks = -1;
             if (tdh_tasks_n != last_tasks)

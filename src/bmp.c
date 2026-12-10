@@ -1615,10 +1615,14 @@ int lvp_alias_probe(void)
 {
     extern uint32_t lvp_frame_ptr_best(void);
     uint32_t p = lvp_frame_ptr_best();
-    if (!p) return -1;
+
+    /* Step 130: every exit writes the reason, so AUDIT.TXT can tell "no
+     * pointer" (0xFFFFFFFE) from "bit 30 changes nothing" (0xFFFFFFFD) from
+     * "not probed at all" (0xFFFFFFFF).  Step 129 printed -1 for all three. */
+    if (!p) { lvp_alias_pm = 0xFFFFFFFE; boot_log_hex("LV alias!", lvp_alias_pm); return -1; }
 
     uint32_t c = (uint32_t) CACHEABLE(p);
-    if (c == p) return -2;
+    if (c == p) { lvp_alias_pm = 0xFFFFFFFD; boot_log_hex("LV alias!", lvp_alias_pm); return -2; }
 
     unsigned int sz = (unsigned int) vram_lv.pitch * (unsigned int) vram_lv.height;
     if (sz < 4096) sz = 4096;
@@ -2108,17 +2112,22 @@ void lvp_measure_content(void)
         else break;
     }
 
-    /* Step 123: +16 rows, and the reason is the tester, not the code.
+    /* Step 130: +8, not +16.  Two measurements bracket the answer.
      *
-     * The static test says the picture ends at row 404 of 480, and LVA.PGM
-     * agrees - the salt-and-pepper band starts exactly there.  But with sy set
-     * from 404 the zebra lands *slightly low*, which means the panel is showing
-     * a little more than 404 rows worth of picture: the true height is
-     * somewhere in 404..480, and "slightly" puts it near the bottom of that
-     * range.  16 rows is a 3.9% upward stretch, the smallest correction that
-     * moves a mark by a visible amount on a 480-row panel, and 缩放 on the 功能
-     * page covers whatever is left - one press per 0.5%. */
-    int h = cut + 16;
+     * Step 123 added +16 because with sy set from the raw cut (404 of 480) the
+     * zebra landed "slightly low".  Step 129 measured the opposite end on the
+     * 23:50 card: the peaking marks sit +3.4 BMP rows *high* (correlation
+     * against the raw frame's vertical gradient, 952 marks, a sharp peak at
+     * +3 LVA rows).  Low at 0, high at 16 - so the truth is in between, and
+     * half of the correction is the honest estimate.
+     *
+     * It also matches the mechanism: this bias is a scale error, so it is zero
+     * at the top of the frame and grows towards the bottom.  +16 over-stretches
+     * by 3.3%, which at BMP row 400 is 13 rows; +8 over-stretches by 1.7%, 7
+     * rows - and the measured average of 3.4 sits between the two.
+     *
+     * 缩放 on the 功能 page still covers whatever is left, one press per 0.5%. */
+    int h = cut + 8;
     if (statics >= 3 && h > lines * 60 / 100 && h < lines * 99 / 100)
     {
         lvp_content_h = h;
@@ -3546,6 +3555,7 @@ int bringup_audit_dump(const char *name)
     extern uint32_t lvp_cand_live(int i);
     extern uint32_t lvp_cand_fill(int i);
     extern uint32_t lvp_alias_pm;
+    extern uint32_t boot_ms_ml_ready;
     extern int lvp_following_display(void);
     extern int lvp_content_rows(void);
     extern uint32_t lvp_frame_ptr_best(void);
@@ -3575,7 +3585,10 @@ int bringup_audit_dump(const char *name)
             lvp_cand_ptr(i), (int) lvp_cand_noise(i), (int) lvp_cand_live(i));
     AUD("pick 0x%08X\n", lvp_frame_ptr_best());
     AUD("follow %d content %d\n", lvp_following_display(), lvp_content_rows());
-    AUD("alias %d per-mille (-1 = not probed)\n", (int) lvp_alias_pm);
+    AUD("boot ml_ready %d ms, audit at %d ms", (int) boot_ms_ml_ready);
+    AUD(" now %d ms\n", (int) get_ms_clock());
+    AUD("alias 0x%08X per-mille (FFFFFFFF none, FFFFFFFE no ptr, FFFFFFFD no bit30)\n",
+        lvp_alias_pm);
     AUD("feat zebra %d peak %d spot %d\n",
         bringup_zebra_on(), bringup_peaking_on(), bringup_spot_on());
     AUD("perf refresh %d zebra %d draw %d\n",

@@ -2,8 +2,8 @@ import sys, collections
 sys.path.insert(0, 'tools')
 from replay import read_pgm
 
-W, H, _, raw = read_pgm('evidence/s128/LVA.PGM')
-ow, oh, _, ovl = read_pgm('evidence/s128/OVL.PGM')
+W, H, _, raw = read_pgm('evidence/s129/LVA.PGM')
+ow, oh, _, ovl = read_pgm('evidence/s129/OVL.PGM')
 
 c = collections.Counter(ovl)
 print('overlay palette histogram:')
