@@ -23,7 +23,7 @@ display fixes needed to get ML running on that body.
 > **This is a work-in-progress open-source port, not an official ML release.**
 > Flashing third-party firmware carries risk.
 
-![Zebra and focus peaking on the same frame](platform/5DS.114/shots/20261209-peaking-zebra.jpg)
+![Zebra and focus peaking on the same frame](screenshots/5ds-zebra-peaking-2026-12-09.jpg)
 
 *2026-12-09, step 124. Green: focus peaking. Red hatching: over-exposure zebra.
 `17%`: spotmeter. Bottom right: histogram. The red cross and white horizontal

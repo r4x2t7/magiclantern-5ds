@@ -10,7 +10,7 @@ body yet. Binaries and md5s are in `PORTING-NOTES.md` §11.51 and §11.52.
 
 ## What it looks like
 
-![LiveView with zebra and focus peaking](shots/20261209-peaking-zebra.jpg)
+![LiveView with zebra and focus peaking](../../screenshots/5ds-zebra-peaking-2026-12-09.jpg)
 
 Rear LCD of a 5DS, `s124`, pointed at a bag and a keyboard:
 
