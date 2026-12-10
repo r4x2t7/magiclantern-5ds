@@ -62,18 +62,57 @@ corner of earlier frames are the debug HUD, behind `hud.draw`.
 
 ## Known rough edges
 
-- **Overlay latency.** The LV frame is read through the cache after an explicit
-  invalidate (step 125). Before that, ~280000 uncached reads per pass cost about
-  half a second. If the body turns out not to alias `0x3F......` onto the same
-  RAM as `0x7F......`, the build falls back to the uncached path and the latency
-  comes back — `B2.TXT` logs `LV alias` with the measured verdict.
+- **Overlay latency.** The frame is read through the uncached view (~280000
+  uncached reads per pass, roughly half a second). The cached alias is not
+  trusted: the step 125 self-check ran at boot on two empty buffers, which is
+  not a measurement. `AUDIT.TXT` carries `perf refresh/zebra/draw` in ms per
+  5 s window, so the next optimisation attacks the stage that actually costs.
 - **Alignment.** The LV buffer's content ends at ~404 of 480 rows, and how the
   display controller maps that onto the panel is not documented. The transform
   uses the measured height plus a 16-row bias; 功能 → 对齐 / 缩放 trim it live.
+  `lv_content_h` reads 0 when the measurement refuses to guess - which is what
+  it did on the 21:39 card, because only the top 10% of that buffer held a
+  picture.
 - **`YUV422_LV_BUFFER_1..3` in `consts.h` are wrong** (the file says so itself -
   copied from the 750D). Nothing reads them on DIGIC 6, but do not trust them.
 - **`DISPLAY_IS_ON` (0x58f4) reads 0 on this body.** It is a constant copied
   from another camera; code that gates on it silently does nothing.
+
+## The frame pointer is a reading, not a latch (step 127)
+
+`DispVCtrl+0x78` is "CurrentImgAddr" in the ROM's own symbol table, and Canon
+rotates a ring of 1080p buffers behind it. Steps 120-126 each published a
+*snapshot* of that field, so the overlays were correct for one frame and wrong
+for the next two; and the snapshot was chosen by a score that preferred the
+cleanest candidate, which is always the buffer that was never written - the
+`0xAA` fill pattern has no horizontal detail and scores zero.
+
+The 21:39 card is the proof: `ML/LUMA.PGM` is `170` (`0xAA`) from row 25 down,
+and `hist_peak` in `OVL.TXT` is `85`, i.e. `170/2`. The histogram's brightest
+bin was the fill byte.
+
+Three rules now:
+
+1. read `+0x78` on every call; the snapshot is only a fallback;
+2. reject a candidate whose words are four identical fill bytes
+   (`lvp_filler_pm`), and rank picture-first, then alive, then clean;
+3. dump all four scored candidates, not two.
+
+## One power-on produces everything (no key presses)
+
+Four seconds after boot, and again eight seconds later, the parked task writes:
+
+| File | What it answers |
+|---|---|
+| `ML/AUDIT.TXT`, `ML/AUDIT2.TXT` | per-candidate address, noise, liveness, filler; the winner; follow flag; content height; feature switches; stage timings |
+| `ML/LVA..LVD.PGM` | the four candidates, at the pitch the firmware scored them with |
+| `ML/LUMA.PGM`, `LUMA2`, `LUMA3` | three frames, for the freeze test |
+| `ML/OVL.PGM` | the overlay layer itself |
+
+`tools/replay.py` replays them on a PC: it recomputes the zebra mask from a
+threshold, compares it against what was painted, and prints the vertical offset
+between the mark centroid and the highlight centroid. Threshold, density and
+alignment work then costs no shutter actuations.
 
 ## Install
 
