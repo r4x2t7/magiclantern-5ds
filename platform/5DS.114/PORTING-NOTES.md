@@ -6343,3 +6343,56 @@ public and a reader deserves that list more than a feature list.  Tagged
 build/autoexec.bin  387488 bytes   md5 e0582f984943271972973a29c7ca1496
 MAKE_EXIT=2                        (zip only)
 ```
+
+---
+
+## 11.53 step 126 (2026-12-10) - the alias check measured two empty buffers
+
+s125 was a regression: "斑马纹和峰值又都变成到处都是的点点". The cause is inside
+step 125 own self-check.
+
+`lvp_cached_alias_ok()` compares 64 words through `0x7F......` and `0x3F......`
+to decide whether they are the same memory with different attributes. It runs on
+the first `get_yuv422_vram()` call, which is during boot - **before Canon has
+written a frame**. At that moment both views read zeros, all 64 words agree, and
+the function answers "alias confirmed" on two empty buffers. From then on every
+overlay read the cached view, which holds whatever that region really contains,
+and the noise came back.
+
+A measurement taken before there is anything to measure is not a measurement.
+The check needs to run after a frame exists, and be re-run whenever the pointer
+moves; until then the only pointer verified on hardware is the uncached one.
+
+So `get_yuv422_vram()` publishes `UNCACHEABLE(p)` again, and the per-pass
+invalidate goes with it (706 KB of cache maintenance per pass bought nothing once
+the reads are uncached). Slow and right beats fast and wrong.
+
+### 11.53.1 Instead of guessing which stage is slow, time it
+
+Three things can account for the half second, and two builds have now been spent
+on the wrong one. Step 126 times all of them and writes the numbers to `B2.TXT`
+every five seconds:
+
+```
+PF refresh   the 518400-pixel indexed->RGB conversion
+PF zebra     the zebra scan
+PF draw      the whole draw_zebra_and_focus() call
+```
+
+Each is milliseconds accumulated over the five-second window, so each is also a
+percentage of 5000. `draw - zebra` is the peaking scan plus the paint.
+
+* if `refresh + draw` is close to 5000 the loop is saturated by these two, and
+  the next step is to make them cheaper (the peaking scan is 46464 samples x 5
+  taps, the conversion is 518400 pixels);
+* if both are small, the half second is somewhere nobody has instrumented yet -
+  and that is worth knowing before another build goes at the wrong stage.
+
+### 11.53.2 Build
+
+```
+build/autoexec.bin  387808 bytes   md5 6e02616342a576e48dde6de7b4b593d7
+MAKE_EXIT=2                        (zip only)
+```
+
+Deployed to `H:\autoexec.bin` and `H:\autoexec.step126.bin`, version `s126`.

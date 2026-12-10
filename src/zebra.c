@@ -2260,17 +2260,10 @@ draw_zebra_and_focus( int Z, int F )
     }
     ovl_draw_pass++;
 
-    /* Step 125: one invalidate per pass, then every scan below reads through
-     * the cache.  vram_lv.vram is the cached alias (see get_yuv422_vram), and
-     * without this line it would hold whatever was cached before Canon wrote
-     * the frame - which is the stale-frame bug of steps 113-122.  Doing it
-     * here, once, is also why the scans can afford to be thorough: the cost of
-     * 706 KB of invalidate is about a millisecond, and it removes ~280000
-     * uncached reads. */
-    {
-        extern void lvp_frame_inval(void);
-        lvp_frame_inval();
-    }
+    /* Step 126: the per-pass cache invalidate is gone with the cached read.
+     * vram_lv.vram is the uncached view again (see get_yuv422_vram), so there
+     * is nothing to invalidate and 706 KB of cache maintenance per pass was
+     * pure cost.  If the cached read comes back, this comes back with it. */
 
     uint8_t * const bvram = bmp_vram_overlay();
     if (unlikely(!bvram)) { ovl_bvram_null++; return 0; }
@@ -2285,7 +2278,15 @@ draw_zebra_and_focus( int Z, int F )
     ml_refresh_display_needed = 1;
     
     #ifdef FEATURE_ZEBRA
-    draw_zebras(Z);
+    {
+        /* Step 126: time the scan.  This is one of the three things that can
+         * account for the half second the tester reports, and guessing which
+         * has already cost two builds. */
+        extern uint32_t perf_zebra_ms;
+        uint32_t _z = (uint32_t) get_ms_clock();
+        draw_zebras(Z);
+        perf_zebra_ms += (uint32_t) get_ms_clock() - _z;
+    }
     #endif
     
     #ifdef FEATURE_FOCUS_PEAK
@@ -5372,6 +5373,14 @@ livev_hipriority_task( void* unused )
                  * the bare flag was the one thing between this line and a
                  * draw call that OVL.TXT showed never happened. */
                 ovl_reached_draw++;
+                {
+                    /* Step 126: total time in the draw call.  Zebra is timed
+                     * inside it, so (draw - zebra) is the peaking scan plus the
+                     * paint - and if neither of those nor the YUV conversion
+                     * accounts for the loop period, the cost is somewhere
+                     * nobody has looked yet. */
+                    extern uint32_t perf_draw_ms;
+                    uint32_t _d = (uint32_t) get_ms_clock();
                 BMP_LOCK(
                     if (ovl_lv_live())
                         draw_zebra_and_focus(
@@ -5379,6 +5388,8 @@ livev_hipriority_task( void* unused )
                             k % 2 == 1  /* should redraw focus peaking? */
                         ); 
                 )
+                    perf_draw_ms += (uint32_t) get_ms_clock() - _d;
+                }
             }
         }
 
@@ -5573,6 +5584,39 @@ livev_lopriority_task( void* unused )
         }
 
         loprio_sleep();
+
+        /* Step 126: the frame-time budget, every five seconds.
+         *
+         * Three numbers, all in milliseconds accumulated over the window, so
+         * each one is also a percentage of 5000:
+         *
+         *   PF refresh  the 518400-pixel indexed->RGB conversion
+         *   PF zebra    the zebra scan
+         *   PF draw     the whole draw_zebra_and_focus() call, so
+         *               (draw - zebra) is the peaking scan plus the paint
+         *
+         * If refresh + draw is close to 5000 the loop is saturated by these two
+         * and the answer is to make them cheaper.  If they are small, the half
+         * second is somewhere nobody has instrumented yet, and that is worth
+         * knowing before another build is spent. */
+        {
+            extern uint32_t perf_refresh_ms, perf_zebra_ms, perf_draw_ms;
+            static uint32_t last_log;
+            uint32_t now = (uint32_t) get_ms_clock();
+            if (last_log && now - last_log > 5000)
+            {
+                last_log = now;
+                boot_log_hex("PF refresh", perf_refresh_ms);
+                boot_log_hex("PF zebra  ", perf_zebra_ms);
+                boot_log_hex("PF draw   ", perf_draw_ms);
+                perf_refresh_ms = perf_zebra_ms = perf_draw_ms = 0;
+            }
+            else if (!last_log)
+            {
+                last_log = now;
+                perf_refresh_ms = perf_zebra_ms = perf_draw_ms = 0;
+            }
+        }
 
         if (!gui_menu_shown())
         {

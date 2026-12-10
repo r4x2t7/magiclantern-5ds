@@ -832,16 +832,27 @@ struct vram_info * get_yuv422_vram()
         if (!p) p = lvp_frame_ptr_fresh();
         if (!p) p = lvp_frame_ptr();
 
-        /* Step 125: publish the cached alias - but only if the body agrees that
-         * it is an alias.  lvp_cached_alias_ok() compares 64 words through both
-         * views and answers from the hardware rather than from a macro name;
-         * if bit 30 turns out to select a different region, this stays on the
-         * uncached pointer and the overlays stay correct, just slow. */
-        if (p)
-        {
-            extern int lvp_cached_alias_ok(void);
-            vram_lv.vram = (void *)(lvp_cached_alias_ok() ? (uint32_t) CACHEABLE(p) : p);
-        }
+        /* Step 126: back to the uncached view, because step 125's self-check
+         * answered a question it had no data for.
+         *
+         * lvp_cached_alias_ok() compares 64 words through both views to decide
+         * whether 0x3F...... really is the cached mapping of 0x7F.......  It
+         * runs on the first call, which happens during boot - before Canon has
+         * written a frame.  At that moment both views read zeros, all 64 words
+         * agree, and the check answers "alias confirmed" on two empty buffers.
+         * From then on every overlay read the cached view, which holds whatever
+         * that region really contains, and the tester got "斑马纹和峰值又都变成
+         * 到处都是的点点".
+         *
+         * A measurement taken before there is anything to measure is not a
+         * measurement.  Until the check is deferred until a frame exists - and
+         * re-run whenever the pointer moves - the answer that was verified on
+         * hardware is the only one to ship: read the frame uncached.  Slow and
+         * right beats fast and wrong.
+         *
+         * The latency work moves to reducing the number of reads; see the
+         * peaking loop in zebra.c. */
+        if (p) vram_lv.vram = (void *) UNCACHEABLE(p);
     }
     #endif
     return &vram_lv;

@@ -393,6 +393,15 @@ int osd_present_keepalive = 0;
  * which is enough to stay on top without touching the pixel conversion. */
 int osd_present_keepalive_fast = 0;
 
+/* Step 126: where the frame time goes.  Accumulated by each stage, logged and
+ * reset by the low-priority task.  Two numbers are enough: the conversion
+ * below, and the zebra scan.  Whatever is left of the loop period is the
+ * peaking scan, which is the third candidate and the one with the most reads.
+ * See refresh_yuv_from_rgb() and draw_zebra_and_focus(). */
+uint32_t perf_refresh_ms;
+uint32_t perf_zebra_ms;
+uint32_t perf_draw_ms;
+
 void refresh_yuv_from_rgb(void)
 {
 #ifdef CONFIG_VRAM_REFRESH_SKIP
@@ -462,11 +471,21 @@ void refresh_yuv_from_rgb(void)
 
 #if !defined(CONFIG_INSTALLER)
     if(zebra_should_run()){
+        /* Step 126: time it.  Three candidates share the blame for the half
+         * second - this 518400-pixel conversion, the zebra scan and the peaking
+         * scan - and the last two rounds guessed which one it was.  These three
+         * counters are written to B2.TXT every few seconds by the low-priority
+         * task, so the next card pull says which one to attack instead of
+         * another build being spent on the wrong one. */
+        uint32_t _t0 = (uint32_t) get_ms_clock();
+
         // always draw our stuff, including full alpha
         for (size_t n = 0; n < BMP_VRAM_SIZE; n++){
             *rgb_data++ = indexed2rgb(*b);
             b++;
         }
+
+        perf_refresh_ms += (uint32_t) get_ms_clock() - _t0;
     }
     else{
 #endif
