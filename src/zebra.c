@@ -2471,6 +2471,44 @@ draw_zebra_and_focus( int Z, int F )
                         }
                         if (!supported) continue;
 
+                        /* Step 128: paint the row where the edge actually is.
+                         *
+                         * The scan walks three rows at a time, and the Laplacian
+                         * responds anywhere within one row of the edge, so the
+                         * first sampled row that clears the threshold can be a
+                         * row or two above the contour.  On the 21:55 report
+                         * that is exactly what the tester saw: "峰值对焦比正常
+                         * 对焦轮廓略高一点点" - a small, systematic upward bias,
+                         * not the 20% error of earlier builds.
+                         *
+                         * The fix costs nothing at the frame level: it runs only
+                         * on the ~600 samples that already cleared the
+                         * threshold, and it asks the frame which of the four
+                         * candidate rows has the strongest response instead of
+                         * assuming the sampled one.  Three extra Laplacians per
+                         * mark, no magic constant, and it self-corrects if the
+                         * bias ever goes the other way.
+                         *
+                         * Four rows and not three because the scan step is
+                         * three: an edge between two samples can be up to two
+                         * rows below the row that first responds to it. */
+                        int dy = 0;
+                        if (y > yStart)
+                        {
+                            int e_up = peak_d2xy(p8 - vram_lv.pitch);
+                            if (e_up > e) { e = e_up; dy = -1; }
+                        }
+                        if (y + 1 < yEnd)
+                        {
+                            int e_dn = peak_d2xy(p8 + vram_lv.pitch);
+                            if (e_dn > e) { e = e_dn; dy = 1; }
+                        }
+                        if (y + 2 < yEnd)
+                        {
+                            int e_dn2 = peak_d2xy(p8 + 2 * vram_lv.pitch);
+                            if (e_dn2 > e) { e = e_dn2; dy = 2; }
+                        }
+
                         if (unlikely(dirty_pixels_num >= MAX_DIRTY_PIXELS)) break; // threshold too low, abort
                         /* Step 105: a hard ceiling on the drawn pixels.
                          *
@@ -2482,7 +2520,7 @@ draw_zebra_and_focus( int Z, int F )
                          * the painted count keeps peaking a line drawing instead
                          * of a carpet in that region. */
                         if (peak_painted < 900)
-                            peak_painted += focus_found_pixel(x, y, e, thr, bvram);
+                            peak_painted += focus_found_pixel(x, y + dy, e, thr, bvram);
                     }
                 }
             }

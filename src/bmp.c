@@ -479,10 +479,52 @@ void refresh_yuv_from_rgb(void)
          * another build being spent on the wrong one. */
         uint32_t _t0 = (uint32_t) get_ms_clock();
 
-        // always draw our stuff, including full alpha
-        for (size_t n = 0; n < BMP_VRAM_SIZE; n++){
-            *rgb_data++ = indexed2rgb(*b);
-            b++;
+        /* Step 128: this loop is the half second, and it was never the frame
+         * read.
+         *
+         * Step 126 finally measured it: over a five-second window the card
+         * reported `perf refresh 4857`, `perf zebra 1516`, `perf draw 6263`.
+         * The conversion of the indexed overlay into the RGBA layer alone
+         * occupies 97% of wall time, so the loop is running as fast as it can
+         * and *everything* else - including the frame reads the last three
+         * builds blamed - is queued behind it.
+         *
+         * The reason is that `indexed2rgb()` is a real function call, not a
+         * macro, and it is called 518400 times per pass. At -Os the definition
+         * sits a thousand lines below this loop, so it cannot be inlined here.
+         *
+         * The overlay is 84% index 0 - empty - and `indexed2rgbLUT[0]` is
+         * 0x00000000. So a zero word needs four stores of zero and no call at
+         * all. Four bytes at a time, same output, a quarter of the iterations.
+         *
+         * The stores stay unconditional: this branch is the "including full
+         * alpha" one, and writing the transparent pixels is what keeps Canon's
+         * OSD from bleeding through the overlay. Only the calls are skipped. */
+        if (((uintptr_t) b & 3u) == 0)
+        {
+            size_t n = 0;
+            size_t fast = BMP_VRAM_SIZE & ~(size_t) 3;
+            for (; n < fast; n += 4)
+            {
+                if (*(const uint32_t *)(b + n) == 0)
+                {
+                    rgb_data[0] = 0;
+                    rgb_data[1] = 0;
+                    rgb_data[2] = 0;
+                    rgb_data[3] = 0;
+                    rgb_data += 4;
+                    continue;
+                }
+                for (int k = 0; k < 4; k++)
+                    *rgb_data++ = indexed2rgb(b[n + k]);
+            }
+            for (; n < BMP_VRAM_SIZE; n++)
+                *rgb_data++ = indexed2rgb(b[n]);
+        }
+        else
+        {
+            for (size_t n = 0; n < BMP_VRAM_SIZE; n++)
+                *rgb_data++ = indexed2rgb(b[n]);
         }
 
         perf_refresh_ms += (uint32_t) get_ms_clock() - _t0;

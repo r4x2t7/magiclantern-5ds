@@ -1098,16 +1098,25 @@ static void ovl_dump(void)
             extern void lvp_measure_content(void);
             extern void lvp_sync_bm2lv(void);
             extern void lvp_pick_buffer(void);
-            extern uint32_t lvp_frame_ptr_fresh(void);
             extern int bringup_audit_dump(const char *name);
             int now = get_ms_clock();
-            if (now - auto_t0 > 6000 && lvp_frame_ptr_fresh())
+
+            /* Step 128: three seconds, not six, and no pointer gate.
+             *
+             * The 21:55 card has AUDIT.TXT and LUMA2.PGM but no AUDIT2.TXT and
+             * no LUMA3.PGM, so this state never completed - either the camera
+             * was switched off inside the window or `lvp_frame_ptr_fresh()`
+             * returned 0 at that instant.  A diagnostic that depends on the
+             * thing it is diagnosing is not a diagnostic: drop the gate, and
+             * write the report before the card dumps so a slow write cannot
+             * eat it. */
+            if (now - auto_t0 > 3000)
             {
+                bringup_audit_dump("ML/AUDIT2.TXT");
                 lvp_pick_buffer();
                 lvp_measure_content();
                 lvp_sync_bm2lv();
                 bringup_dump_overlay();
-                bringup_audit_dump("ML/AUDIT2.TXT");
                 bringup_dump_luma("ML/LUMA3.PGM");
                 auto_state = 3;
             }

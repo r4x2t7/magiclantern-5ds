@@ -2,19 +2,20 @@
 """Offline replay of the 5DS overlay pipeline.
 
 Reads the PGM files the firmware dumps on the card (ML/LUMA.PGM, ML/LUMA2.PGM,
-ML/OVL.PGM and - from step 127 - ML/LVA..LVD.PGM) and answers the questions
-that used to cost a build each:
+ML/OVL.PGM and ML/LVA..LVD.PGM) and answers the questions that used to cost a
+build each:
 
   1. is the frame live?          LUMA vs LUMA2, byte-identical means frozen
   2. where are the highlights?   the luma distribution and the top-N mask
   3. where did the marks land?   the non-zero pixels of OVL.PGM
-  4. do they agree?              the vertical offset between the two centroids
-  5. what would a given threshold paint?  re-run the block test on the dump
+  4. are they aligned?           the vertical shift that best matches the marks
+                                 against the gradient, in luma rows
+  5. what would a threshold paint?  re-run the block test on the dump
 
 Nothing here touches the camera.  Usage:
 
-    python tools/replay.py evidence/s126
-    python tools/replay.py evidence/s126 --thr 70 --png out.png
+    python tools/replay.py evidence/s127
+    python tools/replay.py evidence/s127 --thr 70 --png out.png
 """
 
 import argparse
@@ -26,10 +27,9 @@ import sys
 
 def read_pgm(path):
     """Return (w, h, maxval, bytearray).  Handles comments and CRLF."""
-    with open(path, "rb") as f:
+    with open(path, 'rb') as f:
         data = f.read()
 
-    # header: P5 <ws> w <ws> h <ws> maxval <single ws> raster
     fields = []
     i = 0
     while len(fields) < 4:
@@ -51,7 +51,8 @@ def read_pgm(path):
     w, h, mx = int(fields[1]), int(fields[2]), int(fields[3])
     raster = data[i:i + w * h]
     if len(raster) != w * h:
-        raise ValueError('%s: truncated (%d of %d bytes)' % (path, len(raster), w * h))
+        raise ValueError('%s: truncated (%d of %d bytes)'
+                         % (path, len(raster), w * h))
     return w, h, mx, bytearray(raster)
 
 
@@ -78,26 +79,65 @@ def write_png(path, w, h, rgb):
         f.write(png)
 
 
-# ---------------------------------------------------------------- statistics
+# ---------------------------------------------------------------- geometry
 
-def stats(name, px):
-    n = len(px)
-    s = sorted(px)
-    total = sum(px)
-    mean = total / n
-    print('%-10s n=%d  min=%3d  p50=%3d  p90=%3d  p99=%3d  max=%3d  mean=%.1f'
-          % (name, n, s[0], s[n // 2], s[n * 9 // 10], s[n * 99 // 100], s[-1], mean))
-    return s
+def mask_on_luma(ovl, ow, oh, w, h):
+    """Project the overlay mask onto the luma grid, whatever its decimation."""
+    m = [[0] * w for _ in range(h)]
+    if (ow, oh) == (w, h):
+        for y in range(h):
+            row = ovl[y * ow:(y + 1) * ow]
+            for x in range(w):
+                if row[x]:
+                    m[y][x] = 1
+    elif (ow, oh) == (w * 2, h * 2):
+        for y in range(h):
+            base = (y * 2) * ow
+            for x in range(w):
+                o = base + x * 2
+                if ovl[o] or ovl[o + 1] or ovl[o + ow] or ovl[o + ow + 1]:
+                    m[y][x] = 1
+    return m
 
 
-def diff_count(a, b):
-    return sum(1 for x, y in zip(a, b) if x != y)
+def gradient(luma, w, h):
+    g = [[0] * w for _ in range(h)]
+    for y in range(1, h - 1):
+        a = luma[(y - 1) * w:y * w]
+        c = luma[(y + 1) * w:(y + 2) * w]
+        gr = g[y]
+        for x in range(w):
+            d = c[x] - a[x]
+            gr[x] = d if d >= 0 else -d
+    return g
+
+
+def best_shift(g, w, h, m, radius=6):
+    """Vertical shift (in luma rows) that best aligns marks with the gradient.
+
+    The returned value s means "the mark at row y matches the gradient at row
+    y+s", so a positive s means the true edge is below the mark and the mark is
+    painted too high; negative means too low.
+    """
+    best_s, best_v = 0, -1
+    for s in range(-radius, radius + 1):
+        tot = 0
+        for y in range(h):
+            yy = y + s
+            if yy < 0 or yy >= h:
+                continue
+            mr = m[y]
+            gr = g[yy]
+            for x in range(w):
+                if mr[x]:
+                    tot += gr[x]
+        if tot > best_v:
+            best_v, best_s = tot, s
+    return best_s, best_v
 
 
 def centroid(weights):
-    """(row, col) weighted centroid of a 2-D weight list."""
-    rows = len(weights)
-    cols = len(weights[0])
+    rows, cols = len(weights), len(weights[0])
     tr = tc = tw = 0.0
     for y in range(rows):
         row = weights[y]
@@ -107,9 +147,15 @@ def centroid(weights):
                 tr += v * y
                 tc += v * x
                 tw += v
-    if not tw:
-        return None
-    return tr / tw, tc / tw
+    return (tr / tw, tc / tw) if tw else None
+
+
+def stats(name, px):
+    n = len(px)
+    s = sorted(px)
+    print('%-10s n=%d  min=%3d  p50=%3d  p90=%3d  p99=%3d  max=%3d  mean=%.1f'
+          % (name, n, s[0], s[n // 2], s[n * 9 // 10], s[n * 99 // 100],
+             s[-1], sum(px) / n))
 
 
 def main():
@@ -138,9 +184,9 @@ def main():
     if os.path.exists(luma2_p):
         w2, h2, _, luma2 = read_pgm(luma2_p)
         if (w2, h2) == (w, h):
-            d2 = diff_count(luma, luma2)
-            print('live      %d of %d samples changed between the two dumps (%.1f%%)'
-                  % (d2, len(luma), 100.0 * d2 / len(luma)))
+            d2 = sum(1 for a, b in zip(luma, luma2) if a != b)
+            print('live      %d of %d samples changed between the two dumps '
+                  '(%.1f%%)' % (d2, len(luma), 100.0 * d2 / len(luma)))
             if d2 == 0:
                 print('          FROZEN - the two dumps are byte-identical')
         else:
@@ -162,47 +208,43 @@ def main():
                 for yy in range(y, y + b):
                     for xx in range(x, x + b):
                         marks[yy][xx] = 1
+    n_marks = sum(map(sum, marks))
     print('zebra     thr %d%% = %d -> %d of %d blocks (%d luma pixels, %.1f%%)'
-          % (args.thr, zlh, n_hi, (h // b) * (w // b), sum(map(sum, marks)),
-             100.0 * sum(map(sum, marks)) / len(luma)))
+          % (args.thr, zlh, n_hi, (h // b) * (w // b), n_marks,
+             100.0 * n_marks / len(luma)))
 
     # ---- what the firmware actually painted
     ovl = None
+    m = None
     if os.path.exists(ovl_p):
         ow, oh, _, ovl = read_pgm(ovl_p)
         print('OVL   %dx%d' % (ow, oh))
         painted = sum(1 for v in ovl if v)
         print('painted   %d of %d overlay bytes non-zero (%.2f%%)'
               % (painted, len(ovl), 100.0 * painted / len(ovl)))
+        m = mask_on_luma(ovl, ow, oh, w, h)
 
-    # ---- alignment: centroid of the painted marks vs centroid of the highlights
-    if ovl is not None and (ow, oh) == (w * 2, h * 2):
-        # decimate the overlay mask onto the luma grid
-        m = [[0] * w for _ in range(h)]
-        for y in range(h):
-            base = (y * 2) * ow
-            for x in range(w):
-                o = base + x * 2
-                if ovl[o] or ovl[o + 1] or ovl[o + ow] or ovl[o + ow + 1]:
-                    m[y][x] = 1
-        cm = centroid(m)
-        ch = centroid(marks)
+    # ---- alignment
+    if m is not None:
         n_m = sum(map(sum, m))
         print('mark mask %d luma pixels' % n_m)
-        if cm and ch:
-            print('centroid  marks  row %.1f col %.1f' % cm)
-            print('centroid  bright row %.1f col %.1f' % ch)
-            print('OFFSET    marks sit %.1f rows %s the highlights'
-                  % (abs(cm[0] - ch[0]), 'below' if cm[0] > ch[0] else 'above'))
-        # how much of the painted mask coincides with the recomputed mask
         if n_m:
+            g = gradient(luma, w, h)
+            s_best, _ = best_shift(g, w, h, m)
+            print('shift     mark at row y matches the gradient at y%+d '
+                  '(positive = marks painted too high)' % s_best)
+            cm = centroid(m)
+            ch = centroid(marks)
+            if cm and ch:
+                print('centroid  marks row %.1f  bright row %.1f  delta %+.1f'
+                      % (cm[0], ch[0], cm[0] - ch[0]))
             hit = 0
             for y in range(h):
                 for x in range(w):
                     if m[y][x] and marks[y][x]:
                         hit += 1
-            print('overlap   %.1f%% of painted pixels are on a recomputed highlight'
-                  % (100.0 * hit / n_m))
+            print('overlap   %.1f%% of painted pixels are on a recomputed '
+                  'highlight' % (100.0 * hit / n_m))
 
     # ---- composite
     if args.png:
@@ -212,11 +254,10 @@ def main():
             out[i * 3] = v
             out[i * 3 + 1] = v
             out[i * 3 + 2] = v
-        if ovl is not None and (ow, oh) == (w * 2, h * 2):
+        if m is not None:
             for y in range(h):
                 for x in range(w):
-                    o = (y * 2) * ow + x * 2
-                    if ovl[o] or ovl[o + 1] or ovl[o + ow] or ovl[o + ow + 1]:
+                    if m[y][x]:
                         i = y * w + x
                         out[i * 3] = 255
                         out[i * 3 + 1] = 40
