@@ -5512,7 +5512,7 @@ livev_hipriority_task( void* unused )
                      * paint - and if neither of those nor the YUV conversion
                      * accounts for the loop period, the cost is somewhere
                      * nobody has looked yet. */
-                    extern uint32_t perf_draw_ms;
+                    extern uint32_t perf_draw_ms, perf_draw_n;
                     uint32_t _d = (uint32_t) get_ms_clock();
                 BMP_LOCK(
                     if (ovl_lv_live())
@@ -5522,6 +5522,7 @@ livev_hipriority_task( void* unused )
                         ); 
                 )
                     perf_draw_ms += (uint32_t) get_ms_clock() - _d;
+                    perf_draw_n++;
                 }
             }
         }
@@ -5734,7 +5735,8 @@ livev_lopriority_task( void* unused )
          * knowing before another build is spent. */
         {
             extern uint32_t perf_refresh_ms, perf_zebra_ms, perf_draw_ms;
-            extern uint32_t perf_window_ms;
+            extern uint32_t perf_window_ms, perf_draw_n;
+            extern uint32_t perf_draw_n_last;
             static uint32_t last_log;
             uint32_t now = (uint32_t) get_ms_clock();
             if (last_log && now - last_log > 5000)
@@ -5743,6 +5745,8 @@ livev_lopriority_task( void* unused )
                  * 5000 ms window" and "5252 in a 15000 ms window" are opposite
                  * conclusions and step 126 printed both the same way. */
                 perf_window_ms = now - last_log;
+                perf_draw_n_last = perf_draw_n;
+                perf_draw_n = 0;
                 last_log = now;
                 boot_log_hex("PF refresh", perf_refresh_ms);
                 boot_log_hex("PF zebra  ", perf_zebra_ms);

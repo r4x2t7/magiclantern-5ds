@@ -402,6 +402,8 @@ uint32_t perf_refresh_ms;
 uint32_t perf_zebra_ms;
 uint32_t perf_draw_ms;
 uint32_t perf_window_ms;
+uint32_t perf_draw_n;          /* draws in the current window */
+uint32_t perf_draw_n_last;     /* draws in the window that was just logged */
 
 void refresh_yuv_from_rgb(void)
 {
@@ -471,6 +473,16 @@ void refresh_yuv_from_rgb(void)
     }
 
 #if !defined(CONFIG_INSTALLER)
+    /* Step 134: the timer has to wrap BOTH branches.
+     *
+     * Step 128 optimised only the `zebra_should_run()` branch and put the
+     * counter inside it.  The 19:xx card then reported `perf refresh 0` while
+     * the overlay was plainly being converted - which means that boot took the
+     * other branch, and the number that was supposed to say where the time goes
+     * was reporting on code that had not run.  A counter inside a branch is a
+     * counter you cannot trust. */
+    uint32_t _rt0 = (uint32_t) get_ms_clock();
+
     if(zebra_should_run()){
         /* Step 126: time it.  Three candidates share the blame for the half
          * second - this 518400-pixel conversion, the zebra scan and the peaking
@@ -478,8 +490,6 @@ void refresh_yuv_from_rgb(void)
          * counters are written to B2.TXT every few seconds by the low-priority
          * task, so the next card pull says which one to attack instead of
          * another build being spent on the wrong one. */
-        uint32_t _t0 = (uint32_t) get_ms_clock();
-
         /* Step 128: this loop is the half second, and it was never the frame
          * read.
          *
@@ -528,7 +538,6 @@ void refresh_yuv_from_rgb(void)
                 *rgb_data++ = indexed2rgb(b[n]);
         }
 
-        perf_refresh_ms += (uint32_t) get_ms_clock() - _t0;
     }
     else{
 #endif
@@ -539,18 +548,46 @@ void refresh_yuv_from_rgb(void)
         // I think this could be used as general solution?
         // Shall we use per-camera constants in bmp.c? Or maybe get this at runtime
         // from Ximr / XCM?
+        /* Step 134: and this is the branch that actually runs on this body -
+         * `perf refresh 0` on the 19:xx card says so.  Step 128's four-byte
+         * zero skip was written into the *other* branch, so the fast path never
+         * executed once.  Same trick here: the overlay is 84% index 0,
+         * `indexed2rgbLUT[0]` is 0x00000000, and a zero word needs the
+         * destination pointer advanced and nothing else. */
         uint32_t *rgb_row = rgb_data;
         for (uint y = 0; y < BMP_H_PLUS - BMP_H_MINUS; y++ )
         {
             rgb_data = rgb_row;
-            for(uint x = 0; x < BMPPITCH; x++ )
+            uint32_t x = 0;
+            uint32_t fast = (uint32_t) BMPPITCH & ~3u;
+
+            if (((uintptr_t) b & 3u) == 0)
             {
-                uint32_t rgb = indexed2rgb(*b);
+                for (; x < fast; x += 4)
+                {
+                    if (*(const uint32_t *) b == 0)
+                    {
+                        rgb_data += 4;
+                        b += 4;
+                        continue;
+                    }
+                    for (int k = 0; k < 4; k++)
+                    {
+                        uint32_t rgb = indexed2rgb(*b++);
+                        if ((rgb & 0xff000000) == 0x00000000)
+                            rgb_data++;
+                        else
+                            *rgb_data++ = rgb;
+                    }
+                }
+            }
+            for (; x < (uint32_t) BMPPITCH; x++ )
+            {
+                uint32_t rgb = indexed2rgb(*b++);
                 if ((rgb & 0xff000000) == 0x00000000)
                     rgb_data++;
                 else
                     *rgb_data++ = rgb;
-                b++;
             }
             rgb_row = rgb_row + BMP_LAYER_WIDTH;
         }
@@ -579,6 +616,8 @@ void refresh_yuv_from_rgb(void)
 #endif
 #if !defined(CONFIG_INSTALLER)
     }
+
+    perf_refresh_ms += (uint32_t) get_ms_clock() - _rt0;
 #endif
 
     /* trigger Ximr to render to OSD from RGB buffer
@@ -3684,6 +3723,7 @@ int bringup_audit_dump(const char *name)
     extern int bringup_peaking_on(void);
     extern int bringup_spot_on(void);
     extern uint32_t perf_refresh_ms, perf_zebra_ms, perf_draw_ms, perf_window_ms;
+    extern uint32_t perf_draw_n_last;
 
     char line[96];
     char buf[1200];
@@ -3712,7 +3752,9 @@ int bringup_audit_dump(const char *name)
         lvp_alias_pm);
     AUD("feat zebra %d peak %d spot %d\n",
         bringup_zebra_on(), bringup_peaking_on(), bringup_spot_on());
-    AUD("perf window %d ms\n", (int) perf_window_ms);
+    AUD("perf window %d ms, draws %d, %d ms per pass\n",
+        (int) perf_window_ms, (int) perf_draw_n_last,
+        perf_draw_n_last ? (int)(perf_window_ms / perf_draw_n_last) : 0);
     AUD("perf refresh %d zebra %d draw %d\n",
         (int) perf_refresh_ms, (int) perf_zebra_ms, (int) perf_draw_ms);
     #undef AUD

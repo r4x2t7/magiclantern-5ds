@@ -2066,8 +2066,14 @@ static void my_big_init_task()
         /* Step 62/66: write out what the dispatch hook collected, from this
          * task rather than from the scheduler.  Only when it changed, so a
          * quiet body does not spend the log on repeats. */
-        if (tick >= 2 && (tick & 1) == 0 && tick < 12)
+        if (tick >= 2 && (tick & 1) == 0)
         {
+            /* Step 134: the heavy dumps stop after a minute, but OVL.TXT keeps
+             * going - it is 2 KB and it is the only record of how the counters
+             * drift over a session, which is what "时间越久越卡" needs.  The
+             * PGM dumps are separate and one-shot. */
+            if (tick < 12)
+            {
             static int last_tasks = -1;
             if (tdh_tasks_n != last_tasks)
             {
@@ -2091,6 +2097,7 @@ static void my_big_init_task()
             extern int ml_menu_trace_dump(void);
             ml_menu_trace_dump();
 
+            }
             /* Step 70: overlay gate verdicts into their own file, so the B2.TXT
              * ring cannot overwrite them before the card is read. */
             #ifdef CONFIG_BRINGUP_LV_OVERLAYS
