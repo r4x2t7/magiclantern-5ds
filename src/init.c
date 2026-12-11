@@ -783,6 +783,21 @@ static int  boot_log_len;
  * performs no card I/O at all before the chosen moment. */
 int boot_log_flush_enabled;
 
+/* Step 135: when the card I/O stops.
+ *
+ * "越到后边越卡" is a statement about a session, not about a frame: the
+ * overlay's own cost per pass is flat (the 23:xx card's 21 five-second windows
+ * run 3.4-4.4 s of draw each, with no trend), so the growth has to be in
+ * something that only happens over time.  The only such thing in this build was
+ * this log: a whole-buffer rewrite to B2.TXT every 250 ms, growing from 1 KB to
+ * 16 KB, plus a 2 KB OVL.TXT every ten seconds - forever.
+ *
+ * A boot log's job is over once the body is up.  Forty-five seconds is eight
+ * times the longest boot this port has ever measured, and after it the RAM ring
+ * keeps recording for anyone who asks for a dump later; nothing is written to
+ * the card on a timer any more. */
+uint32_t boot_log_flush_until;
+
 /* Write the accumulated log to one file.  Separate name from the caller so the
  * same bytes can be mirrored - the card turned up completely empty once, which
  * could mean either "the write never happened" or "this file's directory entry
@@ -806,7 +821,24 @@ static void boot_log_flush_to(const char *name)
 
     FILE *f = FIO_CreateFile(name);
     if (!f) return;
-    FIO_WriteFile(f, boot_log_buf, boot_log_len);
+
+    /* Step 135: the tail, not the whole ring.
+     *
+     * This used to write all `boot_log_len` bytes, and `boot_log_len` only ever
+     * grows until the ring truncates at 16384 - so the first flush of a session
+     * moved ~1 KB and every flush after the first minute moved 14 KB.  That is
+     * the one quantity in the whole overlay path that grows with time, and it
+     * lands on a card whose write latency is measured in hundreds of
+     * milliseconds.  "越到后边越卡" is this line.
+     *
+     * The tail is what a boot log is for: the last thing that happened before
+     * the camera died.  Three kilobytes is ~40 lines, which is more than the
+     * distance between any two stages. */
+    #define BOOT_LOG_TAIL 3072
+    int n = boot_log_len;
+    int start = 0;
+    if (n > BOOT_LOG_TAIL) start = n - BOOT_LOG_TAIL;
+    FIO_WriteFile(f, boot_log_buf + start, n - start);
     FIO_CloseFile(f);
 }
 
@@ -880,6 +912,13 @@ void boot_log(const char *msg)
     {
         static uint32_t last_flush;
         uint32_t now = get_ms_clock();
+        /* Step 135: and it stops.  See boot_log_flush_until. */
+        if (boot_log_flush_until && (int32_t)(now - boot_log_flush_until) > 0)
+        {
+            boot_log_flush_enabled = 0;
+            in_log = 0;             /* must release: the spin above waits on it */
+            return;
+        }
         if (now - last_flush >= 250)
         {
             last_flush = now;
@@ -2101,8 +2140,31 @@ static void my_big_init_task()
             /* Step 70: overlay gate verdicts into their own file, so the B2.TXT
              * ring cannot overwrite them before the card is read. */
             #ifdef CONFIG_BRINGUP_LV_OVERLAYS
-            extern int boot_log_flush_enabled;
-            if (boot_log_flush_enabled) ovl_dump();
+            extern uint32_t boot_log_flush_until;
+            /* Step 135: five snapshots, not one every ten seconds forever.
+             *
+             * Step 134 made this run for the whole session so the counters
+             * could be watched over time, and that was the right question with
+             * the wrong instrument: it answered "does it drift" by writing
+             * 2 KB to the card every ten seconds, which is itself a way to
+             * make a session drift.  Ticks 2/6/10/14/18 are t=10/30/50/70/90 s -
+             * five points are enough to see a trend, and then the card is left
+             * alone. */
+            if (boot_log_flush_until && (tick & 3) == 2 && tick <= 18)
+                ovl_dump();
+
+            /* Step 135: two more copies of the audit, at t=50 s and t=90 s.
+             *
+             * AUDIT.TXT is written at t=5 s, before LiveView has been running
+             * long enough to have a rate.  "越到后边越卡" is a statement about
+             * the difference between two moments, so it needs at least two
+             * moments with the same counters in them.  These are 1.4 KB each,
+             * twice, and then nothing. */
+            if (tick == 10 || tick == 18)
+            {
+                extern int bringup_audit_dump(const char *name);
+                bringup_audit_dump(tick == 10 ? "ML/AUDIT2.TXT" : "ML/AUDIT3.TXT");
+            }
             #endif
         }
 #ifdef CONFIG_BRINGUP_DEFER_CONFIG
@@ -2129,8 +2191,16 @@ static void my_big_init_task()
         if (tick == 1)
         {
             extern int boot_log_flush_enabled;
+            extern uint32_t boot_log_flush_until;
+            extern int get_ms_clock(void);
             _find_ml_card();
             boot_log_flush_enabled = 1;
+            /* Step 135: the deadline.  Everything that needs the card has
+             * happened by t=45 s - fonts, config, the audit dump.  After that
+             * a timer that writes to the card is a timer that makes the
+             * overlay stutter, and this card's write latency is the reason
+             * "越到后边越卡" exists. */
+            boot_log_flush_until = (uint32_t) get_ms_clock() + 45000u;
             boot_log("0L card opened at t=15s - deferred I/O test");
 #ifdef CONFIG_BRINGUP_LATE_FONTS
             /* Step 36: the fonts are card files (BFNT/RBF), and loading them is

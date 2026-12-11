@@ -809,9 +809,29 @@ hist_build()
     
     int mz = nondigic_zoom_overlay_enabled();
     int off = get_y_skip_offset_for_histogram();
-    for( y = os.y0 + off; y < os.y_max - off; y += 2 )
+
+    /* Step 135: four, not two, unless something needs every sample.
+     *
+     * This loop reads the live frame through the uncached view, one 32-bit word
+     * at a time, and the 23:xx card measures that at roughly 400 ns per read -
+     * 74160 of them, five times a second, is about 28% of the memory bus spent
+     * on a distribution that 18540 samples describe just as well.  The zebra and
+     * the peaking scan want that bandwidth; a histogram is a shape, not a
+     * measurement.
+     *
+     * The waveform and the vectorscope do want the denser grid - they plot
+     * position, not just level - so they keep step 2. */
+    int hs = 4;
+    #ifdef FEATURE_WAVEFORM
+    if (waveform_draw) hs = 2;
+    #endif
+    #ifdef FEATURE_VECTORSCOPE
+    if (vectorscope_draw) hs = 2;
+    #endif
+
+    for( y = os.y0 + off; y < os.y_max - off; y += hs )
     {
-        for( x = os.x0 ; x < os.x_max ; x += 2 )
+        for( x = os.x0 ; x < os.x_max ; x += hs )
         {
             uint32_t pixel = buf[BM2LV(x,y) >> 2];
 
@@ -1898,21 +1918,38 @@ static void draw_zebras( int Z )
 
                     if (pavg > lvmax) lvmax = pavg;
                     if (pavg < lvmin) lvmin = pavg;
+
+                    /* Step 135: decide first, then write only what changed.
+                     *
+                     * Every block used to store four words unconditionally -
+                     * 37080 blocks, so 148320 stores per pass, into a surface
+                     * the display reads through the uncached view.  On a still
+                     * subject almost every block holds exactly what it held
+                     * last pass, and re-storing the same value costs the same
+                     * as storing a new one.
+                     *
+                     * Comparing first is not an optimisation that changes the
+                     * picture: the value written is identical, so the surface
+                     * ends up byte-for-byte the same either way.  It only stops
+                     * paying for the writes that say nothing. */
+                    uint32_t c1 = 0, c2 = 0;
                     if (unlikely(pavg > zlh))
                     {
                         ovl_zg_hi++;
-                        BP = MP = color_over;
-                        BN = MN = color_over_2;
+                        c1 = color_over;
+                        c2 = color_over_2;
                         painted++;
                     }
                     else if (unlikely(pavg < zll))
                     {
-                        BP = MP = color_under;
-                        BN = MN = color_under_2;
+                        c1 = color_under;
+                        c2 = color_under_2;
                         painted++;
                     }
-                    else
-                        BN = MN = BP = MP = 0;
+                    if (BP != c1) BP = c1;
+                    if (BN != c2) BN = c2;
+                    if (MP != c1) MP = c1;
+                    if (MN != c2) MN = c2;
                 }
 
                 /* Step 97: the RGB path paints through nine different
@@ -5317,6 +5354,17 @@ livev_hipriority_task( void* unused )
     {
         ovl_hiprio_beat++;
         ovl_loop_iter++;
+
+        /* Step 135: how long a turn actually took, next to how much of it was
+         * drawing.  See the PF loop line for why this is the number that
+         * matters. */
+        {
+            extern uint32_t perf_loop_ms, perf_loop_n;
+            static uint32_t last_loop;
+            uint32_t now = (uint32_t) get_ms_clock();
+            if (last_loop) { perf_loop_ms += now - last_loop; perf_loop_n++; }
+            last_loop = now;
+        }
         //~ vsync(&YUV422_LV_BUFFER_DISPLAY_ADDR);
         fps_ticks++;
 
@@ -5737,6 +5785,7 @@ livev_lopriority_task( void* unused )
             extern uint32_t perf_refresh_ms, perf_zebra_ms, perf_draw_ms;
             extern uint32_t perf_window_ms, perf_draw_n;
             extern uint32_t perf_draw_n_last;
+            extern uint32_t perf_loop_ms, perf_loop_n;
             static uint32_t last_log;
             uint32_t now = (uint32_t) get_ms_clock();
             if (last_log && now - last_log > 5000)
@@ -5748,10 +5797,23 @@ livev_lopriority_task( void* unused )
                 perf_draw_n_last = perf_draw_n;
                 perf_draw_n = 0;
                 last_log = now;
+                boot_log_hex("PF window ", perf_window_ms);
                 boot_log_hex("PF refresh", perf_refresh_ms);
                 boot_log_hex("PF zebra  ", perf_zebra_ms);
                 boot_log_hex("PF draw   ", perf_draw_ms);
+                /* Step 135: the loop period, which is the number that separates
+                 * "the work is slow" from "we are being blocked".
+                 *
+                 * draw is what we spent drawing.  loop is how long a turn of the
+                 * loop actually took.  When loop - draw grows over a session and
+                 * draw does not, the growth is a stall - a card write, a lock, a
+                 * sleep - and no amount of tuning the scan will touch it.  That
+                 * is the distinction the last four builds could not make, and it
+                 * is one clock read per pass. */
+                boot_log_hex("PF loop   ", perf_loop_ms);
+                boot_log_hex("PF turns  ", perf_loop_n);
                 perf_refresh_ms = perf_zebra_ms = perf_draw_ms = 0;
+                perf_loop_ms = perf_loop_n = 0;
             }
             else if (!last_log)
             {
@@ -5762,7 +5824,15 @@ livev_lopriority_task( void* unused )
 
         if (!gui_menu_shown())
         {
-            draw_histogram_and_waveform(0);
+            /* Step 135: twice a second, not five times.
+             *
+             * The loprio loop sleeps 200 ms, so this rebuilt the histogram on
+             * every pass.  With the 4x downsample above that is 7% of the bus
+             * instead of 28%, and at 500 ms it is under 3%.  An exposure
+             * histogram does not need to be newer than the eye can read it. */
+            static int hist_aux = 0;
+            if (should_run_polling_action(500, &hist_aux))
+                draw_histogram_and_waveform(0);
             #ifdef CONFIG_BRINGUP_LV_HUD
             /* Step 125: off unless asked for.  Three lines of debug text in the
              * top-left corner of every frame is a bring-up instrument, and the

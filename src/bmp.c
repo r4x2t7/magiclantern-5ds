@@ -404,6 +404,8 @@ uint32_t perf_draw_ms;
 uint32_t perf_window_ms;
 uint32_t perf_draw_n;          /* draws in the current window */
 uint32_t perf_draw_n_last;     /* draws in the window that was just logged */
+uint32_t perf_loop_ms;         /* Step 135: wall time of the hiprio loop */
+uint32_t perf_loop_n;          /* ...and how many turns it made */
 
 void refresh_yuv_from_rgb(void)
 {
@@ -3724,6 +3726,7 @@ int bringup_audit_dump(const char *name)
     extern int bringup_spot_on(void);
     extern uint32_t perf_refresh_ms, perf_zebra_ms, perf_draw_ms, perf_window_ms;
     extern uint32_t perf_draw_n_last;
+    extern uint32_t perf_loop_ms, perf_loop_n;
 
     char line[96];
     char buf[1200];
@@ -3757,6 +3760,12 @@ int bringup_audit_dump(const char *name)
         perf_draw_n_last ? (int)(perf_window_ms / perf_draw_n_last) : 0);
     AUD("perf refresh %d zebra %d draw %d\n",
         (int) perf_refresh_ms, (int) perf_zebra_ms, (int) perf_draw_ms);
+    /* Step 135: loop period against draw time.  If these two are close the loop
+     * is working; if the period is much larger, the difference is time spent
+     * blocked, and that is not something the scan can be tuned out of. */
+    AUD("perf loop %d ms over %d turns, %d ms per turn\n",
+        (int) perf_loop_ms, (int) perf_loop_n,
+        perf_loop_n ? (int)(perf_loop_ms / perf_loop_n) : 0);
     #undef AUD
 
     buf[len] = '\0';
