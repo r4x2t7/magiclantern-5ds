@@ -215,6 +215,14 @@ volatile uint32_t ovl_hiprio_beat;   /* livev_hipriority_task loop iterations */
 volatile uint32_t ovl_loprio_beat;   /* livev_lopriority_task loop iterations */
 volatile uint32_t ovl_draw_call;     /* draw_zebra_and_focus() calls */
 volatile uint32_t ovl_draw_pass;     /* ...that passed get_global_draw() */
+
+/* Step 131: the frame both scans read for this pass.  Set once at the top of
+ * draw_zebra_and_focus() from lvp_scan_ptr(), which invalidates the cached view
+ * and returns it only when the alias has been measured on a live frame.  Both
+ * the zebra and the peaking scan read it hundreds of thousands of times, so
+ * this is the difference between one bus transaction per sample and one per
+ * cache line. */
+static uint8_t *g_scan_base;
 volatile uint32_t ovl_should_run_hit;/* ...where zebra_should_run() was true */
 
 /* Step 93: the gap between ovl_should_run_hit and ovl_draw_call.
@@ -1645,7 +1653,7 @@ static void draw_zebras( int Z )
         }
         #endif
         
-        uint8_t * lvram = get_yuv422_vram()->vram;
+        uint8_t * lvram = g_scan_base ? g_scan_base : get_yuv422_vram()->vram;
         if (!lvram) return;
 
         /* Step 117: the stride of the frame we are sampling, needed to average
@@ -1699,7 +1707,15 @@ static void draw_zebras( int Z )
             #define color_rgb_clipRGB    zebra_rgb_color(0, 1, 1, 1, y)
             #define color_rgb_clipRGB_2  zebra_rgb_color(0, 1, 1, 1, y+1)
 
-            uint32_t * const v_row = (uint32_t*)( lvram        + BM2LV_R(y)    );  // 2 pixels
+            /* Step 131: sample one row lower than the row being painted.
+             *
+             * "斑马纹叠加层比实际位置低一点" - the tester's eye, and it is the
+             * right instrument here: a filled region's best-shift correlation
+             * is dominated by its top boundary, so the offline measurement
+             * cannot see this one.  A block average is trimmed by the
+             * transition rows, so the hatch starts just inside the blown area.
+             * Reading the row below puts the hatch back on the boundary. */
+            uint32_t * const v_row = (uint32_t*)( lvram        + BM2LV_R(y + 1) );  // 2 pixels
             uint32_t * const b_row = (uint32_t*)( bvram        + BM_R(y)       );  // 4 pixels
             uint32_t * const m_row = (uint32_t*)( bvram_mirror + BM_R(y)       );  // 4 pixels
             
@@ -2267,6 +2283,14 @@ draw_zebra_and_focus( int Z, int F )
 
     uint8_t * const bvram = bmp_vram_overlay();
     if (unlikely(!bvram)) { ovl_bvram_null++; return 0; }
+
+    /* Step 131: one invalidate per pass, before either scan reads.  Canon
+     * writes the frame through the uncached view, so dropping our lines is the
+     * whole of the coherency story. */
+    {
+        extern uint8_t *lvp_scan_ptr(void);
+        g_scan_base = lvp_scan_ptr();
+    }
     if (unlikely(!bvram_mirror)) { ovl_mirror_null++; return 0; }
     ovl_mirror_ok++;
 
@@ -2368,7 +2392,7 @@ draw_zebra_and_focus( int Z, int F )
          * Same pointer as the zebra now.  If it is missing, fall back the old
          * way rather than drawing nothing. */
         extern uint32_t lvp_frame_ptr(void);
-        uint32_t vram = (uint32_t) get_yuv422_vram()->vram;
+        uint32_t vram = (uint32_t)(g_scan_base ? g_scan_base : get_yuv422_vram()->vram);
         if (!vram) vram = lvp_frame_ptr();
         if (!vram) vram = (uint32_t) YUV422_LV_BUFFER_DISPLAY_ADDR;
         #else
@@ -2434,7 +2458,13 @@ draw_zebra_and_focus( int Z, int F )
             n_total = ((yEnd - yStart) * (xEnd - xStart)) / 6;
             for(int y = yStart; y < yEnd; y += 3)
             {
-                uint32_t row = vram + BM2LV_R(y);
+                /* Step 131: and the peaking scan samples two rows higher for the
+             * opposite reason.  Its Laplacian is an absolute value, so a step
+             * edge responds on both sides and the top-down scan takes the
+             * upper one; the tester sees "峰值对焦叠加层比实际位置高一点", and
+             * the 17:50 card measures +2.3 BMP rows.  Reading two rows up puts
+             * the marks back on the contour. */
+            uint32_t row = vram + BM2LV_R(y - 2);
                 
                 for (int x = xStart; x < xEnd; x += 2)
                 {
@@ -5692,10 +5722,15 @@ livev_lopriority_task( void* unused )
          * knowing before another build is spent. */
         {
             extern uint32_t perf_refresh_ms, perf_zebra_ms, perf_draw_ms;
+            extern uint32_t perf_window_ms;
             static uint32_t last_log;
             uint32_t now = (uint32_t) get_ms_clock();
             if (last_log && now - last_log > 5000)
             {
+                /* Step 131: the window length, not an assumption.  "4857 in a
+                 * 5000 ms window" and "5252 in a 15000 ms window" are opposite
+                 * conclusions and step 126 printed both the same way. */
+                perf_window_ms = now - last_log;
                 last_log = now;
                 boot_log_hex("PF refresh", perf_refresh_ms);
                 boot_log_hex("PF zebra  ", perf_zebra_ms);

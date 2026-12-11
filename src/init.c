@@ -1128,18 +1128,36 @@ static void ovl_dump(void)
              * eat it. */
             if (now - auto_t0 > 3000)
             {
-                /* Step 129: ask the cache-alias question with a live frame in
-                 * front of it.  Report only - see lvp_alias_probe(). */
-                extern int lvp_alias_probe(void);
-                lvp_alias_probe();
+                /* Step 131: retry, and say so.
+                 *
+                 * Three boots in a row produced AUDIT.TXT but no AUDIT2.TXT,
+                 * from the same function and the same card - so the write
+                 * failed silently and nobody could tell.  Log the result and
+                 * try again on the next tick instead of advancing past it. */
+                static int audit2_tries;
+                extern int bringup_audit_dump(const char *name);
+                int wrote = bringup_audit_dump("ML/AUDIT2.TXT");
+                boot_log_hex("AUD2 wrote", (uint32_t) wrote);
 
-                bringup_audit_dump("ML/AUDIT2.TXT");
-                lvp_pick_buffer();
-                lvp_measure_content();
-                lvp_sync_bm2lv();
-                bringup_dump_overlay();
-                bringup_dump_luma("ML/LUMA3.PGM");
-                auto_state = 3;
+                if (!wrote && audit2_tries < 3)
+                {
+                    audit2_tries++;
+                    auto_t0 = now;      /* next park tick, try again */
+                }
+                else
+                {
+                    /* Step 129: ask the cache-alias question with a live frame
+                     * in front of it.  See lvp_alias_probe(). */
+                    extern int lvp_alias_probe(void);
+                    lvp_alias_probe();
+
+                    lvp_pick_buffer();
+                    lvp_measure_content();
+                    lvp_sync_bm2lv();
+                    bringup_dump_overlay();
+                    bringup_dump_luma("ML/LUMA3.PGM");
+                    auto_state = 3;
+                }
             }
         }
     }

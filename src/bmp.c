@@ -401,6 +401,7 @@ int osd_present_keepalive_fast = 0;
 uint32_t perf_refresh_ms;
 uint32_t perf_zebra_ms;
 uint32_t perf_draw_ms;
+uint32_t perf_window_ms;
 
 void refresh_yuv_from_rgb(void)
 {
@@ -1644,6 +1645,41 @@ int lvp_alias_probe(void)
     lvp_alias_pm = n ? (uint32_t)(same * 1000 / n) : 0;
     boot_log_hex("LV alias%", lvp_alias_pm);
     return (int) lvp_alias_pm;
+}
+
+/* Step 131: the cached view of the frame, for the two scans that read it
+ * hundreds of thousands of times.
+ *
+ * `alias` came back 1000 per mille on the 17:50 card - 256 samples spread over
+ * the whole frame, compared through both views after invalidating the cached
+ * one.  So `0x3F......` really is the same DRAM as `0x7F......` with bit 30
+ * only changing the cache attribute, and the peaking scan's ~232000 reads plus
+ * the zebra's ~43000 can take a line fill for eight samples instead of a
+ * standalone transaction for each.
+ *
+ * The invalidate is what makes it correct, and it has to happen once per pass,
+ * before either scan reads.  Canon's DMA writes through the uncached view, so
+ * discarding our lines is exactly right - there is nothing dirty to write back.
+ *
+ * If the probe has not run or did not confirm, this returns the uncached
+ * pointer and the behaviour is exactly what it was.  That is the difference
+ * between this and step 125: the fast path is only taken after a measurement
+ * that had a live frame in front of it. */
+uint8_t *lvp_scan_ptr(void)
+{
+    extern uint32_t lvp_frame_ptr_best(void);
+    uint32_t p = lvp_frame_ptr_best();
+    if (!p) return NULL;
+
+    if (lvp_alias_pm < 900) return (uint8_t *) p;
+
+    uint32_t c = (uint32_t) CACHEABLE(p);
+    if (c == p) return (uint8_t *) p;
+
+    unsigned int sz = (unsigned int) vram_lv.pitch * (unsigned int) vram_lv.height;
+    if (sz < 4096) sz = 4096;
+    dcache_inval_range((void *) c, sz);
+    return (uint8_t *) c;
 }
 
 /* Step 114: decide which of the two pointers is a live frame, by measurement.
@@ -3562,7 +3598,7 @@ int bringup_audit_dump(const char *name)
     extern int bringup_zebra_on(void);
     extern int bringup_peaking_on(void);
     extern int bringup_spot_on(void);
-    extern uint32_t perf_refresh_ms, perf_zebra_ms, perf_draw_ms;
+    extern uint32_t perf_refresh_ms, perf_zebra_ms, perf_draw_ms, perf_window_ms;
 
     char line[96];
     char buf[1200];
@@ -3585,12 +3621,13 @@ int bringup_audit_dump(const char *name)
             lvp_cand_ptr(i), (int) lvp_cand_noise(i), (int) lvp_cand_live(i));
     AUD("pick 0x%08X\n", lvp_frame_ptr_best());
     AUD("follow %d content %d\n", lvp_following_display(), lvp_content_rows());
-    AUD("boot ml_ready %d ms, audit at %d ms", (int) boot_ms_ml_ready);
-    AUD(" now %d ms\n", (int) get_ms_clock());
+    AUD("boot ml_ready %d ms\n", (int) boot_ms_ml_ready);
+    AUD("audit at %d ms\n", (int) get_ms_clock());
     AUD("alias 0x%08X per-mille (FFFFFFFF none, FFFFFFFE no ptr, FFFFFFFD no bit30)\n",
         lvp_alias_pm);
     AUD("feat zebra %d peak %d spot %d\n",
         bringup_zebra_on(), bringup_peaking_on(), bringup_spot_on());
+    AUD("perf window %d ms\n", (int) perf_window_ms);
     AUD("perf refresh %d zebra %d draw %d\n",
         (int) perf_refresh_ms, (int) perf_zebra_ms, (int) perf_draw_ms);
     #undef AUD
