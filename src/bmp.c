@@ -1671,15 +1671,27 @@ uint8_t *lvp_scan_ptr(void)
     uint32_t p = lvp_frame_ptr_best();
     if (!p) return NULL;
 
-    if (lvp_alias_pm < 900) return (uint8_t *) p;
-
-    uint32_t c = (uint32_t) CACHEABLE(p);
-    if (c == p) return (uint8_t *) p;
-
-    unsigned int sz = (unsigned int) vram_lv.pitch * (unsigned int) vram_lv.height;
-    if (sz < 4096) sz = 4096;
-    dcache_inval_range((void *) c, sz);
-    return (uint8_t *) c;
+    /* Step 132: REVERTED.  The alias is real - 1000 per mille, measured twice -
+     * but reading through it produces garbage on screen, and the reason is the
+     * one thing the probe could not test: L2.
+     *
+     * `dcache_inval_range()` walks `mcr p15, 0, addr, c7, c6, 1`, which is L1
+     * data-cache invalidate by MVA.  This body is a dual-core Cortex-A9 with an
+     * L2 controller in front of DRAM, and Canon's display engine writes the
+     * frame by DMA.  Invalidating L1 leaves any L2 line holding the old frame,
+     * so the first read after the invalidate can still be served stale - and
+     * with the scan reading 232000 samples per pass, "can still" means "does".
+     *
+     * The probe passed because it compared 256 samples immediately after the
+     * invalidate, on a frame that had just been written, with an L2 that had no
+     * reason to hold those lines.  A measurement that passes under conditions
+     * the real workload never sees is not a measurement - the same mistake as
+     * step 125's boot-time comparison of two empty buffers, one layer down.
+     *
+     * There is no L2 maintenance in this port (no L2C-310 access at all), so
+     * the cached read cannot be made correct here.  Uncached is what ships;
+     * `alias` stays in AUDIT.TXT as the evidence for whoever adds it. */
+    return (uint8_t *) p;
 }
 
 /* Step 114: decide which of the two pointers is a live frame, by measurement.

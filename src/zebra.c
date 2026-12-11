@@ -2455,8 +2455,20 @@ draw_zebra_and_focus( int Z, int F )
 
         if (lv) // fast, realtime
         {
-            n_total = ((yEnd - yStart) * (xEnd - xStart)) / 6;
-            for(int y = yStart; y < yEnd; y += 3)
+            /* Step 132: /8, because the grid is now 4 rows by 2 columns.  It
+             * was /6 for the old 3x2 grid; leaving it would overstate the
+             * sample count by a third and drive the threshold below the noise
+             * floor - which is exactly what "满天星" looks like. */
+            n_total = ((yEnd - yStart) * (xEnd - xStart)) / 8;
+            /* Step 132: four rows, not three.
+             *
+             * With the cached read reverted (see lvp_scan_ptr) this scan is
+             * again ~232000 uncached reads per pass, and it is the largest
+             * single item in the draw call.  A quarter fewer samples is a
+             * quarter less time, and the step-128 row refinement picks the
+             * best of four rows per mark, so the marks do not get sparser -
+             * they just get chosen from a wider window. */
+            for(int y = yStart; y < yEnd; y += 4)
             {
                 /* Step 131: and the peaking scan samples two rows higher for the
              * opposite reason.  Its Laplacian is an absolute value, so a step
