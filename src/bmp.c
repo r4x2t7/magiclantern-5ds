@@ -2237,10 +2237,69 @@ static void lvp_step(void)
         if (lvp_state == 1) lvp_apply_vram();
     }
 
-    if (lvp_state == 1 && lvp_pitch) return;   /* geometry already measured */
+    /* Step 133: THE GEOMETRY WAS BEING MEASURED ON A FRAME THAT WAS NOT THERE.
+     *
+     * This is the bug behind "两个模块全都变成满天星了，直方图点测光都是错误的"
+     * on steps 131 and 132 - not the cached read, which step 132 reverted with
+     * no effect.  The 18:21 card says it outright:
+     *
+     *     s130  bm2lv_sx 0x400 (1.0)  sy 0x380 (0.875)  tx 0  ty 0
+     *           lv_pitch 1472  lv_height 480  content 412      -> works
+     *     s132  bm2lv_sx 0x800 (2.0)  sy 0x800 (2.0)   tx 240 ty 60
+     *           lv_pitch 3840  lv_height 1080 content 0        -> stars
+     *
+     * Same code, opposite answers on two consecutive boots.  The probe runs
+     * every 200 ms from the moment ML loads, and four seconds in Canon may not
+     * be scanning out frames yet; `lvp_row_score()` then compares rows of an
+     * `0xAA` fill, every candidate scores zero, and the tie is broken by the
+     * gap heuristic - which always says 3840, because the three display
+     * buffers really are 4.17 MB apart.  That answer is then latched for the
+     * rest of the session by the line below.
+     *
+     * Everything downstream inherits it: BM2LV_R walks off the content into
+     * filler, so the zebra and peaking scan `0xAA` (stars), the histogram
+     * samples filler (`hist_peak` 31 instead of 85) and the spotmeter reads
+     * 66% of nothing.
+     *
+     * Two rules now:
+     *
+     *   1. never measure on a buffer that holds no picture;
+     *   2. if the published pointer stops holding a picture, measure again.
+     *      A geometry is a measurement, not a fact. */
+    if (lvp_state == 1 && lvp_pitch)
+    {
+        extern uint32_t lvp_frame_ptr_fresh(void);
+        uint32_t p = lvp_frame_ptr_fresh();
+        int pitch = vram_lv.pitch  ? vram_lv.pitch  : lvp_pitch;
+        int lines = vram_lv.height ? vram_lv.height : lvp_lines;
+        if (!p || lvp_ptr_is_picture(p, pitch, lines))
+            return;                       /* measured, and still valid */
+
+        lvp_state = 0;
+        boot_log_hex("LV re-meas", p);
+    }
 
     lvp_addr = 0xA4BC + 0x78;
     ml_hook_hit(HK_LV);
+
+    /* Rule 1.  A pitch candidate is a statement about how a picture is laid
+     * out; with no picture every candidate is equally meaningless.
+     *
+     * Both plausible layouts are tested, because this gate runs before the
+     * layout is known - testing only 1472 would refuse a frame that really is
+     * 1080p, and testing only 3840 would refuse the one this body actually
+     * delivers. */
+    {
+        uint32_t p0 = lvp_ptr | 0x40000000u;
+        int f1 = lvp_filler_pm(p0, 1472,  480);
+        int f2 = lvp_filler_pm(p0, 3840, 1080);
+        if (f1 >= 400 && f2 >= 400)
+        {
+            if (lvp_state != 8) { lvp_state = 8; boot_log("LV no picture"); }
+            return;
+        }
+        if (lvp_state == 8) lvp_state = 0;
+    }
 
     /* The whole frame is written by Canon's own core, so the lines we are
      * about to read may be stale in ours. */
@@ -2267,7 +2326,7 @@ static void lvp_step(void)
     if (!gap && lvp_dma && lvp_ptr > lvp_dma) gap = lvp_ptr - lvp_dma;
     else if (!gap && lvp_dma && lvp_dma > lvp_ptr) gap = lvp_dma - lvp_ptr;
 
-    int gap_pitch = 0, gap_lines = 0;
+    int gap_pitch = 0, gap_lines = 0, gap_i = -1;
     if (gap >= 0x100000 && gap <= 0x800000)
     {
         static const int standard_lines[] = { 480, 576, 680, 1080 };
@@ -2282,10 +2341,24 @@ static void lvp_step(void)
                 if (rows >= sl * 99 / 100 && rows <= sl * 101 / 100)
                 {
                     /* first candidate whose frame lands on a standard height */
-                    if (!gap_pitch) { gap_pitch = p; gap_lines = sl; }
+                    if (!gap_pitch) { gap_pitch = p; gap_lines = sl; gap_i = i; }
                 }
             }
         }
+    }
+
+    /* Step 133: the gap is a fact about the buffers, not about the picture.
+     *
+     * The three display buffers are 4.17 MB apart because they are 1080p
+     * allocations, so `gap / 3840 = 1080` matches a standard height on every
+     * boot and the heuristic votes for 3840 every time.  On the 18:21 card
+     * that vote beat a row score that plainly preferred 1472, and the frame
+     * was then read 2.6x too fast into filler.  A pitch candidate only wins if
+     * its own row score is in the same league as the best one. */
+    if (gap_pitch && gap_i >= 0 && best > 0 && lvp_score[gap_i] > best * 2)
+    {
+        boot_log_hex("LV gap drop", (uint32_t) gap_pitch);
+        gap_pitch = 0;
     }
 
     if (gap_pitch)
